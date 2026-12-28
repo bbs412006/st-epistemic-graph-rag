@@ -28,7 +28,7 @@ import * as factEditor from './fact_editor.js';
 import * as stateHistory from './state_history.js';
 import * as roleRelations from './role_relations.js';
 import * as commitmentLedger from './commitment_ledger.js';
-import { evaluateCommitmentCausality } from './commitment_causal.js';
+import { collectCommitmentVisibleFacts, evaluateCommitmentCausality } from './commitment_causal.js';
 import * as memoryLearning from './memory_learning.js';
 import * as sceneVisibility from './scene_visibility.js';
 import * as branchRecovery from './branch_recovery.js';
@@ -37,6 +37,8 @@ import * as storyCalendar from './story_calendar.js';
 import * as knowledgeEngine from './knowledge_engine.js';
 import * as vectorIndex from './vector_index.js';
 import * as recallEngine from './recall_engine.js';
+import { diagnoseFactRecall } from './recall_explain.js';
+import { computeReunionAnchor } from './reunion_anchor.js';
 import * as knowledgeCorrection from './knowledge_correction.js';
 import * as memoryPrompt from './memory_prompt.js';
 import * as graphSnapshot from './graph_snapshot.js';
@@ -76,6 +78,7 @@ export class LongTermEpistemicGraph {
         this.recallLog = new Map();        // Map<floorIndex, Map<npcId, Set<factId>>> (按楼层索引的记忆提及记录)
         this.graphVersion = 0;             // 图谱变更版本号（用于派生事件段缓存失效）
         this._episodeCache = new Map();    // npcId -> { cacheKey, episodes }
+        this._addressCandidates = new Map(); // from\0to\0addr -> Set<floor> (cross-floor address stabilization)
         this.consolidationCooldownKeys = new Set(); // 连续被主模型忽略的待合并大事件桶冷却集合
         this.consolidationAttempts = new Map();     // groupKey -> 连续未响应轮次计数
         this._lastPromptedConsolidationKey = null;
@@ -478,9 +481,12 @@ export class LongTermEpistemicGraph {
     resolveCommitment(...args) { return commitmentLedger.resolveCommitment(this, ...args); }
     listCommitments(...args) { return commitmentLedger.listCommitments(this, ...args); }
     getProactiveCommitmentsForNpc(...args) { return commitmentLedger.getProactiveCommitmentsForNpc(this, ...args); }
-    evaluateCommitmentCausality(commitmentId, npcId, atFloor = Infinity) {
+    collectCommitmentVisibleFacts(npcId, atFloor = Infinity) {
+        return collectCommitmentVisibleFacts(this, npcId, atFloor);
+    }
+    evaluateCommitmentCausality(commitmentId, npcId, atFloor = Infinity, options = {}) {
         const c = this.commitments.get(commitmentId);
-        return c ? evaluateCommitmentCausality(this, c, npcId, atFloor) : null;
+        return c ? evaluateCommitmentCausality(this, c, npcId, atFloor, options) : null;
     }
     _isSupersededForViewer(fact, npc, atFloor) { return commitmentLedger._isSupersededForViewer(this, fact, npc, atFloor); }
     _commitmentHint(...args) { return commitmentLedger._commitmentHint(this, ...args); }
@@ -519,6 +525,8 @@ export class LongTermEpistemicGraph {
     autoHealStaleMemories(targets, options = {}) { return memorySelfHeal.autoHealStaleMemories(this, targets, options); }
     autoHealNoiseDuplicates(targets, options = {}) { return memorySelfHeal.autoHealNoiseDuplicates(this, targets, options); }
     diagnoseMissedRecall(entry, replyText = '') { return memorySelfHeal.diagnoseMissedRecall(this, entry, replyText); }
+    diagnoseFactRecall(options = {}) { return diagnoseFactRecall(this, options); }
+    computeReunionAnchor(npcId, currentFloor, options = {}) { return computeReunionAnchor(this, npcId, currentFloor, options); }
     getEpistemicEvolution(npcId, factId, maxFloor = Infinity) { return summarizeEpistemicArc(this, npcId, factId, maxFloor); }
     classifyMemoryTier(factOrId, edge = null, options = {}) {
         const fact = typeof factOrId === 'string' ? this.resolveFactRef(factOrId) : factOrId;

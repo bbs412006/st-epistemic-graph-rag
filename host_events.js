@@ -6,7 +6,7 @@ import { syncHaroBridgeState } from './integration_bridge.js';
 import { abortSilentJobsForChat, drainDeferredSilentJobs, forgetPendingTurn, recordSilentFailure, resumeRecovery, stageSilentRecovery } from './task_recovery.js';
 import { drainDeferredAutoJudge } from './judge_queue.js';
 import { detectTransAmPresence, subscribeTransAmEvents } from './transam_bridge.js';
-import { abortActiveRerank, archiveState, buildState, floorState, jobState, panelState, promptState, storeState } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, floorState, guardState, jobState, panelState, promptState, storeState } from './runtime_state.js';
 import { findRealtimeGapFloorsSync } from './backfill_inspection.js';
 import { graph, storage } from './runtime_session.js';
 import { generationStats, memoryLogStore, recordMarkupReport, recordMemoryOp, reportCounts, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
@@ -31,6 +31,7 @@ import { reviseSelectedTurn } from './branch_revision.js';
 import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandidateNpcs } from './graph_extraction.js';
 import { applyLoreSeedToNpc, collectUnseededParticipants, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, recheckRecentProfiles } from './profile_tasks.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
+import { checkReplyConsistency, storeGuardRecord } from './consistency_guard.js';
 
 function _heBindTransAmEvents() {
     globalThis.addEventListener?.('transam:ruby-settled', ({detail}) => {
@@ -376,6 +377,52 @@ async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, repl
         // Codex #8/#9/#10/#11 修复：仅在哈罗开启、匹配生成回合预期楼层、使用正文提取规则（排除 <ta_choices>/侧栏），且发言人明确时记录 recallLog
         if (_heRecordRecallUsageOnReply(ctx, chatId, messageIndex, msg, capturedRecall, reply, liveSettings)) {
             changed = true;
+        }
+        if (!msg.is_system && liveSettings.enabled && liveSettings.consistencyGuard !== false &&
+            messageIndex >= 1 && receipt.prose) {
+            const prevUserRow = ctx.chat?.[messageIndex - 1]?.is_user ? ctx.chat[messageIndex - 1] : null;
+            const guardRes = checkReplyConsistency(graph, {
+                floor: messageIndex,
+                prose: receipt.prose,
+                activeNpc: capturedRecall?.speakerNpc || msg.name || '',
+                sceneNpcs: capturedRecall?.isSceneMode ? [...(capturedRecall.injectedFactsByNpc?.keys?.() || [])] : [],
+                presentNpcs: [...(graph.messagePresence.get(messageIndex) || []), ...(markupReport.participants || [])],
+                isSceneMode: Boolean(capturedRecall?.isSceneMode),
+                recentPublicText: prevUserRow?.mes || ''
+            });
+            if (guardRes.findings.length > 0) {
+                const stored = storeGuardRecord(guardState, chatId, {
+                    floor: messageIndex,
+                    stamp: msgStamp,
+                    swipe: msg.swipe_id ?? 0,
+                    findings: guardRes.findings
+                });
+                if (stored) {
+                    recordMemoryOp(chatId, {
+                        opType: 'consistency_guard',
+                        floor: messageIndex,
+                        title: `一致性守卫 · 第 ${messageIndex} 楼（${stored.findings.length} 项）`,
+                        summary: stored.findings.map(f => f.summary).join('；'),
+                        stats: {
+                            guardRecordId: stored.id,
+                            floor: messageIndex,
+                            stamp: msgStamp,
+                            swipe: msg.swipe_id ?? 0,
+                            elapsedMs: guardRes.elapsedMs,
+                            guardStatus: 'pending',
+                            findings: stored.findings.map(f => ({
+                                id: f.id,
+                                kind: f.kind,
+                                severity: f.severity,
+                                npcId: f.npcId,
+                                npcName: f.npcName,
+                                summary: f.summary,
+                                excerpt: f.excerpt
+                            }))
+                        }
+                    });
+                }
+            }
         }
         markupReport.followUp=needSilentFallback;
         try {

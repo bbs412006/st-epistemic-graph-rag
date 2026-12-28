@@ -437,7 +437,7 @@ export function selectSubjectiveRelations(relationsObj, { presentNpcs = [], quer
     const list = [];
     for (const [target, rel] of Object.entries(relationsObj)) {
         if (!target || target.startsWith('@user:') || !rel || typeof rel !== 'object') continue;
-        if (!rel.kind && !rel.stance && !rel.note && !rel.trust) continue;
+        if (!rel.kind && !rel.stance && !rel.note && !rel.trust && !rel.addressAs) continue;
         let priority = 0;
         if (presentSet.has(target)) priority += 3;
         if (target.length >= 2 && qLower.includes(target.toLowerCase())) priority += 2;

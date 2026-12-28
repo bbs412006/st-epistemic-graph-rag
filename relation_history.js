@@ -2,16 +2,17 @@
 // fields supplied by that change, never the inherited state of other floors.
 export const RELATION_POLARITIES = Object.freeze(['positive', 'neutral', 'tense', 'hostile']);
 const POLARITY_SET = new Set(RELATION_POLARITIES);
-const fields = ['kind', 'stance', 'polarity', 'trust', 'note', 'evidenceFactId', 'keyFactIds'];
+const fields = ['kind', 'stance', 'polarity', 'trust', 'addressAs', 'note', 'evidenceFactId', 'keyFactIds'];
 const validFloor = n => Number.isInteger(n) && n >= 0;
 const manual = rev => rev.source === 'manual';
 const sourceName = src => src === 'manual' ? 'manual' : src === 'lorebook' ? 'lorebook' : 'story';
 const sourceRank = rev => rev.source === 'manual' ? 2 : rev.source === 'lorebook' ? 0 : 1;
 const order = (a, b) => a.floor - b.floor || sourceRank(a) - sourceRank(b);
-const blank = () => ({ kind: '', stance: '', polarity: '', trust: '', note: '', evidenceFactId: null, keyFactIds: [] });
-const meaningful = v => Boolean(v?.kind || v?.stance || v?.trust || v?.note);
+const blank = () => ({ kind: '', stance: '', polarity: '', trust: '', addressAs: '', note: '', evidenceFactId: null, keyFactIds: [] });
+const meaningful = v => Boolean(v?.kind || v?.stance || v?.trust || v?.addressAs || v?.note);
 const filled = obj => Object.keys(obj).length > 0;
 const stored = raw => raw && typeof raw === 'object' && !Array.isArray(raw);
+const ADDRESS_PRONOUN_RE = /^(?:你|您|他|她|它|对方|你们|他们|她们|这人|那人|某人|别人|那位|这位)$/u;
 
 const HOSTILE_RE = /敌视|仇敌|宿敌|死敌|仇恨|怨恨|怨毒|憎恨|杀意|决裂|绝交|断交|背叛|痛恨|厌恶|讨厌|反感|恨意|仇人|仇怨|敌对|恨不得|不共戴天|\b(?:hostile|enemy|hatred|nemesis)\b/iu;
 const TENSE_RE = /警惕|提防|戒备|防备|怀疑|猜忌|多疑|忌惮|疑虑|冷淡|疏远|疏离|不满|愧疚|亏欠|挟制|控制|威胁|强迫|软禁|囚禁|羞辱|情敌|竞争|对手|试探|复杂|爱恨|纠葛|纠缠|占有|偏执|执念|吃醋|醋意|嫉妒|警觉|畏惧|惧怕|害怕|失望|寒心|轻蔑|鄙夷|不屑|嫌弃|嘲讽|不再信任|不信任|偏低|很低|极低|较低|完全丧失|荡然无存|\b(?:tense|wary|suspicious|rival|guarded)\b/iu;
@@ -95,6 +96,21 @@ function clean(raw, acceptBlank = true) {
             if (typeof v !== 'string') continue;
             const norm = normalizeRelationPolarity(v);
             if (norm || (v.trim() === '' && acceptBlank)) out.polarity = norm;
+            continue;
+        }
+        if (k === 'addressAs') {
+            if (v === null) {
+                if (acceptBlank) out.addressAs = '';
+                continue;
+            }
+            if (typeof v !== 'string') continue;
+            const stripped = v.replace(/^[\s“”「」『』"'《》<>]+|[\s“”「」『』"'《》<>]+$/gu, '').replace(/\s+/g, ' ').trim();
+            if (!stripped) {
+                if (acceptBlank) out.addressAs = '';
+                continue;
+            }
+            if (stripped.length > 16 || /[<>\r\n。！？；;?!]/u.test(stripped) || ADDRESS_PRONOUN_RE.test(stripped)) continue;
+            out.addressAs = stripped;
             continue;
         }
         if (v === null) out[k] = k === 'evidenceFactId' ? null : '';
@@ -238,6 +254,7 @@ export function relationAt(raw, floor = Infinity, project = null) {
         updatedAtMsg: state.updatedAtMsg,
         ...(state.kind && { kind: state.kind }),
         ...(state.polarity && { polarity: state.polarity }),
+        ...(state.addressAs && { addressAs: state.addressAs }),
         ...(state.keyFactIds?.length && { keyFactIds: [...state.keyFactIds] })
     };
 }

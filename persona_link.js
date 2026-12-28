@@ -52,6 +52,7 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
                 updatedAtMsg: r.updatedAtMsg,
                 ...(r.kind && { kind: r.kind }),
                 ...(polarity && { polarity }),
+                ...(r.addressAs && { addressAs: r.addressAs }),
                 ...(r.keyFactIds?.length && { keyFactIds: [...r.keyFactIds] }),
                 ...(activeRev?.source && { source: activeRev.source })
             });
@@ -88,12 +89,24 @@ export function inspectRelationPair(graph, idA, idB, asOf = null) {
     const nameB = graph.npcs.get(idB)?.name || plainPersonaName(idB) || idB;
 
     const boundIds = new Set();
-    for (const [from, to] of [[idA, idB], [idB, idA]]) {
+    const addressHistory = [];
+    for (const [from, to, fromName, toName] of [[idA, idB, nameA, nameB], [idB, idA, nameB, nameA]]) {
         const rel = graph.getNpcRelationsAtFloor?.(from, cutoff)?.[to];
         for (const fid of rel?.keyFactIds || []) boundIds.add(fid);
         const raw = graph.npcs.get(from)?.relations?.[to];
+        const steps = [];
         for (const rev of raw?.revisions || []) {
-            if (rev.floor <= cutoff && rev.next?.evidenceFactId) boundIds.add(rev.next.evidenceFactId);
+            if (rev.floor > cutoff) continue;
+            if (rev.next?.evidenceFactId) boundIds.add(rev.next.evidenceFactId);
+            if (rev.next?.addressAs) {
+                const prev = steps.at(-1);
+                if (!prev || prev.addressAs !== rev.next.addressAs) {
+                    steps.push({ floor: rev.floor, addressAs: rev.next.addressAs, source: rev.source || 'story' });
+                }
+            }
+        }
+        if (steps.length) {
+            addressHistory.push({ from, to, fromName, toName, steps });
         }
     }
 
@@ -153,6 +166,7 @@ export function inspectRelationPair(graph, idA, idB, asOf = null) {
         idB,
         nameA,
         nameB,
+        addressHistory,
         keyFacts: keyFacts.slice(0, 5),
         sharedTotal: sharedRanked.length,
         sharedFacts: sharedRanked.slice(0, 4),

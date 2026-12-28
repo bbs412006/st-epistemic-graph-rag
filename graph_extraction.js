@@ -11,6 +11,7 @@ import { mergeTurnResponses, splitTurnSources } from './turn_chunks.js';
 import { repairTurnReferences, turnContinuityHint } from './turn_local.js';
 import { reviewTurn } from './turn_review.js';
 import { reconcileRejectedPairs } from './floor_evidence.js';
+import { applyVerifiedAddressForms } from './relation_evidence.js';
 import { quoteMatches, supportedPersonaGrant } from './backfill_evidence.js';
 import { GRAPH_BLOCKS_RE, GRAPH_OPEN_RE, detectTransAmPresence, restoreTransAmLabels } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, looksLikeCardTitleLabel, pendingSilentTurn, proseSignature, reconcileLiveTurnSource, silentSource, turnEvidence, usesTransAmCalendar } from './turn_source.js';
@@ -25,7 +26,8 @@ import { resolveLatestObservedPresence, writingPerspective } from './writing_con
 import { buildSilentTurnExtractionMessages, collectCharacterLoreEntries, indexedLoreCatalog, parseSilentTurnDeltaResponse } from './lore_profile_sync.js';
 import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
-import { archiveState, buildState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { archiveState, buildState, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { checkReplyConsistency, invalidateGuardRecords, storeGuardRecord } from './consistency_guard.js';
 import { apiDiagnosticLines, apiFlowFields, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
@@ -522,6 +524,35 @@ async function _geCommitSilentExtractResult({
             job.partial=true;
             recordSilentFailure(state.source,'分片提取不完整',turnDiagnostics(job,'分片提取不完整'),job,job.partError);
         }
+        if (!parsed.incompleteExtraction && ok !== 'duplicate' && !patching) {
+            const committedEv = realtimeEventAt(graph, messageIndex);
+            const presentIds = committedEv?.participants?.length
+                ? committedEv.participants
+                : (report.participants?.length ? report.participants : [...(graph.messagePresence.get(messageIndex) || [])]);
+            applyVerifiedAddressForms(graph, assistantProse, messageIndex, presentIds, committedEv?.id || null);
+            const pendingGuardList = guardState.findingsByChat?.get(chatId);
+            const existingGuard = Array.isArray(pendingGuardList)
+                ? pendingGuardList.find(r => r && r.floor === messageIndex && !r.consumed && !r.dismissed)
+                : null;
+            if (existingGuard && assistantProse) {
+                const recheck = checkReplyConsistency(graph, {
+                    floor: messageIndex,
+                    prose: assistantProse,
+                    presentNpcs: presentIds
+                });
+                if (!recheck.findings.length) {
+                    invalidateGuardRecords(guardState, chatId, { floor: messageIndex });
+                } else {
+                    storeGuardRecord(guardState, chatId, {
+                        id: existingGuard.id,
+                        floor: messageIndex,
+                        stamp: existingGuard.stamp,
+                        swipe: existingGuard.swipe,
+                        findings: recheck.findings
+                    });
+                }
+            }
+        }
         if (!parsed.incompleteExtraction && ok !== 'duplicate' && !patching && messageIndex >= 30 && graph.facts.size >= 60 && typeof graph.compactTransientMemories === 'function') {
             graph.compactTransientMemories({ currentFloor: messageIndex, minAgeFloors: 24, minFactsThreshold: 60, maxCompactPerRun: 8 });
         }
@@ -1001,6 +1032,13 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         const event = realtimeEventAt(targetGraph, messageId);
         if (event && !event.partialDelta && !event.sourceDeleted && (!event.metadataOnly || event.noNewFacts)) {
             inspectRealtimeResult(targetGraph, event, messageText, options.report);
+            const cleanInlineProse = extractQueryFloorText({ mes: messageText }).text || '';
+            if (cleanInlineProse) {
+                const presentIds = event.participants?.length
+                    ? event.participants
+                    : [...(targetGraph.messagePresence.get(messageId) || [])];
+                applyVerifiedAddressForms(targetGraph, cleanInlineProse, messageId, presentIds, event.id || null);
+            }
             if (!event.reviewPending && messageId >= 30 && targetGraph.facts.size >= 60 && typeof targetGraph.compactTransientMemories === 'function') {
                 targetGraph.compactTransientMemories({ currentFloor: messageId, minAgeFloors: 24, minFactsThreshold: 60, maxCompactPerRun: 8 });
             }

@@ -1051,6 +1051,18 @@ export function createMemoryLogStore({
             return appendEntry(cid, entry);
         },
 
+        updateOpStats(chatId, logId, patch = {}) {
+            const cid = String(chatId || '').trim();
+            if (!cid || !logId || !patch || typeof patch !== 'object') return null;
+            const list = loadChat(cid);
+            const target = list.find(e => e.id === logId && e.kind === 'op');
+            if (!target) return null;
+            target.stats = { ...(target.stats || {}), ...patch };
+            encoded.delete(target);
+            persistChat(cid, list);
+            return copyEntry(target);
+        },
+
         appendRecall(chatId, payload = {}) {
             const cid = String(chatId || '').trim();
             if (!cid) return null;
@@ -1129,6 +1141,8 @@ export function createMemoryLogStore({
                 items,
                 historicalItems: Array.isArray(payload.historicalItems) ? payload.historicalItems.map(normalizeRecallItem).filter(Boolean) : [],
                 runnerUpCandidates,
+                ...(Array.isArray(payload.reunionAnchors) && payload.reunionAnchors.length ? { reunionAnchors: payload.reunionAnchors.slice(0, 4) } : {}),
+                ...(payload.guardCalibration?.text ? { guardCalibration: { source: payload.guardCalibration.source || 'auto', floor: payload.guardCalibration.floor ?? null, lines: (payload.guardCalibration.lines || []).slice(0, 2) } } : {}),
                 aiEval: null
             };
             setDelivery(entry, entry.triggerType === 'preview' ? 'preview' : 'selected');

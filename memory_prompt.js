@@ -10,18 +10,22 @@ import { threadHint } from './narrative_threads.js';
 import { selectSubjectiveRelations } from './epistemic_feedback.js';
 import { selectRelevantNpcChapters } from './chapter_consolidation.js';
 import { collectOpenEpistemicQuestions } from './epistemic_evolution.js';
+import { computeReunionAnchor } from './reunion_anchor.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 
 function formatRelationBrief(graph, r) {
     const kind = typeof r?.kind === 'string' ? r.kind.trim() : '';
     const stance = typeof r?.stance === 'string' ? r.stance.trim() : '';
     const trust = typeof r?.trust === 'string' ? r.trust.trim() : '';
+    const addressAs = typeof r?.addressAs === 'string' ? r.addressAs.trim() : '';
     const note = typeof r?.note === 'string' ? r.note.trim() : '';
     const headParts = [];
     if (kind) headParts.push(kind);
     if (stance && stance !== kind) headParts.push(stance);
     const labelHead = headParts.join('·');
-    const summary = [labelHead, trust].filter(Boolean).join('/') || '关注';
+    const summaryBase = [labelHead, trust].filter(Boolean).join('/');
+    const addrPart = addressAs && addressAs !== String(r?.target || '').trim() ? `称呼「${addressAs}」` : '';
+    const summary = [summaryBase, addrPart].filter(Boolean).join('·') || '关注';
     const refIds = Array.isArray(r?.keyFactIds)
         ? r.keyFactIds
             .map(fid => graph?.facts?.get?.(fid))
@@ -51,7 +55,7 @@ export function _liveRecall(graph, npc, item, floor) {
 /**
  * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
  */
-export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
+export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, outReunionAnchors = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (graph.archivedNpcs.has(resolvedNpc)) return '';
@@ -164,6 +168,17 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
             .map(ch => `- [${ch.title}] ${ch.summary}`)
             .join('\n');
         rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的主观阶段记忆结晶（仅本人视角）】：\n${escapeXmlCloseTags(chapLines)}`);
+    }
+    if (!tightBudget && rOpts.reunionAnchor !== false && Number.isInteger(retrievalCutoff)) {
+        const reunion = computeReunionAnchor(graph, resolvedNpc, retrievalCutoff, {
+            presentNpcs: queryContext?.presentNpcs || [],
+            currentStoryTime: graph.calendarAt?.(retrievalCutoff, presetCalendar) || currentStoryTime,
+            presetCalendar
+        });
+        if (reunion?.line) {
+            rawSupplemental.unshift(reunion.line);
+            if (Array.isArray(outReunionAnchors)) outReunionAnchors.push(reunion);
+        }
     }
     if (!tightBudget && sortedActive.length) {
         const openDoubts = collectOpenEpistemicQuestions(graph, resolvedNpc, sortedActive.map(e => e.item), retrievalCutoff, { maxItems: 2 });
@@ -317,6 +332,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         outInjectedByNpc = null,
         outRecallDetails = null,
         outSceneMerged = null,
+        outReunionAnchors = null,
         presentNpcs = null,
         focusNpcs = null,
         rerankCandidates = null,
@@ -404,6 +420,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const rawPrivateSuppByNpc = new Map();
     const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
     const sceneStoryTime = graph.calendarAt(sceneCutoff,presetCalendar);
+    const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     for (const npc of npcs) {
         // The owner may know their profession, injuries and location; an
         // observer must obtain these through their own observations. Even a
@@ -417,6 +434,17 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             suppItems.push({ line: escapeXmlCloseTags(`- [内在固有底细（仅本人可见）] ${pInfo.privateText}`), priority: 0.86, card:true });
         }
         const { queryText, presentNpcs } = queries.get(npc);
+        if (maxPromptChars >= 512 && rOpts.reunionAnchor !== false && Number.isInteger(sceneCutoff)) {
+            const reunion = computeReunionAnchor(graph, npc, sceneCutoff, {
+                presentNpcs,
+                currentStoryTime: sceneStoryTime,
+                presetCalendar
+            });
+            if (reunion?.line) {
+                suppItems.push({ line: `- ${reunion.line}`, priority: 0.98 });
+                if (Array.isArray(outReunionAnchors)) outReunionAnchors.push(reunion);
+            }
+        }
         const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
         const npcCmts = graph.getProactiveCommitmentsForNpc(npc, {
             autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
@@ -477,7 +505,6 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
 
     const currentStoryTime = graph.timeAnchor?.currentLabel || graph.timeAnchor?.baseLabel || '';
     const currentFloor = Number.isInteger(graph.timeAnchor?.currentFloor) ? graph.timeAnchor.currentFloor : null;
-    const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
 
     const isSharedLimited = ({ holders, fact }) => holders.size < npcs.length || observedPresent.some(id => !holders.has(id)) ||
         Boolean(fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length || fact?.inferenceTarget);

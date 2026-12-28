@@ -216,11 +216,12 @@ function record(m, a, b, editable, mark) {
     const caption=`<span class="egm-rc-direction"><b>${esc(m.name(a))}</b> ${icon('forward')} <b>${esc(m.name(b))}</b></span>`;
     const pol=r ? edgePolarity(r) : '';
     const kindBadge=r?.kind ? `<span class="egm-rc-kind" data-polarity="${esc(pol)}">${esc(r.kind)}</span>` : '';
+    const addrBadge=r?.addressAs ? `<span class="egm-rc-addr">称「${esc(r.addressAs)}」</span>` : '';
     const state=r
-        ? (r.stance || !r.kind ? `<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>` : '')
+        ? (r.stance || (!r.kind && !r.addressAs) ? `<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>` : '')
         : '<small>暂无记录</small>';
     return `<div class="egm-rc-record" data-star="${mark}"${pol ? ` data-polarity="${esc(pol)}"` : ''} ${pairAttrs(a,b)}>
-      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
+      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${addrBadge}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
       ${r?`<p>${r.trust?`<span>信任${esc(r.trust)}</span>`:''}${esc(r.note || '')}</p>`:''}
     </div>`;
 }
@@ -554,7 +555,8 @@ class Chart {
             if (info) {
                 const gap = info.infoGap || {};
                 const hasAnyData = (info.keyFacts?.length || 0) > 0 || (info.sharedTotal || 0) > 0 ||
-                    (gap.aOnlyCount || 0) > 0 || (gap.bOnlyCount || 0) > 0;
+                    (gap.aOnlyCount || 0) > 0 || (gap.bOnlyCount || 0) > 0 ||
+                    (info.addressHistory?.length || 0) > 0;
                 const jumpBtn = typeof this.actions.onFilterMatrix === 'function'
                     ? button('filterMatrix', '在记忆矩阵中查看两人记忆', `在记忆矩阵中筛选 ${info.nameA} 与 ${info.nameB} 的记忆`, `class="egm-rc-filter-btn" ${pairAttrs(a, b)}`)
                     : '';
@@ -565,6 +567,12 @@ class Chart {
                         `<span class="egm-rc-gap-pill${gap.aOnlySecretCount ? ' is-secret' : ''}">${esc(info.nameA)} 独知 ${gap.aOnlyCount || 0} 条${gap.aOnlySecretCount ? `（${gap.aOnlySecretCount}秘密）` : ''}</span>`,
                         `<span class="egm-rc-gap-pill${gap.bOnlySecretCount ? ' is-secret' : ''}">${esc(info.nameB)} 独知 ${gap.bOnlyCount || 0} 条${gap.bOnlySecretCount ? `（${gap.bOnlySecretCount}秘密）` : ''}</span>`
                     ].join('');
+                    const addrSection = info.addressHistory?.length
+                        ? `<div class="egm-rc-mem-group"><div class="egm-rc-mem-label">互称演变</div>${info.addressHistory.map(row => {
+                            const trail = row.steps.map(st => `${Number.isInteger(st.floor) ? `#${st.floor} ` : ''}称「${esc(st.addressAs)}」`).join(' → ');
+                            return `<div class="egm-rc-mem-item"><span class="egm-rc-mem-id">${esc(row.fromName)}→${esc(row.toName)}</span>${trail}</div>`;
+                        }).join('')}</div>`
+                        : '';
                     const keySection = info.keyFacts?.length
                         ? `<div class="egm-rc-mem-group"><div class="egm-rc-mem-label">关系关键依据</div>${info.keyFacts.slice(0, 3).map(fmtFact).join('')}</div>`
                         : '';
@@ -586,7 +594,7 @@ class Chart {
                     linkage = `<div class="egm-rc-linkage" ${pairAttrs(a, b)}>
                         <div class="egm-rc-linkage-head"><span class="egm-rc-linkage-title">记忆联动与信息差</span>${jumpBtn}</div>
                         <div class="egm-rc-gap-bar">${pills}</div>
-                        ${keySection}${sharedSection}${gapSection}
+                        ${addrSection}${keySection}${sharedSection}${gapSection}
                     </div>`;
                 }
             }

@@ -3468,7 +3468,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.ok(typeof html === 'string' && html.includes('data-state="auditReport"'), 'R3-#9: 切换聊天后执行 panelHtml 必须正常生成 HTML 而不抛 ReferenceError');
         assert.equal(pt.getMatrixChat(), '', 'R3-#9: panelHtml 检测到聊天已切换时必须重置过期 matrixDetailChatId');
 
-        // R3-#11: 打开 overview 标签后点击 auditMemory 必须自动切换到 settings、填充报告、弹出计数提示并滚动可见
+        // R3-#11: 打开 overview 标签后点击 auditMemory 应留在 overview 就地展示体检卡片、填充报告、弹出计数提示并滚动可见
         assert.equal(pt.openMemoryCenter('overview'), true);
         await pt.handleClick({
             target: {
@@ -3476,7 +3476,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             }
         });
         activeTabSeen = pt.getTab();
-        assert.equal(activeTabSeen, 'settings', 'R3-#11: 在总览页点击体检后必须自动切换到 settings 页以展示报告');
+        assert.equal(activeTabSeen, 'overview', 'R3-#11: 在总览页点击体检后应留在 overview 页就地展示报告');
         assert.equal(auditNode.hidden, false, 'R3-#11: auditReport 必须取消隐藏');
         assert.ok(auditNode.textContent.includes('"conflicts"'), 'R3-#11: auditReport 必须填入 JSON 体检结果');
         assert.ok(noticeNode.textContent.includes('冲突 1 项') && noticeNode.textContent.includes('重复 2 项'), 'R3-#11: 必须给出含冲突与重复数量的结果提示');

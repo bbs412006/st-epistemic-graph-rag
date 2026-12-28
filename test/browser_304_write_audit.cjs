@@ -1,5 +1,6 @@
 // Local Chromium fixture. No external APIs, credentials or saved chats.
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
 const {chromium}=require('playwright');
 const {shell,css,modules,bootstrap,opts}=require('./browser_170.cjs');
 
@@ -99,7 +100,8 @@ async function verify(browser,width) {
     } finally {await page.close();}
 }
 (async()=>{
-    const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH || '/usr/bin/chromium'});
+    const executablePath=process.env.CHROMIUM_PATH||(fs.existsSync('/usr/bin/chromium')?'/usr/bin/chromium':undefined);
+    const browser=await chromium.launch({headless:true,...(executablePath?{executablePath}:{})});
     try {for(const w of opts.widths.split(',').map(Number)) await verify(browser,w);}
     finally {await browser.close();}
 })().catch(err=>{console.error(err);process.exitCode=1;});

@@ -431,6 +431,23 @@ export function extractHeuristicRelationsFromLore(npcName, combinedText) {
             continue;
         }
 
+        // Pattern 1b: Explicit address-form line or clause in lorebook: 对X称呼：阿昭 / 称呼X为“阿昭”
+        const explicitAddr = /(?:^|[。；;•\-*·【\[\s])(?:对([\p{L}\d·{}]{2,18}?)的?称呼\s*[：:】\]][ \t]*[「“『"]?([^」”』"，。！？；\r\n]{1,16})[」”』"]?|称呼([\p{L}\d·{}]{2,18}?)(?:为|作)[「“『"]?([^」”』"，。！？；\r\n]{1,16})[」”』"]?)(?:[。；;]|$)/u.exec(line);
+        if (explicitAddr) {
+            const rawT = explicitAddr[1] || explicitAddr[3];
+            const rawA = (explicitAddr[2] || explicitAddr[4] || '').trim();
+            const target = cleanLoreRelationTarget(rawT, npcName);
+            if (target && rawA) {
+                const existing = results.find(r => r.target.toLowerCase() === target.toLowerCase());
+                if (existing) existing.addressAs = rawA.slice(0, 16);
+                else if (results.length < 6) {
+                    seen.add(target.toLowerCase());
+                    results.push({ target, kind: '', stance: '', polarity: '', note: '', addressAs: rawA.slice(0, 16) });
+                }
+            }
+            continue;
+        }
+
         // Pattern 2: Bond-role labeled line: 师尊：陆沉（敬畏） / 死敌：血玲珑，积怨已深
         const bondLine = /^(?:[•\-*·]\s*)?(师徒|师尊|师父|师兄|师姐|师弟|师妹|徒弟|弟子|仇敌|死敌|宿敌|死对头|情敌|盟友|挚友|好友|密友|恋人|道侣|未婚妻|未婚夫|主仆|旧主|恩人|青梅竹马|义兄|义妹|兄妹|姐弟|父子|母女|搭档|上司|下属|同门|故友|旧识)\s*[：:]\s*([\p{L}\d·]{2,16})(?:[（(，,、：:\s]+(.{1,100}))?$/u.exec(line);
         if (bondLine) {
@@ -596,6 +613,7 @@ export function extractLocalLoreSeed(ctx, npcName, aliases = [], entries = [], {
                 target: resolveLorePlaceholders(r.target, { userName, charName }),
                 kind: resolveLorePlaceholders(r.kind, { userName, charName }),
                 stance: resolveLorePlaceholders(r.stance, { userName, charName }),
+                ...(r.addressAs ? { addressAs: resolveLorePlaceholders(r.addressAs, { userName, charName }) } : {}),
                 note: resolveLorePlaceholders(r.note, { userName, charName })
             })).filter(r => cleanLoreRelationTarget(r.target, cleanName));
         }
@@ -627,12 +645,12 @@ export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor
         for (const rev of existingRevs) {
             if (!rev || rev.source === 'lorebook') continue;
             const next = rev.next || rev;
-            for (const k of ['kind', 'stance', 'polarity', 'trust', 'note']) {
+            for (const k of ['kind', 'stance', 'polarity', 'trust', 'addressAs', 'note']) {
                 if (typeof next[k] === 'string' && next[k].trim()) higherFields.add(k);
             }
         }
         if (existingRec && !Array.isArray(existingRec.revisions)) {
-            for (const k of ['kind', 'stance', 'polarity', 'trust', 'note']) {
+            for (const k of ['kind', 'stance', 'polarity', 'trust', 'addressAs', 'note']) {
                 if (typeof existingRec[k] === 'string' && existingRec[k].trim()) higherFields.add(k);
             }
         }
@@ -641,13 +659,15 @@ export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor
         if (typeof raw.stance === 'string' && raw.stance.trim() && !higherFields.has('stance')) patch.stance = raw.stance.trim().slice(0, 40);
         if (typeof raw.polarity === 'string' && raw.polarity.trim() && !higherFields.has('polarity')) patch.polarity = raw.polarity.trim();
         if (typeof raw.trust === 'string' && raw.trust.trim() && !higherFields.has('trust')) patch.trust = raw.trust.trim().slice(0, 24);
+        if (typeof raw.addressAs === 'string' && raw.addressAs.trim() && !higherFields.has('addressAs')) patch.addressAs = raw.addressAs.trim().slice(0, 16);
         if (typeof raw.note === 'string' && raw.note.trim() && !higherFields.has('note')) patch.note = raw.note.trim().slice(0, 120);
-        if (!patch.kind && !patch.stance && !patch.trust && !patch.note) continue;
+        if (!patch.kind && !patch.stance && !patch.trust && !patch.addressAs && !patch.note) continue;
         const current = targetGraph.getNpcRelationsAtFloor?.(owner, writeFloor, false)?.[target];
         if (current &&
             (!patch.kind || (current.kind || '') === patch.kind) &&
             (!patch.stance || (current.stance || '') === patch.stance) &&
             (!patch.trust || (current.trust || '') === patch.trust) &&
+            (!patch.addressAs || (current.addressAs || '') === patch.addressAs) &&
             (!patch.note || (current.note || '') === patch.note)) continue;
         const res = targetGraph._writeRelation?.(owner, target, patch, {
             floor: writeFloor,

@@ -10,7 +10,8 @@ import { getContext } from '../../../extensions.js';
 import * as extensionHost from '../../../extensions.js';
 import * as hostScript from '../../../../script.js';
 import { createExtensionUpdater, installedExtension } from './extension_update.js';
-import { abortActiveRerank, floorState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, floorState, guardState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { armGuardRegeneration, dismissGuardFinding } from './consistency_guard.js';
 import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
@@ -34,7 +35,7 @@ import { inspectTransamArchive } from './archive_coverage.js';
 import { shareBackfillFact } from './backfill_merge.js';
 import { findHaroHiddenBlockingTransAm, restoreGhostHiddenFloors } from './ghost_hide.js';
 import { auditMemory } from './memory_audit.js';
-import { inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, transamWindowCoordinated } from './writing_context.js';
+import { computeVisibleFullFloors, inferLatestSceneLocation, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, resolveVisiblePresentNpcsForNpc, transamWindowCoordinated } from './writing_context.js';
 import { previewBackfill } from './backfill_inspection.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { startNpcRepair } from './npc_repair_task.js';
@@ -219,7 +220,7 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'consistencyGuard', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
         if (patch.enabled === false) abortActiveRerank();
         if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
         if (patch.enabled === false) pauseRealtimeBuild();
@@ -238,12 +239,12 @@ export const wandActions = {
                 if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
                 if (key === 'memorySort' && !['frequent','rare','newest','oldest'].includes(patch[key])) continue;
                 if(key==='uiTheme'&&!['auto','transam','haro-blue','haro-mint','sakura-glow','amber-gold','violet-nebula','cyan-mech','slate-minimal','paper-light'].includes(patch[key]))continue;
-                if (key === 'autoCommitments' && typeof patch[key] !== 'boolean') continue;
+                if ((key === 'autoCommitments' || key === 'consistencyGuard') && typeof patch[key] !== 'boolean') continue;
                 if (key === 'commitmentCooldown' && (!Number.isInteger(patch[key]) || patch[key]<0 || patch[key]>100)) continue;
                 if (key === 'recallV2') {
                     if (patch.recallV2 && typeof patch.recallV2 === 'object') {
                         const prev = s.recallV2 && typeof s.recallV2 === 'object' ? { ...s.recallV2 } : {};
-                        for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'rrfFusion', 'episodeLlmSummary']) {
+                        for (const k of ['queryExpansion', 'mmr', 'strength', 'salience', 'episodes', 'episodeHeaders', 'theoryOfMind', 'reunionAnchor', 'rrfFusion', 'episodeLlmSummary']) {
                             if (typeof patch.recallV2[k] === 'boolean') prev[k] = patch.recallV2[k];
                         }
                         s.recallV2 = prev;
@@ -520,8 +521,14 @@ export const wandActions = {
         if (!chatId || chatId !== storeState.activeGraphChatId) return null;
         const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
         bindCurrentPersona(getContext());
-        return graph.knowledgeView({chatId, maxFloor, asOf,
+        const detail = graph.knowledgeView({chatId, maxFloor, asOf,
             log:asOf == null ? wandActions.getMatrixLogState?.() : null}).inspect(npcId, factId);
+        if (detail && typeof graph.getEpistemicEvolution === 'function') {
+            const cutoff = asOf == null ? maxFloor : asOf;
+            const arc = graph.getEpistemicEvolution(npcId, factId, cutoff);
+            if (arc?.hasEvolution) detail.epistemicArc = arc;
+        }
+        return detail;
     },
     inspectNpc(npcId, { forMemoryList = false } = {}) {
         const activeProtag = graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !graph.isNpcArchived?.(graph.activePersonaId) ? graph.activePersonaId : '';
@@ -532,13 +539,48 @@ export const wandActions = {
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
         const counts = graph.getRecallCounts(resolved);
+        const maxFloor = Math.max(0, (getContext()?.chat?.length || 0) - 1);
         const items = [];
+        const tierSummary = { core: 0, long_term: 0, episodic: 0, transient: 0, compacted: 0 };
+        const openQuestions = [];
+        const openQSeen = new Set();
         for (const [fid, stored] of edges) {
             const fact = graph.facts.get(fid);
             if (!fact) continue;
             const event = graph.events.get(fact.eventId);
             const eligible = graph._evidenceAt(resolved, fid);
             const edge = eligible || stored;
+            const memoryTier = typeof graph.classifyMemoryTier === 'function' ? graph.classifyMemoryTier(fact, edge) : (fact.isCore ? 'core' : 'episodic');
+            const compacted = fact.compacted && typeof fact.compacted === 'object' ? { ...fact.compacted } : null;
+            const status = !eligible && !stored.forgotten && !fact.authorRevoked?.includes(resolved)
+                ? 'invalid' : graph.knowledgeStatus(resolved, fact, edge);
+            if (!['forgotten', 'revoked', 'invalid'].includes(status)) {
+                if (Object.hasOwn(tierSummary, memoryTier)) tierSummary[memoryTier]++;
+                if (compacted) tierSummary.compacted++;
+            }
+            let epistemicArc = null;
+            const maybeEvo = eligible && !['forgotten', 'revoked', 'invalid'].includes(status) && (
+                (Array.isArray(stored.history) && stored.history.length > 0) ||
+                Boolean(fact.supersedesFactId) ||
+                (Array.isArray(edge.basisFactIds) && edge.basisFactIds.length > 0) ||
+                Boolean(edge.conflictRumor) ||
+                edge.sourceType === 'INFERRED' ||
+                edge.sourceType === 'RUMOR_FALSE'
+            );
+            if (maybeEvo && typeof graph.getEpistemicEvolution === 'function') {
+                const arc = graph.getEpistemicEvolution(resolved, fid, maxFloor);
+                if (arc?.hasEvolution) {
+                    epistemicArc = arc;
+                    if (openQuestions.length < 3 && Array.isArray(arc.openQuestions)) {
+                        for (const q of arc.openQuestions) {
+                            if (q && !openQSeen.has(q) && openQuestions.length < 3) {
+                                openQSeen.add(q);
+                                openQuestions.push({ text: q, factId: fid, shortId: fact.shortId || fid, messageId: fact.messageId });
+                            }
+                        }
+                    }
+                }
+            }
             items.push({
                 factId: fact.id,
                 recallCount: counts.get(fid) || 0,
@@ -547,16 +589,17 @@ export const wandActions = {
                 orderIndex: Number.isInteger(fact.orderIndex) ? fact.orderIndex : 0,
                 storyTime: graph.normalizeStoryTime(fact.timestamp),
                 repairSource: event?.npcRepair || null,
-                status: !eligible && !stored.forgotten && !fact.authorRevoked?.includes(resolved)
-                    ? 'invalid' : graph.knowledgeStatus(resolved, fact, edge),
+                status,
                 sourceStamp: event?.floorStamp || event?.backfill?.stamp || event?.npcRepair?.stamp,
                 swipe: event?.swipe,
                 content: fact.content,
                 distortedContent: edge.distortedContent || null,
                 isSecret: Boolean(fact.isSecret),
                 isCore: Boolean(fact.isCore),
-                memoryTier: typeof graph.classifyMemoryTier === 'function' ? graph.classifyMemoryTier(fact, edge) : (fact.isCore ? 'core' : 'episodic'),
-                compacted: fact.compacted && typeof fact.compacted === 'object' ? { ...fact.compacted } : null,
+                memoryTier,
+                manualTier: fact.memoryTier || '',
+                compacted,
+                ...(epistemicArc ? { epistemicArc } : {}),
                 entities: Array.isArray(fact.entities) ? [...fact.entities] : [],
                 keywords: Array.isArray(fact.keywords) ? [...fact.keywords] : [],
                 sourceType: edge.sourceType,
@@ -620,6 +663,21 @@ export const wandActions = {
         const aliasInfo = typeof graph.inspectNpcAliases === 'function'
             ? graph.inspectNpcAliases(resolved)
             : { aliasMeta: [], aliasCandidates: [] };
+        const rawCommitments = typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [];
+        let commitments = rawCommitments;
+        const hasCausalCommitment = rawCommitments.some(c => !['fulfilled', 'cancelled', 'breached'].includes(c.status) &&
+            ((Array.isArray(c.prerequisites) && c.prerequisites.length > 0) || (Array.isArray(c.dependsOnIds) && c.dependsOnIds.length > 0)));
+        if (hasCausalCommitment && typeof graph.evaluateCommitmentCausality === 'function') {
+            const visibleRows = typeof graph.collectCommitmentVisibleFacts === 'function'
+                ? graph.collectCommitmentVisibleFacts(resolved, maxFloor)
+                : null;
+            commitments = rawCommitments.map(c => {
+                if (['fulfilled', 'cancelled', 'breached'].includes(c.status)) return c;
+                if (!c.prerequisites?.length && !c.dependsOnIds?.length) return c;
+                const causality = graph.evaluateCommitmentCausality(c.id, resolved, maxFloor, visibleRows ? { visibleRows } : {});
+                return causality ? { ...c, causality } : c;
+            });
+        }
         return {
             npcId: resolved,
             name: npcObj?.name || resolved,
@@ -628,12 +686,14 @@ export const wandActions = {
             aliasCandidates: aliasInfo.aliasCandidates,
             abilities: npcObj?.abilities || [],
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
-            continuity: typeof graph.getCharacterContinuity === 'function' ? graph.getCharacterContinuity(resolved, Math.max(0, (getContext()?.chat?.length || 0) - 1)) : null,
+            continuity: typeof graph.getCharacterContinuity === 'function' ? graph.getCharacterContinuity(resolved, maxFloor) : null,
             relations: currentRelations(graph,resolved),
-            threads: listNpcThreads(graph,resolved,Math.max(0,(getContext()?.chat?.length || 0)-1)),
-            commitments: typeof graph.listCommitments === 'function' ? graph.listCommitments({ npcId: resolved }) : [],
+            threads: listNpcThreads(graph,resolved,maxFloor),
+            commitments,
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
             items,
+            tierSummary,
+            openQuestions,
             leakAlerts,
             autoLeakCorrections,
             learnedAliases: npcLearnedAliases,
@@ -979,6 +1039,7 @@ export const wandActions = {
             const outMerged = [];
             const outInjected = new Map();
             const wokenCommitments = [];
+            const reunionAnchors = [];
             const prompt = await graph.buildSceneEpistemicPrompt(requested, rawChat.length, queryText, {
                 presetCalendar: usesTransAmCalendar(),
                 topK,
@@ -992,6 +1053,7 @@ export const wandActions = {
                 outCommitmentReminders:wokenCommitments,
                 outRecallDetails: outDetails,
                 outSceneMerged: outMerged,
+                outReunionAnchors: reunionAnchors,
                 customPrompts: s.customPrompts
             });
             checkView();
@@ -1004,6 +1066,7 @@ export const wandActions = {
                 prompt,
                 items: outMerged.map(recallDisplayItem),
                 wokenCommitments,
+                reunionAnchors,
                 elapsedMs: Math.round(Math.max(0, nowMs() - t0))
             };
         }
@@ -1031,8 +1094,10 @@ export const wandActions = {
         checkView();
         const emitted = [];
         const wokenCommitments = [];
+        const reunionAnchors = [];
         const prompt = graph.buildEpistemicPrompt({
             outCommitmentReminders:wokenCommitments,
+            outReunionAnchors: reunionAnchors,
             npcId: resolvedNpc,
             activeFacts: res.activeFacts,
             coreFacts: res.coreFacts,
@@ -1056,9 +1121,121 @@ export const wandActions = {
             items: items.map(recallDisplayItem),
             runnerUpCandidates: meta.runnerUpCandidates || [],
             wokenCommitments,
+            reunionAnchors,
             relations: currentRelations(graph, resolvedNpc),
             profile: graph.getNpcProfile(resolvedNpc),
             elapsedMs: Math.round(Math.max(0, nowMs() - t0))
+        };
+    },
+    explainRecallMiss(opts = {}) {
+        const cid = currentChatId();
+        if (!cid || cid !== storeState.activeGraphChatId) {
+            return { ok: false, error: '当前聊天图谱尚未载入', results: [] };
+        }
+        const ctx = getContext();
+        const rawChat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const s = getSettings();
+        const topK = normalizeTopK(Number(opts.topK) || s.topK);
+        const maxPromptChars = normalizeMaxPromptChars(Number(opts.maxPromptChars) || Number(s.maxPromptChars) || 3200);
+        const logEntry = opts.logId && memoryLogStore ? memoryLogStore.getEntry(cid, opts.logId) : null;
+        const activeProtag = graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !graph.isNpcArchived?.(graph.activePersonaId) ? graph.activePersonaId : '';
+        const firstActiveNpc = activeProtag || Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || '';
+        const rawSpeaker = String(opts.speaker || logEntry?.speaker || '').trim() || resolveActiveNpc() || firstActiveNpc;
+        const resolvedNpc = graph.resolveNpcId(rawSpeaker);
+        const turnQuery = String(opts.queryText ?? logEntry?.queryText ?? '').trim();
+        const currentMsgId = Number.isInteger(opts.currentMsgId)
+            ? opts.currentMsgId
+            : (Number.isInteger(logEntry?.retrievalMsgId) ? logEntry.retrievalMsgId : rawChat.length);
+        const presentNpcs = Array.isArray(opts.presentNpcs) && opts.presentNpcs.length
+            ? opts.presentNpcs
+            : (Array.isArray(logEntry?.presentNpcs) && logEntry.presentNpcs.length
+                ? logEntry.presentNpcs
+                : (resolvedNpc ? resolveVisiblePresentNpcsForNpc(rawChat, resolvedNpc, currentMsgId) : []));
+        const sliceLen = Math.min(rawChat.length, Number.isFinite(currentMsgId) ? currentMsgId : rawChat.length);
+        const chatSlice = rawChat.slice(0, sliceLen);
+        const floors = chatSlice.map((_, i) => i);
+        const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+        const rawCutoff = Math.max(0, chatSlice.length - recentWindow);
+        const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+        const visibleFloors = (chatSlice.length && resolvedNpc && !opts.ignoreRecentWindow && typeof computeVisibleFullFloors === 'function')
+            ? computeVisibleFullFloors(chatSlice, floors, rawChat, cutoff, resolvedNpc, false, s, graph)
+            : null;
+        return graph.diagnoseFactRecall({
+            npcId: resolvedNpc,
+            target: String(opts.target || '').trim(),
+            turnQuery,
+            currentMsgId,
+            topK,
+            maxPromptChars,
+            queryContext: { presentNpcs, turnText: turnQuery, queryText: turnQuery },
+            recallOptions: { ...s.recallV2, autoCommitments: false },
+            visibleFullFloors: visibleFloors instanceof Set && visibleFloors.size ? visibleFloors : null,
+            hiddenFloorCeiling: null
+        });
+    },
+    dismissGuardFinding(opts = {}) {
+        const cid = currentChatId();
+        if (!cid) return { ok: false, error: '未打开聊天' };
+        const floor = Number.isInteger(Number(opts.floor)) ? Number(opts.floor) : null;
+        const recordId = String(opts.recordId || '').trim();
+        const logId = String(opts.logId || '').trim();
+        dismissGuardFinding(guardState, cid, { floor, recordId });
+        if (logId && memoryLogStore?.updateOpStats) {
+            memoryLogStore.updateOpStats(cid, logId, { guardStatus: 'dismissed' });
+        }
+        refreshMemoryPanel();
+        return { ok: true };
+    },
+    armGuardRegenerate(opts = {}) {
+        const cid = currentChatId();
+        if (!cid) return { ok: false, triggered: false, error: '未打开聊天' };
+        const floor = Number.isInteger(Number(opts.floor)) ? Number(opts.floor) : null;
+        const recordId = String(opts.recordId || '').trim();
+        const logId = String(opts.logId || '').trim();
+        const entry = logId && memoryLogStore ? memoryLogStore.getEntry(cid, logId) : null;
+        const fallbackFindings = Array.isArray(entry?.stats?.findings) ? entry.stats.findings.map(f => ({
+            ...f,
+            calibrationHint: f.kind === 'secret_leak'
+                ? `【视角校准】${f.npcName || f.npcId || '该角色'}对未亲历的隐秘事项不知情，若上轮口误请自然圆回试探、猜测或转移话题。`
+                : `【状态校准】${f.summary || '请按既有角色状态保持连续性。'}`
+        })) : [];
+        const armed = armGuardRegeneration(guardState, cid, { floor, recordId, findings: fallbackFindings });
+        if (!armed.ok) {
+            return { ok: false, triggered: false, error: '该条告警已过期或无可注入校准项' };
+        }
+        if (logId && memoryLogStore?.updateOpStats) {
+            memoryLogStore.updateOpStats(cid, logId, { guardStatus: 'armed' });
+        }
+        let triggered = false;
+        const ctx = getContext();
+        const rawChat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+        const lastRealIdx = rawChat.findLastIndex(m => m && !m.is_system);
+        const canAutoRegen = Number.isInteger(armed.floor) && lastRealIdx === armed.floor && !rawChat[lastRealIdx]?.is_user;
+        if (canAutoRegen) {
+            try {
+                if (typeof hostScript?.Generate === 'function') {
+                    void hostScript.Generate('regenerate');
+                    triggered = true;
+                } else if (typeof globalThis?.Generate === 'function') {
+                    void globalThis.Generate('regenerate');
+                    triggered = true;
+                } else if (typeof document !== 'undefined') {
+                    const btn = document.querySelector('#option_regenerate');
+                    if (btn && typeof btn.click === 'function') {
+                        btn.click();
+                        triggered = true;
+                    }
+                }
+            } catch {
+                triggered = false;
+            }
+        }
+        refreshMemoryPanel();
+        return {
+            ok: true,
+            triggered,
+            floor: armed.floor,
+            message: triggered ? '已携带状态校准触发重生成' : '纠偏校准已就绪，请点击重生成即可生效'
         };
     },
     inspectNpcDetails(npcId) {
@@ -1189,8 +1366,13 @@ export const wandActions = {
             const fact = graph.resolveFactRef(factId);
             const original = fact?.content;
             const res = graph.editFactAndNpcEdge(factId, npcId, patch);
-            if (res?.changed) {
-                if (fact) fact.authorOriginalContent ??= original;
+            let tierChanged = false;
+            if (patch.memoryTier !== undefined && typeof graph.setFactMemoryTier === 'function') {
+                tierChanged = Boolean(graph.setFactMemoryTier(factId, patch.memoryTier));
+            }
+            const changed = Boolean(res?.changed || tierChanged);
+            if (changed) {
+                if (fact && res?.changed) fact.authorOriginalContent ??= original;
                 const settled = Number.isInteger(fact?.messageId) && settlePendingFloor(graph, fact.messageId, getContext());
                 await persistCurrentGraph(chatId);
                 if (settled) await syncGhostHiddenFloors(getContext());
@@ -1201,7 +1383,7 @@ export const wandActions = {
                 });
                 uiHooks.updateStatus();
             }
-            return res;
+            return { ...(res || { ok: Boolean(fact) }), ok: Boolean(res?.ok || tierChanged), changed };
         });
     },
     async addManualFact(opts = {}) {

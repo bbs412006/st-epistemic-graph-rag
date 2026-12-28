@@ -151,6 +151,7 @@ export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, rea
             updatedAtMsg: row.updatedAtMsg,
             ...(row.kind && { kind: graph._safeRelationText(row.kind) }),
             ...(row.polarity && { polarity: row.polarity }),
+            ...(row.addressAs && { addressAs: graph._safeRelationText(row.addressAs) }),
             ...(verifiedKeyIds.length && { keyFactIds: verifiedKeyIds })
         };
         out[display] = entry;

@@ -138,6 +138,19 @@ export function rebuildDerivedIndexes(graph) {
     graph._episodeCache?.clear?.();
 }
 
+function pruneAddressCandidates(graph, mapFloor) {
+    if (!(graph?._addressCandidates instanceof Map) || !graph._addressCandidates.size) return;
+    for (const [key, floors] of [...graph._addressCandidates.entries()]) {
+        const next = new Set();
+        for (const f of floors || []) {
+            const mapped = mapFloor(f);
+            if (Number.isInteger(mapped) && mapped >= 0) next.add(mapped);
+        }
+        if (next.size) graph._addressCandidates.set(key, next);
+        else graph._addressCandidates.delete(key);
+    }
+}
+
 export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false, pruneRelationFacts = false } = {}) {
     unconsolidateEpisodesTouching(graph, { floorIndex });
     const removedEventIds = new Set();
@@ -205,6 +218,7 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
         graph.verifiedRecalls.delete(id);
     }
     updateAliasSources(graph,at=>at===floorIndex?null:at);
+    pruneAddressCandidates(graph, at => at === floorIndex ? null : at);
     if (removedFactIds.size > 0 || removedPairs.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds, removedPairs });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
@@ -546,6 +560,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     shiftCompactedAfterDelete(graph, deletedIndex);
     for (const row of graph.verifiedRecalls.values()) if (row.floor > deletedIndex) row.floor--;
     updateAliasSources(graph,at=>at>deletedIndex?at-1:at);
+    pruneAddressCandidates(graph, at => at === deletedIndex ? null : (at > deletedIndex ? at - 1 : at));
     if (removedFactIds.size > 0) {
         graph.pruneRecallLog({ factIds: removedFactIds });
         graph.removeCommitmentEvidence(v=>removedFactIds.has(v.factId));
@@ -754,6 +769,7 @@ export function truncateFromFloor(graph, minFloor) {
         if (removedFactIds.size > 0) graph.pruneRelationFactIds(removedFactIds);
     }
     updateAliasSources(graph,at=>at>=minFloor?null:at);
+    pruneAddressCandidates(graph, at => at >= minFloor ? null : at);
     if (removedEventIds.size > 0) retractProfileSources(graph, removedEventIds);
     graph.rollbackProfileFromFloor(minFloor);
     updateAllBeliefs(graph, row => row.observedAtMsg >= minFloor || removedFactIds.has(row.factId) ? null : row);

@@ -3790,3 +3790,408 @@
 .egm-compare-row.is-up { color: var(--egm-ok); }
 .egm-compare-row.is-down { color: var(--egm-warn); }
 
+/* ---- Phase 1-5: Continuity, Tiers, Causality, Evolution, Explainer, Guard & Settings Declutter ---- */
+#eg-memory-panel {
+    position: relative;
+}
+
+/* Circular ! help-dot & singleton popover */
+#eg-memory-panel .egm-help-dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+    padding: 0;
+    margin-left: 5px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--egm-accent) 45%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-accent) 12%, transparent);
+    color: var(--egm-accent);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: middle;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+#eg-memory-panel .egm-help-dot:hover,
+#eg-memory-panel .egm-help-dot[aria-expanded="true"] {
+    background: color-mix(in srgb, var(--egm-accent) 26%, transparent);
+    border-color: var(--egm-accent);
+}
+#eg-memory-panel .egm-help-dot:focus-visible {
+    outline: 2px solid var(--egm-accent);
+    outline-offset: 1px;
+}
+
+#eg-memory-panel .egm-help-popover {
+    position: absolute;
+    z-index: 60;
+    width: max-content;
+    max-width: min(310px, calc(100% - 16px));
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--egm-accent) 42%, var(--egm-border));
+    background: var(--egm-popover-bg, var(--egm-layer, #242b3b));
+    color: var(--egm-text, inherit);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+    font-size: 12px;
+    line-height: 1.5;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-help-popover[hidden] {
+    display: none;
+}
+#eg-memory-panel .egm-help-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+#eg-memory-panel .egm-help-popover-head strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--egm-accent);
+}
+#eg-memory-panel .egm-help-popover-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    opacity: 0.72;
+    cursor: pointer;
+}
+#eg-memory-panel .egm-help-popover-close:hover {
+    opacity: 1;
+    background: color-mix(in srgb, var(--egm-accent) 14%, transparent);
+}
+#eg-memory-panel .egm-help-popover-body {
+    opacity: 0.92;
+    white-space: normal;
+}
+
+/* Simplified 4 API cards subfolds & header layout */
+#eg-memory-panel [data-tabpanel="settings"] .egm-api-mode-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+}
+#eg-memory-panel [data-tabpanel="settings"] .egm-api-mode-row > :is(.egm-choice-trigger, select.egm-api-mode) {
+    width: auto;
+    flex: 1 1 170px;
+    min-width: 0;
+}
+#eg-memory-panel [data-tabpanel="settings"] .egm-api-compact-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+}
+#eg-memory-panel .egm-api-subfold {
+    margin-top: 6px;
+    border: 1px solid var(--egm-border);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--egm-layer, var(--egm-card)) 65%, transparent);
+    min-width: 0;
+}
+#eg-memory-panel .egm-api-subfold > summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    list-style: none;
+    user-select: none;
+}
+#eg-memory-panel .egm-api-subfold > summary::-webkit-details-marker {
+    display: none;
+}
+#eg-memory-panel .egm-api-subfold-body {
+    display: grid;
+    gap: 8px;
+    padding: 8px 10px 10px;
+    border-top: 1px solid var(--egm-border);
+    min-width: 0;
+}
+#eg-memory-panel .egm-api-fold-summary {
+    font-size: 11.5px;
+    font-weight: 500;
+    opacity: 0.78;
+    max-width: 65%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+#eg-memory-panel .egm-key-status {
+    font-size: 12px;
+    opacity: 0.85;
+    overflow-wrap: anywhere;
+}
+
+/* Role continuity 2-column strip */
+#eg-memory-panel .egm-continuity-strip {
+    margin: 6px 0 8px;
+    border: 1px solid var(--egm-border);
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--egm-layer, var(--egm-card)) 75%, transparent);
+}
+#eg-memory-panel .egm-continuity-strip > summary {
+    padding: 7px 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+#eg-memory-panel .egm-continuity-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 8px 10px 10px;
+    border-top: 1px solid var(--egm-border);
+}
+#eg-memory-panel .egm-continuity-col {
+    display: grid;
+    gap: 4px;
+    align-content: start;
+    min-width: 0;
+}
+#eg-memory-panel .egm-continuity-col-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--egm-accent);
+    margin-bottom: 2px;
+}
+#eg-memory-panel .egm-continuity-row {
+    font-size: 12px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-continuity-row b {
+    font-weight: 600;
+    opacity: 0.82;
+    margin-right: 4px;
+}
+
+/* Tiers, compacted banner, open doubts, evolution chain */
+#eg-memory-panel .egm-tier-bar,
+#eg-memory-panel .egm-compacted-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 6px 0;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--egm-border);
+    background: color-mix(in srgb, var(--egm-layer, var(--egm-card)) 72%, transparent);
+    font-size: 12px;
+}
+#eg-memory-panel .egm-tier-summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    opacity: 0.9;
+}
+#eg-memory-panel .egm-doubts-bar {
+    margin: 6px 0;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--egm-info) 40%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-info) 8%, var(--egm-card));
+    font-size: 12px;
+}
+#eg-memory-panel .egm-doubts-bar > summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+#eg-memory-panel .egm-doubts-list {
+    display: grid;
+    gap: 4px;
+    margin-top: 6px;
+}
+#eg-memory-panel .egm-evo-chain {
+    margin-top: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px dashed color-mix(in srgb, var(--egm-accent) 35%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-accent) 6%, transparent);
+    font-size: 11.5px;
+}
+#eg-memory-panel .egm-evo-chain > summary {
+    cursor: pointer;
+    font-weight: 500;
+}
+#eg-memory-panel .egm-evo-steps {
+    display: grid;
+    gap: 3px;
+    margin-top: 5px;
+    padding-top: 4px;
+    border-top: 1px solid color-mix(in srgb, var(--egm-border) 70%, transparent);
+}
+
+/* Commitment causality & prerequisites */
+#eg-memory-panel .egm-cmt-causality {
+    display: grid;
+    gap: 4px;
+    margin-top: 5px;
+    padding-top: 5px;
+    border-top: 1px dashed color-mix(in srgb, var(--egm-border) 80%, transparent);
+    font-size: 12px;
+}
+#eg-memory-panel .egm-cmt-prereq-list {
+    display: grid;
+    gap: 3px;
+}
+#eg-memory-panel .egm-cmt-prereq {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-cmt-prereq.is-met {
+    color: var(--egm-ok);
+}
+#eg-memory-panel .egm-cmt-deps-box {
+    display: grid;
+    gap: 4px;
+    max-height: 120px;
+    overflow-y: auto;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--egm-border);
+}
+#eg-memory-panel .egm-cmt-dep-opt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+/* Reverse recall explainer in playground */
+#eg-memory-panel .egm-pg-explain-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+}
+#eg-memory-panel .egm-pg-explain-row input {
+    flex: 1 1 180px;
+    min-width: 0;
+}
+#eg-memory-panel .egm-pg-explain-result {
+    display: grid;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--egm-accent) 35%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-accent) 6%, var(--egm-card));
+    font-size: 12px;
+}
+#eg-memory-panel .egm-pg-explain-item {
+    display: grid;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--egm-border);
+    background: var(--egm-card);
+}
+#eg-memory-panel .egm-pg-explain-top {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+#eg-memory-panel .egm-pg-explain-text {
+    font-weight: 500;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-pg-explain-detail {
+    opacity: 0.88;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-pg-explain-hint {
+    color: var(--egm-accent);
+    font-size: 11.5px;
+    overflow-wrap: anywhere;
+}
+
+/* Relation addressAs badge */
+.egm-rc-addr {
+    border-color: color-mix(in srgb, var(--egm-accent) 45%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-accent) 12%, transparent);
+    color: var(--egm-accent);
+}
+
+/* Consistency guard log card */
+#eg-memory-panel .egm-guard-card {
+    display: grid;
+    gap: 7px;
+    margin-top: 6px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--egm-warn) 42%, var(--egm-border));
+    background: color-mix(in srgb, var(--egm-warn) 7%, var(--egm-card));
+    font-size: 12px;
+}
+#eg-memory-panel .egm-guard-card[data-guard-status="dismissed"] {
+    opacity: 0.72;
+    border-color: var(--egm-border);
+    background: var(--egm-card);
+}
+#eg-memory-panel .egm-guard-list {
+    display: grid;
+    gap: 5px;
+}
+#eg-memory-panel .egm-guard-finding {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 5px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-guard-excerpt {
+    opacity: 0.76;
+    font-size: 11.5px;
+}
+#eg-memory-panel .egm-guard-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px dashed color-mix(in srgb, var(--egm-border) 80%, transparent);
+}
+
+@media (max-width: 560px) {
+    #eg-memory-panel .egm-continuity-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+

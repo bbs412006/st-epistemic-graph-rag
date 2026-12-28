@@ -1,7 +1,8 @@
 // Haro runtime · Prepare the generation from committed evidence.
 import { turnVectorLookup } from './vector_recall.js';
 import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, toast } from './runtime_config.js';
-import { abortActiveRerank, buildState, jobState, promptState, storeState } from './runtime_state.js';
+import { abortActiveRerank, buildState, guardState, jobState, promptState, storeState } from './runtime_state.js';
+import { collectPendingGuardCalibration } from './consistency_guard.js';
 import { createRerankTurn } from './rerank_turn.js';
 import { getContext } from '../../../extensions.js';
 import { enterGenerationPhase, generationStats, logFloorStamp, memoryLogStore, recordRecallLog, startGenerationTrace, stopBeforeRecall, traceFlow } from './diagnostics.js';
@@ -292,7 +293,8 @@ function _wtInjectMemoryAndTrimHistory({
     readVoiceSource, activeFacts, coreFacts, historicalFacts, maxPromptChars, recallOpts,
     injectedFactsByNpc, emittedHistoricalIds, emittedReminders, focusLines, presetCalendar,
     compactRules, visibleFullFloors, hiddenFloorCeiling, queryText, usedPresentNpcs,
-    currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors
+    currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors,
+    startChatId, sceneAudience, outReunionAnchors, outGuardCalibration
 }) {
     let injectedMemoryText = '';
     if (skipOpeningRecall) {
@@ -300,7 +302,6 @@ function _wtInjectMemoryAndTrimHistory({
     } else if (isSceneMode) {
         if (scenePrompt) {
             injectedMemoryText = resolveHostExtensionPrompt(stripPrivatePanels(scenePrompt), context);
-            setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         }
     } else {
         const emittedFacts = [];
@@ -314,6 +315,7 @@ function _wtInjectMemoryAndTrimHistory({
             outEmittedFacts: emittedFacts,
             outHistoricalFactIds: emittedHistoricalIds,
             outCommitmentReminders: emittedReminders,
+            outReunionAnchors,
             outFocusLines: focusLines,
             presetCalendar,
             compactRules,
@@ -332,10 +334,33 @@ function _wtInjectMemoryAndTrimHistory({
             injectedFactsByNpc.set(resolvedNpc, emittedFacts);
         }
         injectedMemoryText = resolveHostExtensionPrompt(stripPrivatePanels(prompt), context);
-        setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
         if (s.debugLog) {
             console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + injectedMemoryText);
         }
+    }
+    if (!skipOpeningRecall && s.consistencyGuard !== false) {
+        const guardCal = collectPendingGuardCalibration(guardState, {
+            chatId: startChatId || context?.chatId || '',
+            rawChat,
+            targetFloor,
+            isSceneMode,
+            resolvedNpc,
+            sceneNpcs: isSceneMode ? (sceneAudience || []) : [],
+            isRegen: replacing,
+            floorStampFn: floorStamp
+        });
+        if (guardCal?.text) {
+            if (outGuardCalibration && typeof outGuardCalibration === 'object') {
+                Object.assign(outGuardCalibration, guardCal);
+            }
+            const safeCal = resolveHostExtensionPrompt(stripPrivatePanels(guardCal.text), context);
+            if (safeCal) {
+                injectedMemoryText = injectedMemoryText ? `${injectedMemoryText}\n${safeCal}` : safeCal;
+            }
+        }
+    }
+    if (injectedMemoryText) {
+        setExtensionPrompt(PROMPT_TAG, injectedMemoryText, extension_prompt_types.IN_CHAT, 1);
     }
     if (injectedMemoryText) {
         if (Array.isArray(focusLines)) {
@@ -396,7 +421,8 @@ function _wtRecordTurnReceipt({
     injectedMemoryText, injectedBuildText, buildRows, promiseFacts, type, focusLines, maxPromptChars,
     targetFloor, retrievalMsgId, beforeFloorStamp, usedPresentNpcs, queryText, turnText,
     skipOpeningRecall, recallElapsedMs, sceneRecallDetails, sceneMergedItems, injectedFactsByNpc,
-    activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders
+    activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders,
+    reunionAnchors = [], guardCalibration = null
 }) {
     const postMaskChars = chat.reduce((sum, m) => sum + (typeof m?.mes === 'string' ? m.mes.length : 0), 0);
     const maskedSavedChars = Math.max(0, preMaskChars - postMaskChars);
@@ -522,7 +548,9 @@ function _wtRecordTurnReceipt({
             promptChars: injectedMemoryText.length,
             promptPreview: injectedMemoryText,
             items: logItems,
-            runnerUpCandidates
+            runnerUpCandidates,
+            ...(reunionAnchors?.length ? { reunionAnchors } : {}),
+            ...(guardCalibration?.text ? { guardCalibration } : {})
         });
         recordedRecallLogId = logged?.id || '';
         promptState.lastInterceptorSnapshot.recallLogId = recordedRecallLogId;
@@ -726,6 +754,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const skipOpeningRecall = awaitingOpening && !realtimeEventAt(graph, 0) && !graph.facts.size && !hasMeaningfulNpc;
     const injectedFactsByNpc = new Map();
     const emittedReminders = [];
+    const reunionAnchors = [];
+    const guardCalibration = {};
     const focusLines = taPresence.patched ? [] : undefined;
     const currentSceneLocation = inferLatestSceneLocation(rawChat, retrievalMsgId, graph);
     const coordinatedPre = transamWindowCoordinated(context, s);
@@ -797,6 +827,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     currentLocation: currentSceneLocation,
                     outInjectedByNpc: injectedFactsByNpc,
                     outCommitmentReminders: emittedReminders,
+                    outReunionAnchors: reunionAnchors,
                     outFocusLines: focusLines,
                     outRecallDetails: sceneRecallDetails,
                     outSceneMerged: sceneMergedItems,
@@ -879,7 +910,8 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         readVoiceSource, activeFacts, coreFacts, historicalFacts, maxPromptChars, recallOpts,
         injectedFactsByNpc, emittedHistoricalIds, emittedReminders, focusLines, presetCalendar,
         compactRules, visibleFullFloors, hiddenFloorCeiling, queryText, usedPresentNpcs,
-        currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors
+        currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors,
+        startChatId, sceneAudience, outReunionAnchors: reunionAnchors, outGuardCalibration: guardCalibration
     });
 
     _wtRecordTurnReceipt({
@@ -889,6 +921,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         injectedMemoryText, injectedBuildText, buildRows, promiseFacts, type, focusLines, maxPromptChars,
         targetFloor, retrievalMsgId, beforeFloorStamp, usedPresentNpcs, queryText, turnText,
         skipOpeningRecall, recallElapsedMs, sceneRecallDetails, sceneMergedItems, injectedFactsByNpc,
-        activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders
+        activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders,
+        reunionAnchors, guardCalibration
     });
 }

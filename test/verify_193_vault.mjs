@@ -105,7 +105,9 @@ test('配置档删除确认可取消，确认后只删除选中的配置档', as
     await save({...provider('profiles'), apiKey:'sample-A', rememberDirect:true});
     await profile('save','海风');
     await profile('save','山雨');
-    assert.match(panel.textContent, /明文.*独立副本/);
+    const keyHelp = panel.querySelector('[data-action="toggleHelpTip"][data-help-label="密钥与直连说明"]');
+    assert.ok(keyHelp, '密钥与直连说明感叹号按钮必须存在');
+    assert.match(keyHelp.dataset.helpText || '', /明文.*独立副本/);
     field('savedProvider').value = '海风';
     let confirm = false, count = 0;
     uiSandbox.askConfirmation = async (_, title, text) => {

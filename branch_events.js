@@ -1,6 +1,7 @@
 // Haro runtime · One entry for explicit edits, swipes, deletions and chat resets.
 import { getContext } from '../../../extensions.js';
-import { abortActiveRerank, archiveState, buildState, floorState, panelState, promptState, rotateChatSession, runtimeBus, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, floorState, guardState, panelState, promptState, rotateChatSession, runtimeBus, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { invalidateGuardRecords } from './consistency_guard.js';
 import { currentChatId, getSettings, clearGenerationPrompts } from './runtime_config.js';
 import { ensureChatGraphSynced, syncCurrentChatGraph } from './graph_sync.js';
 import { resetTurnQueue } from './turn_lifecycle.js';
@@ -47,7 +48,10 @@ export async function handleBranchEvent(kind, arg) {
     const ctx = getContext();
     if (storeState.sessionEpoch !== epoch || ctx?.chatId !== chatId ||
         storeState.activeGraphChatId !== chatId || !Array.isArray(ctx.chat)) return;
-    if (kind === 'delete') return reconcileFloors(ctx,true,arg);
+    if (kind === 'delete') {
+        invalidateGuardRecords(guardState, chatId, { minFloor: Number.isInteger(floor) && floor >= 0 ? floor : 0 });
+        return reconcileFloors(ctx,true,arg);
+    }
     const msg = ctx.chat[floor];
     if (!msg) return;
     if (msg.is_user) return handlePlayerRevision(ctx,floor);
@@ -61,6 +65,7 @@ export async function handleBranchEvent(kind, arg) {
     if (!previous && previousSwipe === swipe && (pendingSilentTurn(ctx,floor) ||
         (kind === 'edit' && matchesTurn(realtimeEventAt(graph,floor),source)))) return;
     if (previousSwipe !== swipe) kind = 'swipe';
+    invalidateGuardRecords(guardState, chatId, { floor });
     const stamp = floorStamp(msg), rows = ctx.chat;
     const change = {floor,kind,previousSwipe,previousStamp,swipe,rows};
     pendingRevisions.set(floor,change);
@@ -113,6 +118,7 @@ export async function handleChatChange() {
     rotateChatSession(currentChatId());
     runtimeBus?.emit?.('chat:changed', { epoch, chatId: currentChatId() });
     pendingRevisions.clear();
+    guardState.armedRegenHint = null;
     promptState.regenerationSource = null;
     promptState.generationEpoch++;
     abortActiveRerank();

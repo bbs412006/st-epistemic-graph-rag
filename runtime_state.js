@@ -135,6 +135,12 @@ export const panelState = {
     mounted: false,
 };
 
+export const guardState = {
+    findingsByChat: new Map(),
+    dismissedKeys: new Map(),
+    armedRegenHint: null,
+};
+
 // Break dependency cycles without importing the entry module.
 
 export const scoreHooks = {};

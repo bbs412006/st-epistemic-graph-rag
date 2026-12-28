@@ -465,12 +465,13 @@ export function characterContinuityState(graph, id, maxFloor = Infinity) {
         ? graph.getNpcRelationsAtFloor(targetId, maxFloor, false) || {}
         : {};
     const relations = Object.entries(relMap)
-        .filter(([t, r]) => t && !t.startsWith('@user:') && r && (r.kind || r.stance || r.trust || r.note))
+        .filter(([t, r]) => t && !t.startsWith('@user:') && r && (r.kind || r.stance || r.trust || r.note || r.addressAs))
         .map(([target, r]) => ({
             target,
             kind: r.kind || '',
             stance: r.stance || '',
             trust: r.trust || '',
+            addressAs: r.addressAs || '',
             polarity: r.polarity || 'neutral',
             note: r.note || '',
             floor: Number.isInteger(r.updatedAtMsg) ? r.updatedAtMsg : null

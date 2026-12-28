@@ -74,8 +74,13 @@ async function check(browser,width) {
         assert.equal(await panel.locator('[data-api=vector] [data-field=thinkingLevel]').count(),0);
         assert.equal(await panel.locator('[data-api=vector] [data-field=twinTailMode]').count(),0);
         await capture('scopes',panel.locator('.egm-apis'));
+        const openAdv = async card => {
+            const fold = card.locator('[data-api-fold="advanced"]');
+            if (await fold.evaluate(el => !el.open)) await fold.locator('> summary').click();
+        };
         await act(review,'toggleApiCard');
         assert.equal(await field(review,'mode').inputValue(),'inherit');
+        await openAdv(review);
         assert.equal(await field(review,'twinTailMode').inputValue(),'auto');
         assert.match(await review.locator('[data-state=twinTailHint]').textContent(),/跟随建图/);
         await pick(review,'twinTailMode','plugin');
@@ -91,10 +96,12 @@ async function check(browser,width) {
         await field(review,'baseUrl').fill('https://adapter.invalid/v1');
         await field(review,'model').fill('analyst');
         await field(review,'apiKey').fill('mock-review');
+        await openAdv(review);
         await field(review,'maxOutputTokens').fill('3072');
         await pick(review,'thinkingParam','reasoning');
         await capture('custom',review.locator('.egm-api-custom'));
         await act(graph,'toggleApiCard');
+        await openAdv(graph);
         await pick(graph,'twinTailMode','direct');
         assert.match(await graph.locator('[data-state=twinTailHint]').textContent(),/直连/);
         assert.equal(await graph.locator('[data-choice=thinkingLevel]').isVisible(),false);
@@ -155,6 +162,7 @@ async function check(browser,width) {
         assert.equal(await field(rerank,'mode').inputValue(),'rerank-api');
         assert.equal(await field(rerank,'model').inputValue(),'BAAI/bge-reranker-v2-m3');
         assert.equal(await field(rerank,'apiKey').inputValue(),'');
+        if (await review.getAttribute('data-expanded') !== 'true') await act(review,'toggleApiCard');
         await field(review,'disableThinking').check();
         assert.equal(await review.locator('[data-choice=thinkingLevel]').isVisible(),false);
         await save(review);

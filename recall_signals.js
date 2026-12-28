@@ -21,6 +21,7 @@ export const DEFAULT_RECALL_V2_OPTIONS = Object.freeze({
     episodes: true,
     episodeHeaders: true,
     theoryOfMind: true,
+    reunionAnchor: true,
     rrfFusion: false,
     episodeLlmSummary: false
 });

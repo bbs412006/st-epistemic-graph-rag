@@ -275,6 +275,7 @@ export function setFactMemoryTier(graph, factId, tier) {
     fact.memoryTier = tier;
     if (tier !== 'transient' && fact.compacted) delete fact.compacted;
     if (tier === 'core' && !fact.isCore) fact.isCore = true;
+    else if (tier !== 'core' && fact.isCore) fact.isCore = false;
     graph.graphVersion++;
     graph._episodeCache?.clear?.();
     return true;

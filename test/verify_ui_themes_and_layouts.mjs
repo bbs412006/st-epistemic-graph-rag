@@ -314,11 +314,10 @@ for (const file of ['manifest.json', 'package.json']) {
 }
 assert.equal(panel.querySelector('[data-state="headerFloor"]').textContent, '第 108 楼');
 assert.equal(panel.querySelectorAll('[role="tab"]').length, 6);
-for (const state of ['overviewTaPills', 'transamPills']) {
-    const pills = panel.querySelector(`[data-state="${state}"]`).textContent;
-    assert.ok(pills.includes('5.0.23.6-ta-core.1.5.0.3') && pills.includes('已让权给外置脚本 (5.4.5)'));
-    assert.ok(pills.includes('内核未接管记忆请求'));
-}
+const ovPills = panel.querySelector('[data-state="overviewTaPills"]').textContent;
+assert.ok(ovPills.includes('5.0.23.6-ta-core.1.5.0.3') && ovPills.includes('已让权给外置脚本 (5.4.5)'));
+assert.ok(ovPills.includes('内核未接管记忆请求'));
+assert.equal(panel.querySelector('[data-state="transamPills"]'), null, 'settings must not duplicate Trans-AM pills');
 assert.equal(panel.dataset.uiLayout, undefined);
 assert.equal(panel.dataset.uiTheme, 'auto', '默认主题应为自动适配');
 for (const selector of ['[data-state="quickLayoutBtn"]', '[data-state="sheetLayoutBtn"]',

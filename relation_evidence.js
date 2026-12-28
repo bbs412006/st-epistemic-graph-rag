@@ -326,3 +326,239 @@ export function verifyRelationClaimDetailed(prose, lines, rel, owners, targets, 
     }
     return { ok: true, changes: [{ patch, evidence: matched }], mode: 'natural', reason: '' };
 }
+
+const ADDRESS_INVALID_RE = /[<>\r\n。！？；;?!，,]/u;
+const ADDRESS_PRONOUN_OR_FILLER_RE = /^(?:你|您|他|她|它|我|咱|咱们|我们|你们|他们|她们|大家|各位|对方|这人|那人|某人|别人|那位|这位|喂|嗯|啊|哎|唉|哦|噢|呵|哼|哈|哇|咦|呀|好|行|对|不|别|快|请|等等|等一下|算了|罢了|没事|没关系|谢谢|多谢|抱歉|对不起|救命|慢着|住手|站住|闭嘴|滚|走吧|过来|其实|所以|但是|不过|可是|如果|假如|而且|因为|难道|既然|原来|真的|确实|当然|是的|不是|没有|知道|明白|听着|看|听我说|说真的|说实话|怎么|为什么|什么|哪儿|哪里|还好|放心)$/u;
+const ADDRESS_IRONY_RE = /开玩笑|戏称|嘲讽|讥讽|反讽|挖苦|假装|佯装|演戏|学着|模仿|如果|假如|倘若|不再|拒绝|别叫|不要叫|不准叫|禁止|从前|曾经|原本|以前/u;
+const ADDRESS_HONORIFIC_SUFFIX_RE = /(?:公子|姑娘|小姐|大人|殿下|陛下|王爷|侯爷|将军|师父|师尊|师兄|师姐|师弟|师妹|前辈|老板|掌柜|队长|主任|船长|警官|医生|大夫|先生|夫人|少爷|少主|主子|兄台|老兄|哥|姐|弟|妹|叔|姨|伯|爷爷|奶奶|阿哥|阿姐|殿主|长老|宗主|盟主|道友|阁下|小友|殿|卿)$/u;
+
+export function cleanAddressForm(raw) {
+    if (typeof raw !== 'string') return '';
+    const cleaned = raw
+        .replace(/^[\s“”「」『』"'《》<>]+|[\s“”「」『』"'《》<>]+$/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!cleaned || cleaned.length > 16) return '';
+    if (ADDRESS_INVALID_RE.test(cleaned) || ADDRESS_PRONOUN_OR_FILLER_RE.test(cleaned)) return '';
+    if (/^\d+$/.test(cleaned)) return '';
+    return cleaned;
+}
+
+function buildTargetStems(graph, targetId) {
+    const stems = new Set();
+    const npc = graph?.npcs?.get(targetId);
+    const names = [targetId, npc?.name, ...(Array.isArray(npc?.aliases) ? npc.aliases : [])];
+    for (const raw of names) {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s || /^@user:/i.test(s) || s.length > 16) continue;
+        stems.add(s.toLowerCase());
+        if (/^[\p{Script=Han}]{2,4}$/u.test(s)) {
+            stems.add(s[0].toLowerCase());
+            stems.add(s.slice(-1).toLowerCase());
+            if (s.length >= 3) stems.add(s.slice(-2).toLowerCase());
+        }
+    }
+    return stems;
+}
+
+function matchesTargetAddressStem(addr, stems) {
+    if (!addr || !stems?.size) return false;
+    const low = addr.toLowerCase();
+    if (stems.has(low)) return true;
+    // e.g. 阿昭 / 小星 / 老顾 / 沈公子 / 陆小姐
+    if (/^[阿小老大][\p{Script=Han}]{1,2}$/u.test(addr)) {
+        const tail = addr.slice(1).toLowerCase();
+        if (stems.has(tail)) return true;
+    }
+    if (/^[\p{Script=Han}]{1,2}/u.test(addr) && ADDRESS_HONORIFIC_SUFFIX_RE.test(addr)) {
+        const head1 = addr[0].toLowerCase();
+        const head2 = addr.slice(0, 2).toLowerCase();
+        if (stems.has(head1) || stems.has(head2)) return true;
+    }
+    return false;
+}
+
+function resolveAddressActor(graph, rawLabel, floor, rosterIds) {
+    const cleanLbl = text(rawLabel);
+    if (!cleanLbl) return '';
+    if (/^你(?!们)$/u.test(cleanLbl)) {
+        const pid = graph.personaIdAtFloor?.(floor) || graph.activePersonaId;
+        return pid && graph.npcs?.has(pid) ? pid : '';
+    }
+    for (const id of rosterIds) {
+        const labels = relationLabels(graph, id);
+        if (labels.includes(cleanLbl)) return id;
+    }
+    const resolved = graph.resolveNpcId?.(cleanLbl);
+    if (resolved && rosterIds.includes(resolved) && graph.npcs?.has(resolved)) return resolved;
+    return '';
+}
+
+/**
+ * 纯本地零成本提取角色间的有据「互称」：
+ * 1) 显式改口/称呼叙述（如「沈星改口称陆离为“阿昭”」），单次高置信入账；
+ * 2) 明确归属说话人与听者的直接引语句首呼语（如「沈星看着陆离：“陆公子，请留步。”」）。
+ */
+export function extractVerifiedAddressForms(prose, graph, floor, presentNpcs = []) {
+    if (!prose || typeof prose !== 'string' || !graph?.npcs?.size) return [];
+    const rosterSet = new Set();
+    for (const raw of Array.isArray(presentNpcs) ? presentNpcs : []) {
+        const id = graph.npcs.has(raw) ? raw : graph.resolveNpcId?.(raw);
+        if (id && graph.npcs.has(id) && !graph.findExcludedNpc?.(id) && !graph.isNpcArchived?.(id)) {
+            rosterSet.add(id);
+        }
+    }
+    const protagId = graph.personaIdAtFloor?.(floor) || graph.activePersonaId;
+    if (protagId && graph.npcs.has(protagId) && !graph.isNpcArchived?.(protagId)) {
+        rosterSet.add(protagId);
+    }
+    const rosterIds = [...rosterSet];
+    if (rosterIds.length < 2) return [];
+
+    const out = [];
+    const seen = new Set();
+    const sentences = splitBalancedSentences(prose);
+    const pushItem = (from, to, addressAs, explicit, evidence) => {
+        if (!from || !to || from === to || !addressAs) return;
+        const k = `${from}\x00${to}\x00${addressAs}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        const stems = buildTargetStems(graph, to);
+        const matchesTargetStem = matchesTargetAddressStem(addressAs, stems);
+        out.push({
+            from,
+            to,
+            addressAs,
+            explicit,
+            matchesTargetStem,
+            evidence: String(evidence || '').trim().slice(0, 240)
+        });
+    };
+
+    const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const actorLabels = new Set(['你']);
+    for (const id of rosterIds) {
+        for (const lbl of relationLabels(graph, id)) {
+            if (lbl && lbl.length <= 20) actorLabels.add(lbl);
+        }
+    }
+    const actorPat = [...actorLabels].sort((a, b) => b.length - a.length).map(escRe).join('|');
+    if (!actorPat) return [];
+
+    const explicitRe = new RegExp(`(${actorPat})(?:从此|此后|便|遂|开始|悄悄|低声|笑着|轻轻|顺口)?(?:改口)?(?:称呼?|唤|喊|叫)(${actorPat})(?:为|一声|作)?[「“『"]([^」”』"，。！？；\\r\\n]{1,12})[」”』"]`, 'gu');
+    const directedSpeechRe = new RegExp(`(${actorPat})(?:看着|望着|对|向|朝|冲|轻声对|笑着对|低声对|转头对|唤)(${actorPat})[^。！？\\r\\n“「『"]{0,18}[：:，,]?\\s*[“「『"]([^”」』"\\r\\n]{2,120})[”」』"]`, 'gu');
+    const soloPairSpeechRe = new RegExp(`(${actorPat})(?:说道?|问道?|开口|轻声道?|低声道?|笑道?|冷声道?|叹道?|唤道?|喊道?)[^。！？\\r\\n“「『"]{0,12}[：:，,]?\\s*[“「『"]([^”」』"\\r\\n]{2,120})[”」』"]`, 'gu');
+
+    for (const rawSent of sentences) {
+        const sent = rawSent.trim();
+        if (!sent || sent.length > 260) continue;
+        if (ADDRESS_IRONY_RE.test(sent)) continue;
+
+        let matchedExplicit = false;
+        for (const m of sent.matchAll(explicitRe)) {
+            const from = resolveAddressActor(graph, m[1], floor, rosterIds);
+            const to = resolveAddressActor(graph, m[2], floor, rosterIds);
+            const addr = cleanAddressForm(m[3]);
+            if (from && to && from !== to && addr) {
+                pushItem(from, to, addr, true, sent);
+                matchedExplicit = true;
+            }
+        }
+        if (matchedExplicit) continue;
+
+        let matchedDirected = false;
+        for (const m of sent.matchAll(directedSpeechRe)) {
+            const from = resolveAddressActor(graph, m[1], floor, rosterIds);
+            const to = resolveAddressActor(graph, m[2], floor, rosterIds);
+            if (!from || !to || from === to) continue;
+            const speech = String(m[3] || '').trim();
+            const lead = speech.match(/^([^，,！!？?……—\s]{1,8})[，,！!？?……]/u)?.[1];
+            const addr = cleanAddressForm(lead || '');
+            if (!addr) continue;
+            const stems = buildTargetStems(graph, to);
+            if (matchesTargetAddressStem(addr, stems) || ADDRESS_HONORIFIC_SUFFIX_RE.test(addr)) {
+                pushItem(from, to, addr, false, sent);
+                matchedDirected = true;
+            }
+        }
+        if (matchedDirected || rosterIds.length !== 2) continue;
+
+        for (const m of sent.matchAll(soloPairSpeechRe)) {
+            const from = resolveAddressActor(graph, m[1], floor, rosterIds);
+            if (!from) continue;
+            const to = rosterIds.find(id => id !== from);
+            if (!to) continue;
+            const speech = String(m[2] || '').trim();
+            const lead = speech.match(/^([^，,！!？?……—\s]{1,8})[，,！!？?……]/u)?.[1];
+            const addr = cleanAddressForm(lead || '');
+            if (!addr) continue;
+            const stems = buildTargetStems(graph, to);
+            if (matchesTargetAddressStem(addr, stems) || ADDRESS_HONORIFIC_SUFFIX_RE.test(addr)) {
+                pushItem(from, to, addr, false, sent);
+            }
+        }
+    }
+    return out;
+}
+
+/**
+ * 将提取到的有据互称写入单向关系历史：
+ * - 人工修改过的 addressAs 受保护，绝不被剧情自动覆盖；
+ * - 显式改口叙述或首次出现且命中目标词干的呼语立即入账；
+ * - 覆盖已有稳定互称的非显式呼语需跨 2 楼累计出现 ≥ 2 次才切换，防偶发戏称抖动。
+ */
+export function applyVerifiedAddressForms(graph, prose, floor, presentNpcs = [], originEvent = null) {
+    if (!graph || !prose || !Number.isInteger(floor) || floor < 0) return 0;
+    const forms = extractVerifiedAddressForms(prose, graph, floor, presentNpcs);
+    if (!forms.length) return 0;
+    if (!(graph._addressCandidates instanceof Map)) graph._addressCandidates = new Map();
+    let applied = 0;
+
+    for (const item of forms) {
+        const ownerNpc = graph.npcs?.get(item.from);
+        const existingRec = ownerNpc?.relations?.[item.to];
+        const revs = Array.isArray(existingRec?.revisions) ? existingRec.revisions : [];
+        // Protect manual addressAs edits against automated overwrite
+        let manualAddressLocked = false;
+        for (let i = revs.length - 1; i >= 0; i--) {
+            const rev = revs[i];
+            if (!rev || rev.floor > floor) continue;
+            if (rev.next && Object.hasOwn(rev.next, 'addressAs')) {
+                manualAddressLocked = rev.source === 'manual';
+                break;
+            }
+        }
+        if (manualAddressLocked) continue;
+
+        const current = graph.getNpcRelationsAtFloor?.(item.from, floor, false)?.[item.to];
+        const currentAddr = String(current?.addressAs || '').trim();
+        if (currentAddr === item.addressAs) continue;
+
+        let shouldWrite = Boolean(item.explicit);
+        if (!shouldWrite) {
+            if (!currentAddr && item.matchesTargetStem) {
+                shouldWrite = true;
+            } else {
+                const candKey = `${item.from}\x00${item.to}\x00${item.addressAs}`;
+                const floors = graph._addressCandidates.get(candKey) || new Set();
+                floors.add(floor);
+                graph._addressCandidates.set(candKey, floors);
+                if (floors.size >= 2) {
+                    shouldWrite = true;
+                    graph._addressCandidates.delete(candKey);
+                }
+            }
+        }
+        if (!shouldWrite) continue;
+
+        const res = graph.updateNpcRelation?.(item.from, item.to, { addressAs: item.addressAs }, {
+            floor,
+            source: 'story',
+            evidence: item.evidence,
+            ...(originEvent ? { originEvent } : {})
+        });
+        if (res?.changed) applied++;
+    }
+    return applied;
+}
+

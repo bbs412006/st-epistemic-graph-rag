@@ -473,7 +473,7 @@ assert.equal(sumModelInput.value, 'gemini-2.5-flash');
 assert.equal(panel.querySelector('[data-action="start"]').disabled, true, 'picking fetched model must mark apiDirty until saved');
 
 // 5. Save summary API -> preserves apiFormat='google' & selected model, clears apiKey input
-const saveSumBtn = sumSection.querySelector('[data-config="custom"] [data-action="save"]');
+const saveSumBtn = sumSection.querySelector('[data-action="save"]');
 await panel.dispatch('click', saveSumBtn);
 assert.equal(savedPayloads.length, 1);
 assert.equal(savedPayloads[0].summary.apiFormat, 'google');
@@ -506,7 +506,7 @@ assert.equal(vecStatusNode.textContent, '✓ 已拉取 1 个模型（OpenAI 兼�
 vecFetchedSelect.value = 'text-embedding-3-small';
 await panel.dispatch('change', vecFetchedSelect);
 assert.equal(vecSection.querySelector('[data-field="model"]').value, 'text-embedding-3-small');
-const saveVecBtn = vecSection.querySelector('[data-config="custom"] [data-action="save"]');
+const saveVecBtn = vecSection.querySelector('[data-action="save"]');
 await panel.dispatch('click', saveVecBtn);
 assert.equal(savedPayloads.length, 2);
 assert.equal(savedPayloads[1].vector.apiFormat, 'auto');

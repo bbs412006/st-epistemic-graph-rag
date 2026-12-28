@@ -6,12 +6,14 @@ import {resolveBestGraphSnapshot} from '../backend_sync.js';
 import {bootHarness} from './host_fixture.mjs';
 
 // 1. Fresh chat with TRANS-AM preset detected but NO summary book yet (<25 floors):
-//    Both overview & settings inspectTransam buttons enabled, clicking refreshes base diagnostic cleanly.
+//    Overview inspectTransam button enabled (and deduplicated from settings), clicking refreshes base diagnostic cleanly.
 {
     const h = await bootHarness({ chatId: 'diag-nobook', bookName: '', withBridge: true, chat: [{ is_user: true, mes: 'hi' }] });
     const inspectBtns = h.panel.querySelectorAll('[data-action="inspectTransam"]');
-    assert.equal(inspectBtns.length, 2);
-    assert.deepEqual(inspectBtns.map(b => b.disabled), [false, false], 'inspectTransam must stay enabled even before first summary book');
+    assert.equal(inspectBtns.length, 1, 'inspectTransam should live in Overview without Settings duplicate');
+    assert.equal(h.panel.querySelector('[data-tabpanel="settings"] [data-action="inspectTransam"]'), null);
+    assert.ok(h.panel.querySelector('[data-tabpanel="settings"] [data-action="gotoOverview"][data-focus="transam"]'));
+    assert.deepEqual(inspectBtns.map(b => b.disabled), [false], 'inspectTransam must stay enabled even before first summary book');
     await h.panel.dispatch('click', inspectBtns[0]);
     assert.ok(h.panel.querySelector('[data-state="notice"]').textContent.includes('基础联动诊断完成'));
     const ovNote = h.panel.querySelector('[data-state="overviewTaNote"]');
@@ -19,7 +21,7 @@ import {bootHarness} from './host_fixture.mjs';
     assert.ok(ovNote.textContent.includes('尚未生成或绑定三红总结书'));
 }
 
-// 2. Multi-button querySelectorAll sync across banner / overview / settings
+// 2. Multi-button querySelectorAll sync across banner / overview (no duplicate in settings)
 {
     const chat = [
         { is_user: true, mes: '楼0内容', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 0 } } },
@@ -37,15 +39,14 @@ import {bootHarness} from './host_fixture.mjs';
     h.taBridgeObj.busy = true;
     h.uiSandbox.refreshMemoryPanel();
     const syncBtnsBusy = h.panel.querySelectorAll('[data-action="syncTransam"]');
-    assert.equal(syncBtnsBusy.length, 3, 'banner + overview + settings all have syncTransam');
-    assert.deepEqual(syncBtnsBusy.map(b => b.disabled), [true, true, true], 'ALL 3 syncTransam buttons must be disabled when busy');
+    assert.equal(syncBtnsBusy.length, 2, 'banner + overview have syncTransam without settings duplicate');
+    assert.deepEqual(syncBtnsBusy.map(b => b.disabled), [true, true], 'ALL syncTransam buttons must be disabled when busy');
 
     h.taBridgeObj.busy = false;
     await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="inspectTransam"]'));
     const syncBtnsGap = h.panel.querySelectorAll('[data-action="syncTransam"]');
-    assert.deepEqual(syncBtnsGap.map(b => b.disabled), [false, false, false]);
+    assert.deepEqual(syncBtnsGap.map(b => b.disabled), [false, false]);
     assert.equal(syncBtnsGap[1].textContent, '补齐 1 个缺口楼层', 'overview should only count the reply');
-    assert.equal(syncBtnsGap[2].textContent, '补齐 1 个缺口楼层', 'settings should only count the reply');
     assert.match(h.panel.querySelector('[data-state="bridgeBanner"]').textContent,/1 条回复待补（#1）/);
 }
 
@@ -118,11 +119,11 @@ import {bootHarness} from './host_fixture.mjs';
     await assert.rejects(() => h.wandActions.inspectTransam(), /不支持读取总结世界书/);
 }
 
-// 6. No open chat disables ALL auditMemory & inspectTransam buttons
+// 6. No open chat disables Overview auditMemory & inspectTransam buttons
 {
     const h = await bootHarness({ chatId: '', bookName: '', withBridge: false, chat: [] });
-    assert.deepEqual(h.panel.querySelectorAll('[data-action="auditMemory"]').map(b => b.disabled), [true, true]);
-    assert.deepEqual(h.panel.querySelectorAll('[data-action="inspectTransam"]').map(b => b.disabled), [true, true]);
+    assert.deepEqual(h.panel.querySelectorAll('[data-action="auditMemory"]').map(b => b.disabled), [true]);
+    assert.deepEqual(h.panel.querySelectorAll('[data-action="inspectTransam"]').map(b => b.disabled), [true]);
 }
 
 // 7. Auto-chaining cross-floor location changes on ingestEvent + Epistemic Lag zero-leak preservation
@@ -289,7 +290,8 @@ import {bootHarness} from './host_fixture.mjs';
     await h.handlers.get('chat_changed')?.();
     h.uiSandbox.refreshMemoryPanel();
     assert.equal(h.panel.querySelector('[data-state="overviewAuditCard"]').hidden, true, 'overview audit card must hide on chat switch');
-    assert.equal(h.panel.querySelector('[data-tabpanel="settings"] [data-state="auditVisual"]').hidden, true, 'settings audit visual must hide on chat switch');
+    assert.equal(h.panel.querySelector('[data-tabpanel="settings"] [data-state="auditVisual"]'), null, 'settings must not duplicate auditVisual');
+    assert.equal(h.panel.querySelector('[data-tabpanel="overview"] [data-state="auditVisual"]').hidden, true, 'overview audit visual must hide on chat switch');
     assert.equal(h.panel.querySelector('[data-state="auditReport"]').textContent, '', 'auditReport JSON must clear on chat switch');
 }
 
