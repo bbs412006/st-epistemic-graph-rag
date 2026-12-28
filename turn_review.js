@@ -239,8 +239,15 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
             exactAction:identify(fact.content), key:paraphraseKey(fact.content), quotes: [fact.anchor, fact.authorOriginalContent, fact.content]
                 .filter(Boolean).map(canonical).filter(s => s.length >= 4) });
     }
+    const reviewedNoGrant = new Set();
+    for (const scene of scenes.values()) {
+        for (const pair of scene?.reviewedNoGrantPairs || []) {
+            if (pair?.factId && pair?.npcId) reviewedNoGrant.add(`${pair.factId}\0${pair.npcId}`);
+        }
+    }
     const summaries = [...sentences(String(raw || ''), true)].map(s => ({ ...s, terms: topicWords(s.norm, names) }));
     const add = (kind, sentence, fact, npcId, actorOnly = false) => {
+        if (kind === 'grant' && fact?.id && npcId && reviewedNoGrant.has(`${fact.id}\0${npcId}`)) return;
         const scene = fact ? scenes.get(fact.eventId) : scenes.size === 1 ? event : null;
         const signature=JSON.stringify([kind,sentence.start,fact?.id,npcId]);
         if (seenGaps.has(signature)) return;
@@ -353,6 +360,7 @@ export function reviewTurn({ graph, floor, prose, raw = '', event, report, autoC
         }
     }
     for (const gap of missingKnowledge(graph,event,prose,facts.map(row=>row.fact))) {
+        if (gap.kind === 'grant' && gap.factId && gap.npcId && reviewedNoGrant.has(`${gap.factId}\0${gap.npcId}`)) continue;
         const existing=gaps.find(g=>g.kind==='grant' && g.factId===gap.factId && g.npcId===gap.npcId);
         if (!existing) gaps.push(gap);
         else if (gap.sourceType==='HEARSAY') Object.assign(existing,gap);

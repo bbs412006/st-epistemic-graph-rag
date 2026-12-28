@@ -122,6 +122,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             for (const n of ids) examined.add(n);
             if (ids.length) profiles+=onNewNpcs([...new Set(ids)],item.event.messageId,id);
         }
+        const blockingSkipped = Number.isInteger(item.blockingSkippedCount) ? item.blockingSkippedCount : item.skippedCount;
         if (!item.facts.length) {
             const prior = staged.events.get(id)?.backfill;
             // Store only the receipt. A second empty answer must
@@ -129,7 +130,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             if (!source.book && (!prior || prior.attemptOnly || prior.sourceDeleted)) {
                 if (prior?.sourceDeleted) retireBackfillEvents(staged, new Set([id]));
                 const receipt = item.event.backfill;
-                if (!item.skippedCount && (receipt.noNewFacts || item.profilePatches?.length)) {
+                if (!blockingSkipped && (receipt.noNewFacts || item.profilePatches?.length)) {
                     const beforeZero = onNewNpcs ? new Set(staged.npcs.keys()) : null;
                     for (const name of new Set([...item.event.participants,...(item.event.trackedNpcs||[])])) {
                         if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(name)) continue;
@@ -147,7 +148,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 staged.events.set(id, { id, messageId: item.event.messageId, backfill: receipt,
                     ...(item.event.identityNotes?.length && {identityNotes:item.event.identityNotes}),
                     participants:item.event.participants.filter(name=>staged.npcs.has(name)) });
-                if (receipt.noNewFacts && !item.skippedCount) projectRoles(item,source,staged.events.get(id),{audit});
+                if (receipt.noNewFacts && !blockingSkipped) projectRoles(item,source,staged.events.get(id),{audit});
                 if (receipt.noNewFacts && pendingEvidence(source,id,audit)) {
                     delete receipt.noNewFacts;
                     receipt.attemptOnly=true;
@@ -220,19 +221,35 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         const retrySpans=receipt.retrySpans, retryTextStamp=receipt.retryTextStamp;
         delete receipt.retrySpans;
         delete receipt.retryTextStamp;
-        for (const fid of [...(receipt.rejectedFactIds || []), ...(refused || []).map(r => r.factId)]) {
+        const refusedIds = new Set((refused || []).map(r => r.factId));
+        for (const fid of [...(receipt.rejectedFactIds || []), ...refusedIds]) {
             const rejected = staged.facts.get(fid);
             if (rejected && !staged.hasFactHolderAtFloor(fid)) rejected.evidenceIssue = true;
         }
+        const blockingSet = Array.isArray(item.blockingRejectedFactIds)
+            ? new Set(item.blockingRejectedFactIds.map(fid => remap.get(fid)).filter(Boolean))
+            : null;
+        if (blockingSet) {
+            const keptRejected = (receipt.rejectedFactIds || []).filter(fid => blockingSet.has(fid));
+            if (keptRejected.length) receipt.rejectedFactIds = keptRejected;
+            else delete receipt.rejectedFactIds;
+        }
+        for (const fid of remap.values()) {
+            const stored = staged.facts.get(fid);
+            if (stored?.evidenceIssue && staged.hasFactHolderAtFloor(fid) &&
+                (!blockingSet || !blockingSet.has(fid)) && !refusedIds.has(fid)) {
+                delete stored.evidenceIssue;
+            }
+        }
         let local;
-        if (!receipt.book && !previous && !refusedCount && !item.skippedCount) {
+        if (!receipt.book && !previous && !refusedCount && !blockingSkipped) {
             const floor = merged.event.messageId;
             const row = rows[floor];
             if (isReadableChatRow(row)) local = staged.reconcileAttribution(
                 () => approved?.text || turnEvidence(rowData(row).text, floor).prose,
                 { floor, audit: false, onRepair:grantDecisionLogger(decisions,staged,floor,'本地补认',true) });
         }
-        const changes=project(item,source,merged.event,!refusedCount && !item.skippedCount ? merged.facts : []);
+        const changes=project(item,source,merged.event,!refusedCount && !blockingSkipped ? merged.facts : []);
         profiles+=changes;
         projectRoles(merged,source,staged.events.get(id),{idMap:remap,audit,normalizedFacts:merged.facts});
         // Resolve incoming references only after the merge has decided which
@@ -246,8 +263,8 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         }
         appendWriteAudit(audit,decisions);
         auditFactOwners(audit,staged,remap.values(),item.event.messageId);
-        const pending=!refusedCount && !item.skippedCount && pendingEvidence(source,id,audit);
-        if (!pending && !receipt.book && !refusedCount && !item.skippedCount) {
+        const pending=!refusedCount && !blockingSkipped && pendingEvidence(source,id,audit);
+        if (!pending && !receipt.book && !refusedCount && !blockingSkipped) {
             if (buildFloorCoverageIndex(staged).profileEvents.has(id)) {
                 receipt.profileOnly=true;
                 receipt.archiveComplete=false;
@@ -263,7 +280,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             appendWriteAudit(writeAudit,audit);
             continue;
         }
-        receipt.archiveComplete = !pending && item.skippedCount === 0 && refusedCount === 0 && (item.epistemicGrants.length > 0 || local?.repaired > 0) &&
+        receipt.archiveComplete = !pending && blockingSkipped === 0 && refusedCount === 0 && (item.epistemicGrants.length > 0 || local?.repaired > 0) &&
             buildFloorCoverageIndex(staged).usableEvents.has(id);
         // Verified raw facts were projected once above with their
         // event ID. An archive alone never changes a profile.

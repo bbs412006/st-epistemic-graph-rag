@@ -115,8 +115,13 @@ export function evidenceAtFloor(graph, floor, known = null, details = false) {
         else if (!f.isSecret && f.worldVerified && !f.evidenceIssue && !f.authorRevoked?.length) world++;
         else {
             unresolved++;
-            if (f.isSecret || f.narrative || f.evidenceIssue) secret++;
-            else if (!missingActor && unclaimedAction(graph,e,f)) missingActor=true;
+            const settledBackfillOnlyIssue = Boolean(
+                !f.isSecret && !f.narrative && f.evidenceIssue &&
+                e.backfill && !e.backfill.book && e.backfill.archiveComplete === true &&
+                !e.backfill.rejectedFactIds?.length && !e.backfill.refusedGrantCount
+            );
+            if (f.isSecret || f.narrative || (f.evidenceIssue && !settledBackfillOnlyIssue)) secret++;
+            else if (!settledBackfillOnlyIssue && !missingActor && unclaimedAction(graph,e,f)) missingActor=true;
         }
     }
     // Negative evidence ("X wasn't there") and atmospheric details in a

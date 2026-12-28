@@ -9,6 +9,7 @@ import {
     rawPartProse,
 } from '../backfill.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
+import { exportGraphJson, importGraphJson } from '../graph_io.js';
 import * as lore from '../lore_profile_sync.js';
 import { bootHarness } from './host_fixture.mjs';
 
@@ -480,3 +481,284 @@ test('7. 手动隐藏、无归档标记的系统消息与旁白消息仍严格�
     const srcTa = { refs: [[0, floorStamp(transamArchived)]], text: 'assistant：沈星抵达码头。', swipe: 0 };
     assert.equal(rawPartProse(srcTa, transamArchived, '沈星抵达码头。'), '沈星抵达码头。');
 });
+
+test('8. 原文回填仅因防越界策略拦下旁观者/过授时正常结算，零泄漏且不再死循环提醒缺口', async () => {
+    const lineSecret = '沈星独自走进储藏室，悄悄把北闸铜钥匙藏进花盆底。';
+    const lineTalk = '林舟对苏晴说：“听说程雪今晚会赶到码头。”';
+    const lineBg = '与此同时，远在北境的周明已经整顿好商队准备南下。';
+    const prose = lineSecret + '\n' + lineTalk + '\n' + lineBg;
+    const chat = [
+        { is_user: true, name: '林舟', mes: '继续。', extra: {} },
+        { is_user: false, name: '旁白', mes: prose, extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'ta-gap-policy-denial-settle', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, listeners } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: { mode: 'tavern' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.registerNpc('沈星');
+    graph.registerNpc('苏晴');
+    graph.registerNpc('程雪');
+    graph.registerNpc('周明');
+
+    const book = archiveChat(ctx, chat, [{ batch: 'b8', floors: [0, 1], content: '总结书条目：沈星藏钥匙，林舟与苏晴谈起程雪。' }]);
+    let calls = 0;
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary(_, { prompt }) {
+            calls++;
+            assert.doesNotMatch(prompt, /总结书条目/, '原文通过有效授权且仅拦下越界旁观者时，不得退回总结书');
+            return JSON.stringify({
+                items: [{
+                    source: 0,
+                    participants: ['林舟', '沈星', '苏晴', '程雪'],
+                    trackedNpcs: ['林舟', '沈星', '苏晴', '程雪', '周明'],
+                    facts: [
+                        { id: 'f_sec', content: '沈星把北闸铜钥匙藏进花盆底。', entities: ['沈星'], isSecret: true, quote: lineSecret },
+                        { id: 'f_talk', content: '林舟对苏晴说起程雪今晚会赶到码头。', entities: ['林舟', '苏晴', '程雪'], quote: lineTalk },
+                        { id: 'f_bg', content: '周明已在北境整顿好商队准备南下。', entities: ['周明'], state: { entity: '周明', field: '动向', value: '整顿商队准备南下' }, quote: lineBg }
+                    ],
+                    grants: [
+                        // 有效授权
+                        { npcId: '沈星', factId: 'f_sec', sourceType: 'ACTOR', quote: lineSecret },
+                        { npcId: '林舟', factId: 'f_talk', sourceType: 'ACTOR', quote: lineTalk },
+                        { npcId: '苏晴', factId: 'f_talk', sourceType: 'WITNESS', quote: lineTalk },
+                        // 模型过授给未目击/仅对白提及/未出现角色（哈罗必须拦下，但不得让整楼永久卡在提取不完整）
+                        { npcId: '林舟', factId: 'f_sec', sourceType: 'WITNESS', quote: lineSecret },
+                        { npcId: '苏晴', factId: 'f_sec', sourceType: 'WITNESS', quote: lineSecret },
+                        { npcId: '程雪', factId: 'f_talk', sourceType: 'WITNESS', quote: lineTalk },
+                        { npcId: '林舟', factId: 'f_bg', sourceType: 'ACTOR', quote: lineBg }
+                    ]
+                }]
+            });
+        }
+    });
+
+    listeners.get('transam:big-summary-batch')({ detail: { chatId: ctx.chatId, batch: 'b8', floors: [0, 1], count: 2 } });
+    const res = await actions.syncTransam();
+    assert.equal(calls, 1, '原文一次补齐即应结算，不应触发总结书回退');
+    assert.equal(res.syncOutcome, 'synced');
+    assert.deepEqual([...res.gapFloors], [], '原文缺口应清零');
+    assert.equal(res.partial, 0, '不应残留部分覆盖条目');
+    assert.equal(actions.getState().inspector.transam.pendingSync, null, 'pendingSync 横幅必须自动清除');
+
+    const secFact = [...graph.facts.values()].find(f => f.content.includes('铜钥匙'));
+    const talkFact = [...graph.facts.values()].find(f => f.content.includes('赶到码头'));
+    const bgFact = [...graph.facts.values()].find(f => f.content.includes('整顿好商队'));
+    assert.ok(graph.knowledgeAt('沈星', secFact.id, 1), '亲历者沈星必须获得秘密记忆');
+    assert.equal(graph.knowledgeAt('林舟', secFact.id, 1), null, '未目击秘密的主角绝不可越界获知');
+    assert.equal(graph.knowledgeAt('苏晴', secFact.id, 1), null, '未目击秘密的旁观者绝不可越界获知');
+    assert.ok(graph.knowledgeAt('林舟', talkFact.id, 1));
+    assert.ok(graph.knowledgeAt('苏晴', talkFact.id, 1));
+    assert.equal(graph.knowledgeAt('程雪', talkFact.id, 1), null, '仅在对白中提及的程雪绝不可获知');
+    assert.equal(graph.knowledgeAt('林舟', bgFact.id, 1), null, '引文未包含获知者的背景事实不得授予主角');
+    assert.equal(bgFact.evidenceIssue, true, '0 持有者的被拒背景事实必须保留 evidenceIssue 隔离');
+
+    // 再次同步不再重复请求
+    const rep = inspectTransamArchive(ctx, BOOK, book, graph);
+    assert.deepEqual(rep.gapFloors, []);
+    const again = await actions.syncTransam();
+    assert.equal(again.syncOutcome, 'already_covered');
+    assert.equal(calls, 1);
+});
+
+test('9. 旧档补缺 HARO_GRANT_REVIEW 显式返回空 grants:[] 时记录 reviewedNoGrantPairs 并结清 reviewPending，异常响应则保持待补', async () => {
+    const line1 = '沈星轻声说：“我已经辞了职，下个月搬走。”';
+    const line2 = '林舟轻声说：“我想去南岛学医。”';
+    const prose = line1 + line2;
+    const makeHarness = async (chatId, replyImpl) => {
+        const chat = [
+            { is_user: true, name: '林舟', mes: '聊聊吧。', extra: {} },
+            { is_user: false, name: '旁白', mes: prose, extra: {} }
+        ];
+        const h = await bootHarness({ chatId, bookName: BOOK, withBridge: true, chat });
+        const { ctx, graph, idxSandbox: host } = h;
+        ctx.name1 = '林舟';
+        ctx.saveMetadata = async () => {};
+        Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+            realtimeBuildMode: 'inline',
+            autoHideCoveredFloors: false,
+            autoSeedProfileFromLore: false,
+            summaryApi: { mode: 'tavern' }
+        });
+        graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+        await graph.ingestEvent({
+            event: {
+                id: 'evt_msg_1',
+                messageId: 1,
+                participants: ['林舟', '沈星'],
+                floorStamp: floorStamp(chat[1]),
+                swipe: 0,
+                userStamp: floorStamp(chat[0]),
+                userSwipe: 0,
+                reviewPending: true,
+                coverageComplete: false,
+                coveredPairFloors: []
+            },
+            facts: [
+                { id: 'f32', content: '沈星说自己已经辞职，下个月搬走。', entities: ['沈星'], quote: line1 },
+                { id: 'f33', content: line2, entities: ['林舟'], quote: line2 }
+            ],
+            epistemicGrants: [{ npcId: '林舟', factId: 'f33', sourceType: 'ACTOR', quote: line2 }]
+        }, { skipEmbedding: true });
+        const book = archiveChat(ctx, chat, [{ batch: 'b9', floors: [0, 1], content: '沈星辞职。' }]);
+        Object.assign(host, { LongTermEpistemicGraph, structuredClone, generateSummary: replyImpl });
+        return { ...h, book };
+    };
+
+    // 9a. 显式返回空 grants:[] -> 不强授知识，持久化 reviewedNoGrantPairs，清零 reviewPending 与提醒
+    let emptyCalls = 0;
+    const hEmpty = await makeHarness('ta-gap-grant-review-empty', async (_, { systemPrompt }) => {
+        emptyCalls++;
+        assert.ok(systemPrompt.includes('HARO_GRANT_REVIEW'));
+        return JSON.stringify({ items: [{ source: 0, grants: [] }] });
+    });
+    hEmpty.listeners.get('transam:big-summary-batch')({ detail: { chatId: hEmpty.ctx.chatId, batch: 'b9', floors: [0, 1], count: 2 } });
+    const resEmpty = await hEmpty.wandActions.syncTransam();
+    assert.equal(emptyCalls, 1);
+    assert.equal(resEmpty.syncOutcome, 'synced');
+    assert.deepEqual([...resEmpty.gapFloors], []);
+    assert.equal(hEmpty.wandActions.getState().inspector.transam.pendingSync, null);
+    assert.equal(hEmpty.graph.knowledgeAt('沈星', 'f32', 1), null, '空 grants 回复不得授予知识');
+    assert.equal(hEmpty.graph.events.get('evt_msg_1')?.reviewPending, undefined, '显式空核对后 reviewPending 必须结清');
+    assert.deepEqual(JSON.parse(JSON.stringify(hEmpty.graph.events.get('evt_msg_1')?.reviewedNoGrantPairs)), [{ factId: 'f32', npcId: '沈星' }]);
+
+    // 导出再导入后 reviewedNoGrantPairs 保留，且再次同步 0 次请求
+    const exported = exportGraphJson(hEmpty.graph);
+    const restored = new LongTermEpistemicGraph();
+    await importGraphJson(exported, restored);
+    assert.deepEqual(JSON.parse(JSON.stringify(restored.events.get('evt_msg_1')?.reviewedNoGrantPairs)), [{ factId: 'f32', npcId: '沈星' }]);
+    assert.deepEqual(inspectTransamArchive(hEmpty.ctx, BOOK, hEmpty.book, restored).gapFloors, []);
+    const again = await hEmpty.wandActions.syncTransam();
+    assert.equal(again.syncOutcome, 'already_covered');
+    assert.equal(emptyCalls, 1);
+
+    // 9b. 返回缺失 source（异常/截断）-> 不得误记 reviewedNoGrantPairs，必须继续保持 reviewPending
+    const hMissing = await makeHarness('ta-gap-grant-review-missing', async () => JSON.stringify({ items: [] }));
+    hMissing.listeners.get('transam:big-summary-batch')({ detail: { chatId: hMissing.ctx.chatId, batch: 'b9', floors: [0, 1], count: 2 } });
+    const resMissing = await hMissing.wandActions.syncTransam();
+    assert.deepEqual([...resMissing.gapFloors], [1]);
+    assert.equal(hMissing.graph.events.get('evt_msg_1')?.reviewPending, true);
+    assert.equal(hMissing.graph.events.get('evt_msg_1')?.reviewedNoGrantPairs, undefined);
+});
+
+test('10. 大总结回退条目在有效事实通过但个别旁观者/线索被防越界拦下时正常完成交接，不卡在部分覆盖', async () => {
+    const summaryText = '沈星接过船票。林舟独自把红钥匙藏进暗格，苏晴并不知情。';
+    const chat = [
+        { is_user: true, name: '林舟', mes: '出发前准备。', extra: {} },
+        { is_user: false, name: '旁白', mes: '压缩版', extra: {}, swipe_info: [{ extra: { transam_history_window: { compact: '压缩版', original: ' ' } } }] }
+    ];
+    const h = await bootHarness({ chatId: 'ta-gap-summary-policy-settle', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, listeners } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: { mode: 'tavern' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.registerNpc('沈星');
+    graph.registerNpc('苏晴');
+
+    archiveChat(ctx, chat, [{ batch: 'b10', floors: [0, 1], content: summaryText }]);
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary() {
+            return JSON.stringify({
+                items: [{
+                    source: 0,
+                    participants: ['沈星', '林舟', '苏晴'],
+                    facts: [
+                        { id: 's1', content: '沈星接过船票。', entities: ['沈星'], quote: '沈星接过船票。' },
+                        { id: 's2', content: '林舟独自把红钥匙藏进暗格。', entities: ['林舟'], isSecret: true, quote: '林舟独自把红钥匙藏进暗格' }
+                    ],
+                    grants: [
+                        { npcId: '沈星', factId: 's1', sourceType: 'ACTOR', quote: '沈星接过船票。' },
+                        { npcId: '林舟', factId: 's2', sourceType: 'ACTOR', quote: '林舟独自把红钥匙藏进暗格' },
+                        // 越界旁观者 -> 必须拦截但不应把整条大总结卡死在部分覆盖
+                        { npcId: '苏晴', factId: 's2', sourceType: 'WITNESS', quote: '林舟独自把红钥匙藏进暗格，苏晴并不知情。' }
+                    ]
+                }]
+            });
+        }
+    });
+
+    listeners.get('transam:big-summary-batch')({ detail: { chatId: ctx.chatId, batch: 'b10', floors: [0, 1], count: 2 } });
+    const res = await actions.syncTransam();
+    assert.equal(res.syncOutcome, 'synced');
+    assert.equal(res.backfillConverted, 1, '大总结单元应标记为已交接');
+    assert.equal(res.partial, 0, '大总结不应因拦截越界旁观者卡在部分覆盖');
+    assert.deepEqual([...res.gapFloors], []);
+    assert.equal(actions.getState().inspector.transam.pendingSync, null);
+    const secretFact = [...graph.facts.values()].find(f => f.content.includes('红钥匙'));
+    assert.ok(graph.knowledgeAt('林舟', secretFact.id, 1));
+    assert.equal(graph.knowledgeAt('苏晴', secretFact.id, 1), null, '苏晴绝不可通过大总结回退获知秘密');
+});
+
+test('11. 安全底线回归：编造引文、坏事实或整楼 0 有效授权时仍必须保持提取不完整', async () => {
+    const prose = '沈星独自在阁楼藏好了红钥匙。林舟在楼下煮茶。';
+    for (const [label, reply] of [
+        ['fabricated_quote', {
+            participants: ['沈星', '林舟'],
+            facts: [
+                { id: 'a', content: '沈星在阁楼藏好了红钥匙。', isSecret: true, quote: '沈星独自在阁楼藏好了红钥匙。' },
+                { id: 'b', content: '林舟在楼下煮茶。', quote: '林舟在楼下煮茶。' }
+            ],
+            grants: [
+                { npcId: '沈星', factId: 'a', sourceType: 'ACTOR', quote: '沈星独自在阁楼藏好了红钥匙。' },
+                { npcId: '林舟', factId: 'b', sourceType: 'ACTOR', quote: '原文里根本不存在的编造引文' }
+            ]
+        }],
+        ['skipped_fact', {
+            participants: ['沈星'],
+            facts: [
+                { id: 'a', content: '沈星在阁楼藏好了红钥匙。', isSecret: true, quote: '沈星独自在阁楼藏好了红钥匙。' },
+                { id: 'b', content: '坏事实', quote: '原文里不存在的事实引文' }
+            ],
+            grants: [{ npcId: '沈星', factId: 'a', sourceType: 'ACTOR', quote: '沈星独自在阁楼藏好了红钥匙。' }]
+        }],
+        ['zero_valid_grants', {
+            participants: ['沈星', '林舟'],
+            facts: [{ id: 'a', content: '沈星在阁楼藏好了红钥匙。', isSecret: true, quote: '沈星独自在阁楼藏好了红钥匙。' }],
+            grants: [{ npcId: '林舟', factId: 'a', sourceType: 'WITNESS', quote: '沈星独自在阁楼藏好了红钥匙。' }]
+        }]
+    ]) {
+        const chat = [
+            { is_user: true, name: '林舟', mes: '继续。', extra: {} },
+            { is_user: false, name: '旁白', mes: prose, extra: {} }
+        ];
+        const h = await bootHarness({ chatId: 'ta-gap-neg-' + label, bookName: BOOK, withBridge: true, chat });
+        const { ctx, wandActions: actions, idxSandbox: host } = h;
+        ctx.name1 = '林舟';
+        ctx.saveMetadata = async () => {};
+        Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+            realtimeBuildMode: 'inline',
+            autoHideCoveredFloors: false,
+            autoSeedProfileFromLore: false,
+            summaryApi: { mode: 'tavern' }
+        });
+        h.graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+        archiveChat(ctx, chat, [{ batch: 'b11_' + label, floors: [0, 1], content: prose }]);
+        Object.assign(host, {
+            LongTermEpistemicGraph,
+            structuredClone,
+            async generateSummary() {
+                return JSON.stringify({ items: [{ source: 0, ...reply }] });
+            }
+        });
+        const res = await actions.syncTransam();
+        assert.deepEqual([...res.gapFloors], [1], `${label} 必须保留原文缺口，不得误判已完整`);
+        assert.equal(res.syncOutcome, 'unverified', `${label} 不得误报 synced`);
+    }
+});
+

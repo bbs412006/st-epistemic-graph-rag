@@ -397,14 +397,29 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             isUserMessage: Boolean(rawRow?.is_user),
             sceneFacts: facts
         });
+        const DEFECT_GRANT_REASONS = new Set([
+            '引用的事实未通过核验或编号不存在',
+            '未识别获知角色',
+            '缺少授权引文',
+            '引文格式无效',
+            '本段正文没有这句引文',
+            '不支持的获知方式',
+            '未找到传话者',
+            '实际听闻内容缺失或与引文不符',
+            '缺少有效推断依据或引用自身',
+            '不在经原文核验的参与者名单中',
+        ]);
+        const rejectedEntries = [];
         let skippedGrants = 0;
         const rejectGrant = (key,grant,reason) => {
-            const pair={factId:ids.get(key) || key,npcId:normalizeRole(grant?.npcId) || grant?.npcId,
+            const resolvedFactId = ids.has(key) ? ids.get(key) : '';
+            const pair={factId:resolvedFactId || key,npcId:normalizeRole(grant?.npcId) || grant?.npcId,
                 sourceType:grant?.sourceType,sourceNpc:grant?.sourceNpc};
-            if (ids.has(key)) {
-                rejectedFactIds.add(ids.get(key));
+            if (resolvedFactId) {
+                rejectedFactIds.add(resolvedFactId);
                 rejected.push({pair,reason});
             } else auditWrite(audit,graph,sourceEnd,pair,'授权核验','未写入',reason,true,{local:true});
+            rejectedEntries.push({factId:resolvedFactId,reason,isDefect:DEFECT_GRANT_REASONS.has(reason)});
             skippedGrants++;
         };
         const REMOTE_COMM_RE = /电话|致电|通话|来电|接听|拨打|拨通|挂断|听筒|那头|语音|短讯|短信|私信|微信|消息|发信|发函|邮件|传音|连线|视频通话/;
@@ -555,6 +570,20 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
                 return false;
             })
             : facts;
+        const keptFactIds = new Set(keepFacts.map(f => f.id));
+        let blockingSkippedCount = skippedFacts;
+        const blockingRejectedFactIds = new Set();
+        for (const entry of rejectedEntries) {
+            if (!entry.isDefect) continue;
+            blockingSkippedCount++;
+            if (entry.factId && keptFactIds.has(entry.factId)) blockingRejectedFactIds.add(entry.factId);
+        }
+        if (grants.length === 0 && skippedGrants > 0) {
+            blockingSkippedCount = Math.max(blockingSkippedCount, skippedGrants);
+            for (const fid of rejectedFactIds) {
+                if (keptFactIds.has(fid)) blockingRejectedFactIds.add(fid);
+            }
+        }
         return {
             event: {
                 id: s.key,
@@ -585,6 +614,8 @@ export function decodeBatch(raw, batch, { hasKnownFact, fallbackStoryTime, prese
             ...(aliasSuggestions.length ? { aliasSuggestions } : {}),
             skipped: skippedCount,
             skippedCount,
+            blockingSkippedCount,
+            blockingRejectedFactIds: [...blockingRejectedFactIds],
             writeAudit:audit,
             rejected,
             warnings,

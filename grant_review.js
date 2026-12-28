@@ -82,6 +82,7 @@ export function unclaimedAction(graph,event,fact) {
     for (const id of new Set([...array(event.participants),...array(event.earlierParticipants),...array(event.trackedNpcs),player])) {
         const person=graph.npcs.get(id);
         if (!person || graph.archivedNpcs?.has(id) || graph.excludedNpcs?.has(id)) continue;
+        if (array(event.reviewedNoGrantPairs).some(p => p?.factId === fact.id && p?.npcId === id)) continue;
         const head=fact.content.startsWith(person.name) ? person.name : id===player && /^[你我](?!们)/u.test(fact.content) ? fact.content[0] : '';
         if (!head) continue;
         const tail=fact.content.slice(head.length);

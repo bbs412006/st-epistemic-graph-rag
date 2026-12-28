@@ -75,6 +75,9 @@ export function mergeBackfillItem(graph, item, chat = null, sourceText = '', {re
     if (prior) {
         event.participants = [...new Set([...(prior.participants || []), ...event.participants])];
         if (prior.backfill?.sharedFactIds) receipt.sharedFactIds = prior.backfill.sharedFactIds;
+        if (Array.isArray(prior.reviewedNoGrantPairs) && prior.reviewedNoGrantPairs.length) {
+            event.reviewedNoGrantPairs = prior.reviewedNoGrantPairs.map(p => ({ ...p }));
+        }
     }
     const raw= !receipt.book && receipt.refs?.length===1 && typeof sourceText==='string' && sourceText;
     // v2 local action recovery omitted the sentence-ending punctuation.

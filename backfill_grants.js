@@ -37,8 +37,20 @@ export function grantReviewSources(target,ctx,allowedFloors) {
     return result;
 }
 
+function hasReviewedNoGrant(event, factId, npcId) {
+    return Array.isArray(event?.reviewedNoGrantPairs) &&
+        event.reviewedNoGrantPairs.some(p => p?.factId === factId && p?.npcId === npcId);
+}
+
+function recordReviewedNoGrant(event, factId, npcId) {
+    if (!event || !factId || !npcId || hasReviewedNoGrant(event, factId, npcId)) return false;
+    if (!Array.isArray(event.reviewedNoGrantPairs)) event.reviewedNoGrantPairs = [];
+    event.reviewedNoGrantPairs.push({ factId, npcId });
+    return true;
+}
+
 export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{signal,check,setProgress,audit}) {
-    const result={added:0,checked:0,pending:0,failed:0,settled:0};
+    const result={added:0,checked:0,pending:0,failed:0,settled:0,reviewed:0};
     const sources=grantReviewSources(target,ctx,allowedFloors);
     if (!sources.length) return result;
     const settings=getSettings();
@@ -115,14 +127,25 @@ export async function supplementBackfillKnowledge(target,ctx,allowedFloors,{sign
                 ...(Array.isArray(event.earlierParticipants)?event.earlierParticipants:[]),gap.npcId])];
             const patch=await applyTurnPatch(target,{event,floor,prose,gaps:[gap],grantsOnly:true,audit,
                 payload:{grants:answers[0].grants,present:fullRoster},canCommit:()=>!signal?.aborted});
-            if (!patch) auditWrite(audit,target,floor,gap,'旧档补缺','未补齐','本楼来源或分支不再符合补缺条件');
-            if (!patch?.addedGrants) continue;
+            if (!patch) {
+                auditWrite(audit,target,floor,gap,'旧档补缺','未补齐','本楼来源或分支不再符合补缺条件');
+                continue;
+            }
+            if (!patch.addedGrants) {
+                // Model explicitly confirmed empty grants:[] per prompt rules; record so
+                // reviewTurn does not endlessly re-request this candidate pair.
+                if (answers[0].grants.length === 0 && recordReviewedNoGrant(event, gap.factId, gap.npcId)) {
+                    target.graphVersion++;
+                    result.reviewed++;
+                }
+                continue;
+            }
             result.added+=patch.addedGrants;
             reconcileRejectedPairs(target,event,{pairs:patch.grantedPairs,floor,clearIncomplete:true});
         }
     }
     for (const {event,prose,floor,gaps,only} of sources) {
-        const remaining=gaps.filter(g=>!target.knowledgeAt(g.npcId,g.factId,floor));
+        const remaining=gaps.filter(g=>!target.knowledgeAt(g.npcId,g.factId,floor) && !hasReviewedNoGrant(event,g.factId,g.npcId));
         if (remaining.length) {result.pending+=remaining.length;continue;}
         if (!only || !event.reviewPending) continue;
         if (!event.backfill) {

@@ -387,7 +387,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
             }
             const relationChanges=(relationReview?.added || 0)+(relationReview?.loreAdded || 0)+(relationReview?.linked || 0);
             const totalSettled=localSettled+(grantReview.settled || 0);
-            if ((updated || repaired.grants || grantReview.added || totalSettled || relationChanges || relationReview?.stamped) && active()) {
+            if ((updated || repaired.grants || grantReview.added || totalSettled || grantReview.reviewed || relationChanges || relationReview?.stamped) && active()) {
                 if (repaired.grants || grantReview.added || totalSettled) {
                     updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
                 }
@@ -416,7 +416,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
                 signal:controller?.signal,check:checkpoint.check,setProgress,audit:pendingAudit
             });
             const totalSettled=localSettled+(grantReview.settled || 0);
-            if ((repairedProfiles || repairedGrants || grantReview.added || totalSettled) && active()) {
+            if ((repairedProfiles || repairedGrants || grantReview.added || totalSettled || grantReview.reviewed) && active()) {
                 if (repairedGrants || grantReview.added || totalSettled) {
                     updateCoverage(copy,[],{chat:getContext().chat,storyFilter:currentStoryFilter()});
                 }
