@@ -39,6 +39,7 @@ import { computeVisibleFullFloors, inferLatestSceneLocation, resolveActiveNpc, r
 import { previewBackfill } from './backfill_inspection.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { reconcileTransamSyncState } from './transam_sync_state.js';
+import { abortCoexistBackdropJobs, enqueueCoexistBackdropSync, runCoexistBackdropSync } from './coexist_tasks.js';
 import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, inspectRelationPair, listNpcThreads, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
@@ -221,8 +222,12 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'consistencyGuard', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'consistencyGuard', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'coexistApiRefine', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
         if (patch.enabled === false) abortActiveRerank();
+        if (patch.enabled === false || patch.pauseBackground === true || patch.coexistApiRefine === false ||
+            (patch.transamArchivePolicy && patch.transamArchivePolicy !== 'coexist')) {
+            abortCoexistBackdropJobs();
+        }
         if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
@@ -236,11 +241,11 @@ export const wandActions = {
                 if (key === 'autoJudgeMode' && !['always', 'smart'].includes(patch[key])) continue;
                 if(key==='transamWindowOwner'&&!['auto','haro'].includes(patch[key]))continue;
                 if (key === 'analysisAccess' && !['off', 'public', 'npc', 'director'].includes(patch[key])) continue;
-                if(key==='transamArchivePolicy'&&!['compatible','annotated','strict'].includes(patch[key]))continue;
+                if(key==='transamArchivePolicy'&&!['coexist','compatible','annotated','strict'].includes(patch[key]))continue;
                 if(key==='realtimeBuildMode'&&!['hybrid','background','inline'].includes(patch[key]))continue;
                 if (key === 'memorySort' && !['frequent','rare','newest','oldest'].includes(patch[key])) continue;
                 if(key==='uiTheme'&&!['auto','transam','haro-blue','haro-mint','sakura-glow','amber-gold','violet-nebula','cyan-mech','slate-minimal','paper-light'].includes(patch[key]))continue;
-                if ((key === 'autoCommitments' || key === 'consistencyGuard') && typeof patch[key] !== 'boolean') continue;
+                if ((key === 'autoCommitments' || key === 'consistencyGuard' || key === 'coexistApiRefine') && typeof patch[key] !== 'boolean') continue;
                 if (key === 'commitmentCooldown' && (!Number.isInteger(patch[key]) || patch[key]<0 || patch[key]>100)) continue;
                 if (key === 'recallV2') {
                     if (patch.recallV2 && typeof patch.recallV2 === 'object') {
@@ -300,6 +305,13 @@ export const wandActions = {
         if (!wasAutoHide && s.autoHideCoveredFloors) {
             await syncGhostHiddenFloors(getContext());
         }
+        if (patch.transamArchivePolicy !== undefined) {
+            reconcileTransamSyncState(getContext(), { notify: false });
+        }
+        if (s.enabled && s.transamArchivePolicy === 'coexist' && s.coexistApiRefine !== false &&
+            (patch.transamArchivePolicy === 'coexist' || patch.coexistApiRefine === true)) {
+            enqueueCoexistBackdropSync(currentChatId());
+        }
         uiHooks.updateStatus();
         return { ...s };
     },
@@ -309,7 +321,13 @@ export const wandActions = {
         saveSettingsDebounced();
         traceFlow(s.pauseBackground?'paused':'running',-1);
         syncHaroBridgeState();
-        if (!s.pauseBackground) resumeRecovery();
+        if (s.pauseBackground) abortCoexistBackdropJobs();
+        else {
+            resumeRecovery();
+            if (s.enabled && s.transamArchivePolicy === 'coexist' && s.coexistApiRefine !== false) {
+                enqueueCoexistBackdropSync(currentChatId());
+            }
+        }
         refreshMemoryPanel();
         return s.pauseBackground;
     },
@@ -431,24 +449,47 @@ export const wandActions = {
             (!snapshot?.batch || report.verifiedBatches?.includes(snapshot.batch)) &&
             archiveState.pendingTransamSync?.chatId !== chatId && !detectTransAmPresence(getContext(), globalThis).busy;
         const before = await wandActions.inspectTransam();
+        const s = getSettings();
+        const wantBackdrops = s.transamArchivePolicy === 'coexist' && s.coexistApiRefine !== false;
         if (!before.units || (!before.pending && !before.stale && !before.partial && !before.gapFloors?.length)) {
-            const inputOnly = !before.units && before.inputOnlyUnits > 0 && !before.stale;
-            const syncOutcome = inputOnly ? 'input_only' : !verified(before) ? 'unverified' :
-                before.noFactsUnits ? 'no_new_facts' : 'already_covered';
+            let backdropRes = null;
+            if (wantBackdrops && before.coexistBackdrops?.pending > 0) {
+                backdropRes = await runCoexistBackdropSync(chatId, { manual: true });
+            }
+            const after = backdropRes?.processed > 0 ? await wandActions.inspectTransam() : before;
+            const inputOnly = !after.units && after.inputOnlyUnits > 0 && !after.stale;
+            const syncOutcome = backdropRes?.processed > 0 ? 'synced'
+                : inputOnly ? 'input_only' : !verified(after) ? 'unverified' :
+                after.noFactsUnits ? 'no_new_facts' : 'already_covered';
             if (currentChatId() === chatId && !archiveState.backfillJob && syncOutcome !== 'unverified') {
                 archiveState.lastBackfillDiagnostics = null;
-                setMemoryProgress(inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填');
+                setMemoryProgress(backdropRes?.processed > 0
+                    ? `已生成 ${backdropRes.processed} 条协同共存纯净宏观底稿`
+                    : (inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填'));
             }
-            return { ...before, syncOutcome, syncCompleted: 0 };
+            return { ...after, syncOutcome, syncCompleted: backdropRes?.processed || 0, coexistBackdropResult: backdropRes };
         }
         const res = await startBackfill('transam_gaps');
         if (currentChatId() !== chatId || summaryBook(getContext()) !== book) {
             return { ...before, syncOutcome: 'aborted', syncCompleted: 0 };
         }
+        let backdropRes = null;
+        if (wantBackdrops && !res?.aborted && !res?.skippedBusy) {
+            backdropRes = await runCoexistBackdropSync(chatId, { manual: true });
+        }
         const report = await wandActions.inspectTransam();
         const syncOutcome = res?.skippedBusy ? 'busy' : res?.aborted ? 'aborted'
-            : res?.succeeded && verified(report) ? (res.completed > 0 ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered') : 'unverified';
-        return { ...report, syncOutcome, syncCompleted: Number(res?.completed) || 0 };
+            : res?.succeeded && verified(report) ? ((res.completed > 0 || backdropRes?.processed > 0) ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered') : 'unverified';
+        return { ...report, syncOutcome, syncCompleted: (Number(res?.completed) || 0) + (backdropRes?.processed || 0), coexistBackdropResult: backdropRes };
+    },
+    async refreshCoexistBackdrops({ force = false } = {}) {
+        const ctx = getContext();
+        const chatId = ctx?.chatId;
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请等待当前聊天载入');
+        if (!summaryBook(ctx)) throw Error('未发现三红总结书');
+        const res = await runCoexistBackdropSync(chatId, { manual: true, force: Boolean(force) });
+        const report = await wandActions.inspectTransam();
+        return { ...report, coexistBackdropResult: res };
     },
     async acceptTransamGaps() {
         if (archiveState.backfillJob) throw Error('请先停止当前记忆任务');

@@ -115,13 +115,16 @@ export function evidenceAtFloor(graph, floor, known = null, details = false) {
         else if (!f.isSecret && f.worldVerified && !f.evidenceIssue && !f.authorRevoked?.length) world++;
         else {
             unresolved++;
-            const settledBackfillOnlyIssue = Boolean(
-                !f.isSecret && !f.narrative && f.evidenceIssue &&
-                e.backfill && !e.backfill.book && e.backfill.archiveComplete === true &&
-                !e.backfill.rejectedFactIds?.length && !e.backfill.refusedGrantCount
+            const settledPolicyOnlyIssue = Boolean(
+                !f.isSecret && !f.narrative && f.evidenceIssue && (
+                    (e.backfill && !e.backfill.book && e.backfill.archiveComplete === true &&
+                        !e.backfill.rejectedFactIds?.length && !e.backfill.refusedGrantCount) ||
+                    (!e.backfill && e.coverageComplete === true && !e.incompleteExtraction &&
+                        !e.reviewPending && !e.refusedGrantCount && !e.rejectedPairs?.length)
+                )
             );
-            if (f.isSecret || f.narrative || (f.evidenceIssue && !settledBackfillOnlyIssue)) secret++;
-            else if (!settledBackfillOnlyIssue && !missingActor && unclaimedAction(graph,e,f)) missingActor=true;
+            if (f.isSecret || f.narrative || (f.evidenceIssue && !settledPolicyOnlyIssue)) secret++;
+            else if (!settledPolicyOnlyIssue && !missingActor && unclaimedAction(graph,e,f)) missingActor=true;
         }
     }
     // Negative evidence ("X wasn't there") and atmospheric details in a

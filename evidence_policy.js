@@ -53,6 +53,23 @@ const REASON_TO_CODE = new Map([
     ['正文与获知方式冲突', EVIDENCE_CODES.CONTRADICTED],
 ]);
 
+export const DEFECT_GRANT_REASONS = new Set([
+    '引用的事实未通过核验或编号不存在',
+    '未识别获知角色',
+    '缺少授权引文',
+    '引文格式无效',
+    '本段正文没有这句引文',
+    '不支持的获知方式',
+    '未找到传话者',
+    '实际听闻内容缺失或与引文不符',
+    '缺少有效推断依据或引用自身',
+    '不在经原文核验的参与者名单中',
+]);
+
+export function isDefectGrantReason(reason) {
+    return DEFECT_GRANT_REASONS.has(typeof reason === 'string' ? reason : '');
+}
+
 export function classifyEvidenceDecision(reason, { tier = 'none', span = null } = {}) {
     const text = typeof reason === 'string' ? reason : '';
     const code = REASON_TO_CODE.get(text) || (text ? EVIDENCE_CODES.OTHER_REJECTED : EVIDENCE_CODES.OK);

@@ -91,8 +91,12 @@ export function reconcileTransamSyncState(ctx = getContext(), {
 
     const pending = archiveState.pendingTransamSync?.chatId === cid ? archiveState.pendingTransamSync : null;
     if (pending && (!pendingSnapshot || pending === pendingSnapshot) && !presence.busy) {
+        const isCoexist = settings.transamArchivePolicy === 'coexist';
         const verifiedBatches = Array.isArray(effectiveReport?.verifiedBatches) ? effectiveReport.verifiedBatches : [];
         const batchVerifiedByReport = Boolean(effectiveReport && (!pending.batch || verifiedBatches.includes(pending.batch)));
+        const reportFilteredSet = new Set(Array.isArray(effectiveReport?.filteredFloors) ? effectiveReport.filteredFloors : []);
+        const reportUnbuiltActionable = (Array.isArray(effectiveReport?.unbuiltFloors) ? effectiveReport.unbuiltFloors : [])
+            .filter(fl => !reportFilteredSet.has(fl));
         const reportFullyCovered = Boolean(
             effectiveReport &&
             effectiveReport.units > 0 &&
@@ -103,25 +107,49 @@ export function reconcileTransamSyncState(ctx = getContext(), {
             (effectiveReport.partial || 0) === 0 &&
             batchVerifiedByReport
         );
+        const reportCoexistReady = Boolean(
+            isCoexist &&
+            effectiveReport &&
+            effectiveReport.stale === 0 &&
+            reportUnbuiltActionable.length === 0 &&
+            batchVerifiedByReport
+        );
         let cov = null;
         let floorsCovered = false;
-        if (!reportFullyCovered && Array.isArray(pending.floors) && pending.floors.length > 0 && Array.isArray(ctx.chat)) {
+        let coexistFloorsReady = false;
+        let nextPendingCov = null;
+        if (!reportFullyCovered && !reportCoexistReady && Array.isArray(pending.floors) && pending.floors.length > 0 && Array.isArray(ctx.chat)) {
             cov = assessFloorsRealtimeCoverage(pending.floors, ctx.chat, graph, {
                 requireKnowledge: true,
                 storyFilter
             });
             floorsCovered = Boolean(cov.covered || cov.reviewed || cov.inputOnly || cov.filteredOnly);
+            if (isCoexist && !floorsCovered) {
+                const covFilteredSet = new Set(Array.isArray(cov.filteredFloors) ? cov.filteredFloors : []);
+                const covUnbuilt = (Array.isArray(cov.unbuiltFloors) ? cov.unbuiltFloors : [])
+                    .filter(fl => !covFilteredSet.has(fl));
+                coexistFloorsReady = covUnbuilt.length === 0;
+                if (!coexistFloorsReady) {
+                    nextPendingCov = {
+                        ...cov,
+                        gapFloors: covUnbuilt,
+                        partialFloors: [],
+                        unbuiltFloors: covUnbuilt
+                    };
+                }
+            }
+            if (!nextPendingCov) nextPendingCov = cov;
         }
-        if (reportFullyCovered || floorsCovered) {
+        if (reportFullyCovered || reportCoexistReady || floorsCovered || coexistFloorsReady) {
             archiveState.pendingTransamSync = null;
             changed = true;
             cleared = true;
-        } else if (cov && (!sameFloorList(pending.gapFloors, cov.gapFloors) ||
-            !sameFloorList(pending.partialFloors, cov.partialFloors) ||
-            !sameFloorList(pending.unbuiltFloors, cov.unbuiltFloors))) {
+        } else if (nextPendingCov && (!sameFloorList(pending.gapFloors, nextPendingCov.gapFloors) ||
+            !sameFloorList(pending.partialFloors, nextPendingCov.partialFloors) ||
+            !sameFloorList(pending.unbuiltFloors, nextPendingCov.unbuiltFloors))) {
             // Mutate remaining gap metadata in place so any in-flight inspectTransam snapshot
             // retains its object identity check while immediately dropping already-covered floors.
-            Object.assign(pending, cov);
+            Object.assign(pending, nextPendingCov);
             changed = true;
         }
     }

@@ -497,13 +497,36 @@ async function verifyViewport(browser, width) {
         const popBody2 = await popover.locator('[data-state="helpPopoverBody"]').innerText();
         assert.notEqual(popBody2, popBody1, 'Clicking another ! dot should switch popover content');
 
+        // Rich visual diagram popover for transamArchivePolicy (all 4 policies + SVGs + bounds on desktop & 375px mobile)
+        const policyRichDot = settingsTab.locator('[data-help-rich="transamArchivePolicy"]');
+        await policyRichDot.scrollIntoViewIfNeeded();
+        await policyRichDot.click();
+        await popover.waitFor({ state: 'visible' });
+        assert.equal(await popover.evaluate(el => el.classList.contains('is-rich')), true,
+            'Archive policy help popover should have is-rich class');
+        assert.equal(await popover.locator('.egm-policy-card').count(), 4,
+            'Archive policy guide should display all 4 policy cards');
+        const svgs = popover.locator('svg.egm-policy-svg');
+        assert.equal(await svgs.count(), 4, 'Archive policy guide should render 4 SVG flow diagrams');
+        const firstSvgBox = await svgs.nth(0).boundingBox();
+        assert.ok(firstSvgBox && firstSvgBox.width >= 150 && firstSvgBox.height >= 35,
+            `First policy SVG diagram should render visibly: ${JSON.stringify(firstSvgBox)}`);
+        const richPopBox = await popover.boundingBox();
+        assert.ok(richPopBox && richPopBox.x >= 0 && richPopBox.x + richPopBox.width <= width + 1,
+            `Rich help popover must stay inside viewport width ${width}: ${JSON.stringify(richPopBox)}`);
+        await checkNoOverflow(page, `settings-rich-policy-guide@${width}px`);
+
         // Close on Escape
         await page.keyboard.press('Escape');
         await popover.waitFor({ state: 'hidden' });
+        assert.equal(await popover.evaluate(el => el.classList.contains('is-rich')), false,
+            'Closing rich popover should remove is-rich class');
 
         // Open again and close on outside click
         await helpDots.nth(0).click();
         await popover.waitFor({ state: 'visible' });
+        assert.equal(await popover.evaluate(el => el.classList.contains('is-rich')), false,
+            'Plain help dot after rich popover must stay plain');
         await root.locator('.egm-title').click();
         await popover.waitFor({ state: 'hidden' });
 

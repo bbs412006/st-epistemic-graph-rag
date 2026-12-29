@@ -162,13 +162,25 @@ async function commitTurnRepair({source,raw,prose,gaps,parsed,report,canCommit,c
     if (event.rejectedPairs?.length) {
         reconcileRejectedPairs(staged,event,{pairs:result.grantedPairs,prose,floor,pruneDenied:true,clearIncomplete:true});
     }
+    if (!result.addedGrants && !result.refusedGrants && Array.isArray(parsed?.grants) && parsed.grants.length === 0) {
+        const rejectedSet = new Set((event.rejectedPairs || []).map(p => `${p?.factId}\0${p?.npcId}`));
+        for (const gap of Array.isArray(gaps) ? gaps : []) {
+            if (gap?.kind !== 'grant' || !gap.factId || !gap.npcId) continue;
+            if (!staged.hasFactHolderAtFloor(gap.factId)) continue;
+            if (rejectedSet.has(`${gap.factId}\0${gap.npcId}`)) continue;
+            if (!Array.isArray(event.reviewedNoGrantPairs)) event.reviewedNoGrantPairs = [];
+            if (!event.reviewedNoGrantPairs.some(p => p?.factId === gap.factId && p?.npcId === gap.npcId)) {
+                event.reviewedNoGrantPairs.push({ factId: gap.factId, npcId: gap.npcId });
+            }
+        }
+    }
     event.reviewAttempted = true;
     const pending = inspectRealtimeResult(staged,event,raw,report,prose);
     const unheldNewFact = result.refusedGrants > 0 && (result.addedFactIds || []).some(fid => {
         const f = staged.facts.get(fid);
         return f && !staged.hasFactHolderAtFloor(fid) && !f.worldVerified;
     });
-    if (!pending.length && !parsed.incompleteExtraction && !unheldNewFact) {
+    if (!pending.length && !parsed.incompleteExtraction && !unheldNewFact && !event.rejectedPairs?.length) {
         delete event.reviewPending;
         restoreFloorCoverage(staged,event,floor,covered,getContext().chat);
     }

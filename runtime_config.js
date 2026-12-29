@@ -29,6 +29,7 @@ const defaultSettings = {
     hideUnresolvedLedger: false,
     transamWindowOwner: 'auto',
     transamArchivePolicy: 'compatible',
+    coexistApiRefine: true,
     analysisAccess: 'public',
     mergeAbsentPlaceholders: true,
     autoHideFabWithTransam: true,

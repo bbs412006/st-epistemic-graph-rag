@@ -17,6 +17,7 @@ import { analysisSnapshot } from './analysis_snapshot.js';
 import { recentEvidence, compactRecentMemory, finalizeStoryContext } from './story_context.js';
 import { isOpen as isMemoryCenterOpen, refreshMemoryPanel } from './memory_panel.js';
 import { reconcileTransamSyncState } from './transam_sync_state.js';
+import { enqueueCoexistBackdropSync } from './coexist_tasks.js';
 
 // Reorder only known, unmodified blocks from this turn. ST can combine the
 // perspective and memory in one system message. Leave mixed prompts, provider
@@ -167,8 +168,11 @@ export async function filterOutgoingArchive(data) {
     const graphReady = storeState.activeGraphChatId && storeState.activeGraphChatId === chatId;
     const { activeNpc, resolvedNpc, isSceneMode } = graphReady
         ? writingPerspective(ctx, s) : { isSceneMode: s.speakerMode === 'scene' };
+    const coexistArchive = s.transamArchivePolicy === 'coexist';
     const archivePolicy = {
-        strictArchive: isSceneMode || s.transamArchivePolicy === 'strict',
+        coexistArchive,
+        coexistApiRefine: s.coexistApiRefine !== false,
+        strictArchive: coexistArchive ? false : (isSceneMode || s.transamArchivePolicy === 'strict'),
         haroFollowups: detectTransAmPresence(ctx, globalThis).patched,
         hideUnresolvedLedger: isSceneMode || Boolean(s.hideUnresolvedLedger),
         annotateArchive: s.transamArchivePolicy === 'annotated'
@@ -189,11 +193,13 @@ export async function filterOutgoingArchive(data) {
         return;
     }
 
-    // K4 + F8: 过滤所有 [TRANS-AM CHAT EVENT ARCHIVE] 归档与独立待决提醒，支持兼容/标注/严格三档
+    // K4 + F8: 过滤所有 [TRANS-AM CHAT EVENT ARCHIVE] 归档与独立待决提醒，支持协同共存/兼容/标注/严格四档
+    const sceneAudience = isSceneMode ? [...(currentSceneAudience(ctx) || [])] : null;
     const report = await filterConvertedArchive(data, ctx, graph, {
         ...archivePolicy,
         requireKnowledge: true,
         activeNpc: isSceneMode ? '' : resolvedNpc,
+        sceneAudience,
         storyFilter: currentStoryFilter(s)
     });
 
@@ -207,6 +213,10 @@ export async function filterOutgoingArchive(data) {
             : startEpoch !== promptState.generationEpoch ? '请求已被新一轮生成替代。' : perspectiveChanged;
         if (writing) discardStalePrompt(data, ctx, startEpoch, reason, captured);
         return;
+    }
+    if (coexistArchive && liveSettings.coexistApiRefine !== false && report?.coexistStaleCount > 0 && !data.dryRun) {
+        // Non-blocking background split via analysisApi; current turn already delivered in 0ms.
+        enqueueCoexistBackdropSync(chatId);
     }
     if (delivery && captured.evidence && !graphForSend(chatId).validDeliveryEvidence(captured.evidence))
         return discardStalePrompt(data,ctx,startEpoch,'请求核对期间记忆已撤回或被修订，请重新生成。',captured);

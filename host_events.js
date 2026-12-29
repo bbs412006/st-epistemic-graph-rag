@@ -32,6 +32,7 @@ import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandid
 import { applyLoreSeedToNpc, collectUnseededParticipants, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, recheckRecentProfiles } from './profile_tasks.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
 import { checkReplyConsistency, storeGuardRecord } from './consistency_guard.js';
+import { abortCoexistBackdropJobs, enqueueCoexistBackdropSync, pruneInvalidatedCoexistBackdrops } from './coexist_tasks.js';
 
 function _heBindTransAmEvents() {
     globalThis.addEventListener?.('transam:ruby-settled', ({detail}) => {
@@ -48,22 +49,76 @@ function _heBindTransAmEvents() {
             const floors = Array.isArray(detail?.floors) ? detail.floors : [];
             const count = floors.length || Number(detail?.count) || 1;
             const batchName = detail?.batch || '';
+            const settings = getSettings();
+            const isCoexist = settings.transamArchivePolicy === 'coexist';
             const covCheck = floors.length > 0
-                ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(getSettings()))
+                ? findRealtimeGapFloorsSync(floors, ctx?.chat, graph, currentStoryFilter(settings))
                 : { covered: false, gapFloors: [] };
             if (covCheck.inputOnly || covCheck.filteredOnly) return;
             if (covCheck.covered || covCheck.reviewed) {
                 const retained = covCheck.reviewed;
                 recordMemoryOp(cid, {
                     opType: 'transam_batch',
-                    title: `三红大总结归档 · 批次 ${batchName || '?'}（${retained ? '已核验' : '已自动交接'}）`,
-                    summary: retained ? `新增 ${count} 楼归档，含已确认无新增的内容，保留摘要，无需重复同步` :
-                        `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`,
-                    stats: { batch: batchName, count, autoCovered: !retained, noFactsCount: covCheck.noFactsFloors?.length || 0 }
+                    title: `三红大总结归档 · 批次 ${batchName || '?'}（${isCoexist ? '协同共存' : (retained ? '已核验' : '已自动交接')}）`,
+                    summary: isCoexist
+                        ? `新增 ${count} 楼归档，保留三红大总结并按哈罗知情边界出站脱敏，无需重复同步`
+                        : (retained
+                            ? `新增 ${count} 楼归档，含已确认无新增的内容，保留摘要，无需重复同步`
+                            : `新增 ${count} 楼归档，哈罗实时图谱已全覆盖，出站自动滤除，无需重复同步`),
+                    stats: { batch: batchName, count, coexist: isCoexist, autoCovered: !retained, noFactsCount: covCheck.noFactsFloors?.length || 0 }
                 });
                 syncHaroBridgeState();
                 refreshMemoryPanel();
                 syncHaroFab();
+                if (isCoexist && settings.coexistApiRefine !== false) {
+                    enqueueCoexistBackdropSync(cid, { batches: batchName ? [batchName] : null });
+                }
+                return;
+            }
+            if (isCoexist && floors.length > 0) {
+                const filteredSet = new Set(Array.isArray(covCheck.filteredFloors) ? covCheck.filteredFloors : []);
+                const actionableUnbuilt = (Array.isArray(covCheck.unbuiltFloors) ? covCheck.unbuiltFloors : [])
+                    .filter(fl => !filteredSet.has(fl));
+                if (actionableUnbuilt.length === 0) {
+                    recordMemoryOp(cid, {
+                        opType: 'transam_batch',
+                        title: `三红大总结归档 · 批次 ${batchName || '?'}（协同共存）`,
+                        summary: `新增 ${count} 楼归档，相关楼层均已建图，保留三红大总结并本地防剧透，无需补缺`,
+                        stats: { batch: batchName, count, coexist: true, partialCount: covCheck.partialFloors?.length || 0 }
+                    });
+                    syncHaroBridgeState();
+                    refreshMemoryPanel();
+                    syncHaroFab();
+                    if (settings.coexistApiRefine !== false) {
+                        enqueueCoexistBackdropSync(cid, { batches: batchName ? [batchName] : null });
+                    }
+                    return;
+                }
+                archiveState.pendingTransamSync = {
+                    chatId: cid,
+                    batch: batchName,
+                    count,
+                    floors,
+                    ...covCheck,
+                    gapFloors: actionableUnbuilt,
+                    partialFloors: [],
+                    unbuiltFloors: actionableUnbuilt,
+                    at: Date.now()
+                };
+                const unbuiltHint = `${actionableUnbuilt.length} 楼尚未建图（#${actionableUnbuilt.slice(0, 6).join('、#')}${actionableUnbuilt.length > 6 ? '…' : ''}）`;
+                recordMemoryOp(cid, {
+                    opType: 'transam_batch',
+                    title: `三红大总结归档 · 批次 ${batchName || '?'}（协同共存）`,
+                    summary: `新增 ${count} 条归档消息，${unbuiltHint}，可按需补齐图谱以增强防剧透`,
+                    stats: { batch: batchName, count, coexist: true, gapCount: actionableUnbuilt.length }
+                });
+                syncHaroBridgeState();
+                refreshMemoryPanel();
+                syncHaroFab();
+                toast(`三红新增归档，有 ${unbuiltHint}，可在哈罗记忆中心按需补齐`, 'info');
+                if (settings.coexistApiRefine !== false) {
+                    enqueueCoexistBackdropSync(cid, { batches: batchName ? [batchName] : null });
+                }
                 return;
             }
             archiveState.pendingTransamSync = {
@@ -101,10 +156,12 @@ function _heBindTransAmEvents() {
             if (detail?.chatId && detail.chatId !== cid) return;
             const batch = detail?.batch || '';
             const restoredFloors = Array.isArray(detail?.restoredFloors) ? detail.restoredFloors : [];
+            abortCoexistBackdropJobs();
             await enqueueGraphWrite(cid, async () => {
                 if (currentChatId() !== cid || storeState.activeGraphChatId !== cid) return;
                 const res = graph.markTransamBatchInvalidated(batch, restoredFloors);
-                if (res.markedEvents > 0 || res.releasedCoverage > 0) {
+                const prunedBackdrops = pruneInvalidatedCoexistBackdrops(graph, batch);
+                if (res.markedEvents > 0 || res.releasedCoverage > 0 || prunedBackdrops > 0) {
                     await persistCurrentGraph(cid);
                 }
                 archiveState.invalidatedTransamBatches.push({
@@ -139,6 +196,9 @@ function _heBindTransAmEvents() {
             if (!detectTransAmPresence(getContext(), globalThis).busy) {
                 drainDeferredSilentJobs();
                 drainDeferredAutoJudge();
+                if (getSettings().transamArchivePolicy === 'coexist' && getSettings().coexistApiRefine !== false) {
+                    enqueueCoexistBackdropSync();
+                }
             }
         }
     }, globalThis);

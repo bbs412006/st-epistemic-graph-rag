@@ -19,6 +19,7 @@ import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { includesQuote } from './quote_match.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
 import { reservedPersonaId } from './persona_identity.js';
+import { isDefectGrantReason } from './evidence_policy.js';
 
 // Check the original response before filling in omitted presence or merging
 // continuations. P29 explicitly asks for all four arrays on a quiet turn.
@@ -116,7 +117,10 @@ function _giBindSegmentEvidence({
         const ref = String(g.factId ?? '').trim();
         const fact = factByRef.get(ref) || targetGraph.resolveFactRef(ref);
         const issue = verifyGrant[segments ? g.segmentIndex : 0]?.(g, fact);
-        if (issue) conflicts.set(i, { npcId: g.npcId, factId: ref, issue });
+        if (issue) {
+            const hasQuote = typeof g.quote === 'string' && Boolean(g.quote.trim());
+            conflicts.set(i, { npcId: g.npcId, factId: ref, issue, hasQuote, isDefect: isDefectGrantReason(issue) });
+        }
     }
     return { commitments, conflicts };
 }
@@ -559,17 +563,6 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             };
         });
 
-    // Presence, commitments and profiles still matter on a quiet turn. They are not evidence
-    // that the narrative and the preceding player input can now be omitted.
-    const complete = !options.partialDelta && normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
-    const malformedGrants = (payload.grants !== undefined && !Array.isArray(payload.grants)) ||
-        rawGrants.some(g => !g || typeof g !== 'object');
-    const invalidGrants = malformedGrants || conflicts.size > 0;
-    const coveredPairFloors = !complete || invalidGrants ? [] : Array.isArray(options.overrideCoveredFloors)
-        ? [...options.overrideCoveredFloors]
-        : (row?.is_system && canReadRealtimeReply(row, true) ? [messageId]
-            : (rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : []));
-
     const filterCardTitle = typeof options.cardTitle === 'string' && looksLikeCardTitleLabel(options.cardTitle)
         ? options.cardTitle.trim()
         : '';
@@ -598,6 +591,23 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
             const normalized = normalizeRoleName(g.npcId);
             return normalized && normalized !== g.npcId ? { ...g, npcId: normalized } : g;
         });
+
+    // Presence, commitments and profiles still matter on a quiet turn. They are not evidence
+    // that the narrative and the preceding player input can now be omitted.
+    // Epistemic anti-leak denials on real prose quotes (when valid grants succeeded) still
+    // deny knowledge and log audit rows, but must not falsely mark the whole floor incomplete.
+    const complete = !options.partialDelta && normalizedFacts.length > 0 && normalizedFacts.length === rawFacts.length;
+    const malformedGrants = (payload.grants !== undefined && !Array.isArray(payload.grants)) ||
+        rawGrants.some(g => !g || typeof g !== 'object');
+    const blockingConflicts = new Map();
+    for (const [i, c] of conflicts.entries()) {
+        if (c.isDefect || !c.hasQuote || cleanedGrants.length === 0) blockingConflicts.set(i, c);
+    }
+    const invalidGrants = malformedGrants || blockingConflicts.size > 0;
+    const coveredPairFloors = !complete || invalidGrants ? [] : Array.isArray(options.overrideCoveredFloors)
+        ? [...options.overrideCoveredFloors]
+        : (row?.is_system && canReadRealtimeReply(row, true) ? [messageId]
+            : (rawChat ? findRealtimeCoveredFloors(rawChat, messageId) : []));
 
     if (!segments?.length && !options.partialDelta && sourceText && cleanedGrants.length) {
         const evidence=turnEvidence(sourceText,messageId).prose;
@@ -693,19 +703,20 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         }
     });
     if (refused === null) return false;
-    const totalRefused = refused.length + conflicts.size;
+    const totalRefused = refused.length + blockingConflicts.size;
     if (totalRefused) events.get(eventId).refusedGrantCount = totalRefused;
     if (totalRefused) {
-        events.get(eventId).rejectedPairs = [...refused,...conflicts.values()].map(g => ({
+        events.get(eventId).rejectedPairs = [...refused,...blockingConflicts.values()].map(g => ({
             npcId:targetGraph.resolveNpcId(g.npcId),
             factId:idMap.get(String(g.factId)) || g.factId
         }));
-        for (const pair of events.get(eventId).rejectedPairs) {
-            const rejected = targetGraph.facts.get(pair.factId);
-            if (rejected?.messageId === messageId && !targetGraph.hasFactHolderAtFloor(pair.factId)) rejected.evidenceIssue = true;
-        }
     }
-    if (rawChat && !refused.length) {
+    for (const pair of [...refused,...conflicts.values()]) {
+        const fid = idMap.get(String(pair.factId)) || pair.factId;
+        const rejected = targetGraph.facts.get(fid);
+        if (rejected?.messageId === messageId && !targetGraph.hasFactHolderAtFloor(fid)) rejected.evidenceIssue = true;
+    }
+    if (rawChat && !totalRefused) {
         for (const idx of coveredPairFloors) {
             const m = rawChat[idx];
             if (m) targetGraph.coveredFloors.set(idx, floorStamp(m));

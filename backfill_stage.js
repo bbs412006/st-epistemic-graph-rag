@@ -152,9 +152,16 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                 if (receipt.noNewFacts && pendingEvidence(source,id,audit)) {
                     delete receipt.noNewFacts;
                     receipt.attemptOnly=true;
+                    receipt.attemptCount = (prior && !prior.sourceDeleted && prior.stamp === receipt.stamp &&
+                        (prior.swipe == null || prior.swipe === receipt.swipe)) ? (Number(prior.attemptCount) || 1) + 1 : 1;
                     partial++;
                 } else if (receipt.noNewFacts) quiet++;
-                else { receipt.attemptOnly = true; empty++; }
+                else {
+                    receipt.attemptOnly = true;
+                    receipt.attemptCount = (prior && !prior.sourceDeleted && prior.stamp === receipt.stamp &&
+                        (prior.swipe == null || prior.swipe === receipt.swipe)) ? (Number(prior.attemptCount) || 1) + 1 : 1;
+                    empty++;
+                }
             } else empty++;
             if (!audit.rows.length) {
                 const quiet=item.event.backfill.noNewFacts;
@@ -285,6 +292,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
         // Verified raw facts were projected once above with their
         // event ID. An archive alone never changes a profile.
         if (receipt.archiveComplete) {
+            delete receipt.attemptCount;
             // A successful raw retry can settle a live omission. Never
             // certify the original receipt itself; the raw facts are still
             // required, and invalidating their branch removes coverage.
@@ -314,15 +322,21 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
             appendWriteAudit(writeAudit,audit);
         } else {
             partial++;
+            const nextAttemptCount = (!receipt.book && priorReceipt && !priorReceipt.sourceDeleted &&
+                priorReceipt.stamp === receipt.stamp && (priorReceipt.swipe == null || priorReceipt.swipe === receipt.swipe))
+                ? (Number(priorReceipt.attemptCount) || 1) + 1 : 1;
             const nextEdgeCount = countEventKnowledgeEdges();
             if (previous && nextEdgeCount <= prevEdgeCount) {
                 staged.deserialize(previous);
+                const restoredBf = staged.events.get(id)?.backfill;
+                if (restoredBf && !restoredBf.book) restoredBf.attemptCount = nextAttemptCount;
                 profiles-=(changes+seededInIngest);
                 const reason='复提不完整且未增加知情记录，已恢复原存档';
                 auditWrite(audit,staged,item.event.messageId,null,'回填合并','已回退',reason);
                 appendWriteAudit(writeAudit,audit,reason);
             }
             else {
+                if (!receipt.book) receipt.attemptCount = nextAttemptCount;
                 appendWriteAudit(writeAudit,audit);
                 writtenGrants += Math.max(0, nextEdgeCount - prevEdgeCount);
                 if (retrySpans) Object.assign(receipt,{retrySpans,retryTextStamp});

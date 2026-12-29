@@ -118,6 +118,10 @@ export const archiveState = {
     transamReport: null,
     pendingTransamSync: null,
     invalidatedTransamBatches: [],
+    coexistChain: Promise.resolve(),
+    coexistController: null,
+    coexistRunning: false,
+    coexistFailures: new Map(),
 };
 
 export const floorState = {

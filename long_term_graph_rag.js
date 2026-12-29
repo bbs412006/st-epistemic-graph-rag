@@ -85,6 +85,7 @@ export class LongTermEpistemicGraph {
         this.timeAnchor = null;            // { baseLabel, baseFloor, currentLabel, currentFloor, autoCreated }
         this.commitments = new Map();      // commitmentId -> { id, content, knowers[], withNpcs[], triggerLocation, triggerTime, triggerItems[], status, createdAtMsg, resolvedAtMsg, factId }
         this.commitmentSeq = 0;            // 单调递增承诺序号（防模型复用短 ID 覆盖旧约定）
+        this.coexistBackdrops = new Map(); // sourceKey -> { sourceStamp, factsDigest, clean, publicBackdrop, gatedDetails[], model, updatedAt }
     }
 
     bindPersona(ctx, options) { return bindPersona(this, ctx, options); }

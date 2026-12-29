@@ -215,10 +215,18 @@ test('整楼干净智能补缺可结清实时阶段残留的旁观者误授 reje
         ]
     });
     const live = h.graph.events.get('evt_msg_1');
-    // 实时阶段陈岚误授被拒（并模拟旧档残留的 incompleteExtraction），阻止归档
+    // 新版实时建图对真引文旁观者越界拦截仅拒写不误标未覆盖；再手工注入旧档残留字段，验证干净补缺能彻底结清旧档
+    assert.equal(live.rejectedPairs, undefined);
+    assert.equal(live.refusedGrantCount, undefined);
+    assert.equal(h.graph.knowledgeAt(b, 'turn_1_f1'), null);
     live.reviewPending = true;
     live.reviewAttempted = true;
     live.incompleteExtraction = true;
+    live.coverageComplete = false;
+    live.coveredPairFloors = [];
+    live.rejectedPairs = [{ npcId: b, factId: 'turn_1_f1' }];
+    live.refusedGrantCount = 1;
+    h.graph.coveredFloors.delete(1);
     assert.equal(live.rejectedPairs?.length, 1);
     assert.equal(live.refusedGrantCount, 1);
     assert.equal(h.env.window.__haroMemory__.canArchiveBatch(h.ctx.chatId, [1]), false);

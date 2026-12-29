@@ -8,6 +8,19 @@ import { floorStamp, hasManualHideMark, summaryBook } from './floor_source.js';
 import { bookSources } from './archive_sources.js';
 import { compileBackfillStoryFilter } from './story_filter.js';
 import { projectThreads } from './narrative_threads.js';
+import { coexistNeedsApiSplit, getValidCoexistBackdrop } from './coexist_backdrop.js';
+
+function exhaustedRawBackfill(graph, rawSource, swipe, idx) {
+    const rawParts = splitSource(rawSource, '');
+    if (!rawParts.length) return false;
+    return rawParts.every(part => {
+        const unit = resolveBackfillUnit(graph, { ...part, swipe }, idx);
+        if (settledUnit(backfillUnitStatus(graph, unit, idx))) return true;
+        const r = graph?.events?.get(unit.key)?.backfill;
+        return Boolean(r && !r.book && !r.sourceDeleted && r.stamp === unit.stamp &&
+            (r.swipe == null || r.swipe === swipe) && Number(r.attemptCount) >= 2);
+    });
+}
 
 export function assessTransamSourceCoverage(source, bookName, graph, chat = [], { requireKnowledge = true, index = null, storyFilter = null } = {}) {
     const units = splitSource(source, bookName);
@@ -22,7 +35,7 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
     const archiveComplete = units.length > 0 && backfillConvertedUnits === units.length;
     const refs = source?.refs || [];
     const missingRefs = [];
-    const emptyRealtimeFloors = [], filteredFloors = [];
+    const emptyRealtimeFloors = [], filteredFloors = [], summaryBackedFloors = [];
     const states = new Map();
     let needsOriginal = false;
     // Inputs bind an archive to its original turn, but are not independent
@@ -48,10 +61,12 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
             continue;
         }
         // The summary itself can be retired after it was converted, but its
-        // one fact cannot be used as proof of every available original floor.
+        // one fact cannot be used as proof of every available original floor —
+        // unless that floor's immutable raw prose has already been exhausted (>=2 retries).
         if (archiveComplete || compiled.configured || hasManualHideMark(msg)) {
             const raw = buildRawFloorSource(floor, msg, stamp, compiled);
-            if (archiveComplete && !raw.ok) {
+            if (archiveComplete && (!raw.ok || exhaustedRawBackfill(graph, raw.source, msg.swipe_id ?? 0, idx))) {
+                if (raw.ok) summaryBackedFloors.push(floor);
                 states.delete(floor);
                 continue;
             }
@@ -81,6 +96,7 @@ export function assessTransamSourceCoverage(source, bookName, graph, chat = [], 
         realtimeCoveredUnits: realtime ? units.length : 0,
         missingRefs,
         filteredFloors,
+        ...(summaryBackedFloors.length ? { summaryBackedFloors } : {}),
         ...floorStatusLists(states),
         emptyRealtimeFloors
     };
@@ -213,6 +229,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
     let partial = 0;
     const gapFloorSet = new Set();
     const filteredFloorSet = new Set();
+    const summaryBackedFloorSet = new Set();
     const emptyRealtimeSet = new Set();
 
     for (const source of valid) {
@@ -234,6 +251,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
         }
         for (const [fl] of cov.missingRefs) gapFloorSet.add(fl);
         for (const fl of cov.filteredFloors || []) filteredFloorSet.add(fl);
+        for (const fl of cov.summaryBackedFloors || []) summaryBackedFloorSet.add(fl);
         for (const fl of cov.emptyRealtimeFloors) emptyRealtimeSet.add(fl);
     }
 
@@ -241,6 +259,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
     const pending = Math.max(0, units.length - inputOnlyUnits - noFactsUnits - converted - partial);
     const gapFloors = [...gapFloorSet].sort((a, b) => a - b);
     const filteredFloors = [...filteredFloorSet].sort((a, b) => a - b);
+    const summaryBackedFloors = [...summaryBackedFloorSet].sort((a, b) => a - b);
     const emptyRealtimeFloors = [...emptyRealtimeSet].sort((a, b) => a - b);
 
     // Retired records remain inspectable for audit, but are not work for the
@@ -253,10 +272,20 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
     const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
     const overlaps = pendingThreads.filter(t => ledger.some(line => norm(line).includes(norm(t.key)) || norm(line).includes(norm(t.content)))).map(t => t.key);
     const verifiedBatches = [...new Set(valid.flatMap(s => Array.isArray(s.contributingBatches) ? s.contributingBatches : []).filter(Boolean))];
+    let backdropTotal = 0, backdropReady = 0, backdropPending = 0;
+    for (const source of valid) {
+        const cached = getValidCoexistBackdrop(graph, source);
+        const needs = coexistNeedsApiSplit(source, graph);
+        if (!needs && !cached) continue;
+        backdropTotal++;
+        if (cached?.digestMatches) backdropReady++;
+        else backdropPending++;
+    }
     return {
         book: name,
         validSources: valid.length,
         verifiedBatches,
+        coexistBackdrops: { total: backdropTotal, ready: backdropReady, pending: backdropPending },
         units: units.length - inputOnlyUnits,
         inputOnlyUnits,
         noFactsUnits,
@@ -267,6 +296,7 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
         pending,
         gapFloors,
         ...(filteredFloors.length ? { filteredFloors } : {}),
+        ...(summaryBackedFloors.length ? { summaryBackedFloors } : {}),
         emptyRealtimeFloors,
         stale: stale.length,
         stalePersonalRepair: staleRepair.length,
