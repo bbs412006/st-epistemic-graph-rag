@@ -28,7 +28,7 @@ import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registr
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
 import { archiveState, buildState, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { checkReplyConsistency, invalidateGuardRecords, storeGuardRecord } from './consistency_guard.js';
-import { apiDiagnosticLines, apiFlowFields, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
+import { apiDiagnosticLines, apiFlowFields, beginLiveOp, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
@@ -578,7 +578,7 @@ async function _geCommitSilentExtractResult({
         job.stage = 'save';
         if (!await persistCurrentGraph(chatId)) {
             report.saved=false;
-            recordMarkupReport(chatId,messageIndex,report,patching?'本轮局部补缺':'后台静默建图');
+            recordMarkupReport(chatId,messageIndex,report,patching?'本轮局部补缺':'后台静默建图',job._liveOp);
             return;
         }
         if (!parsed.incompleteExtraction) for (const id of job.pieces||[]) buildState.fragmentCache.delete(id);
@@ -594,7 +594,7 @@ async function _geCommitSilentExtractResult({
         appearingUnseeded.push(...profileHooks.collectUnseededParticipants(touched, graph)
             .filter(id => !seededDone.has(id) || refusedIds.has(id)));
         if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);
-        recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图');
+        recordMarkupReport(chatId, messageIndex, report, patching ? '本轮局部补缺' : '后台静默建图', job._liveOp);
         // A display error must not request a second extraction of a saved turn.
         try {
             await syncGhostHiddenFloors(getContext());
@@ -763,38 +763,50 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                 (job.swipe>0 ? ' 第'+(job.swipe+1)+'个回复' : ''));
             job.received = false;
             job.stage = 'prepare';
-            const roleParts = [];
-            let parsed;
-            try {
-                parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,roleParts,
-                    userText,gaps,raw:rawAssistant,settings:s,ctx,job,active,deadline});
-            } catch (err) {
-                if (patching && active()) auditReviewGaps(job.writeAudit,graph,messageIndex,gaps,'补缺请求或解析失败，未能核实该角色');
-                throw err;
-            }
-            if (!parsed || !active()) {
-                if (!active() && !controller?.signal?.aborted && !signal?.aborted &&
-                    currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) {
-                    if (!noteStaleProse(getContext())) traceFlow('rejected', messageIndex);
-                }
-                return;
-            }
-            let preloadedLore = null;
-            if (!patching) {
-                const loaded = await _gePreloadTurnLore({
-                    chatId, messageIndex, parsed, rawAssistant, assistantProse, sharedLore, signal, active, controller, job
-                });
-                if (loaded.aborted) return;
-                preloadedLore = loaded.preloadedLore;
-            }
-            const res = await _geCommitSilentExtractResult({
-                chatId, messageIndex, job, state, rawAssistant, assistantProse, signature, prevUserFloor, prevUserStamp,
-                gaps, patching, parsed, roleParts, preloadedLore, active, controller, reconcileActive, noteStaleProse,
-                appearingUnseeded, refusedGrantObjects
+            const liveOp = beginLiveOp(chatId, {
+                opType: 'ingest',
+                floor: messageIndex,
+                title: `${patching ? '本轮局部补缺' : '后台静默建图'} · 第 ${messageIndex} 楼`,
+                summary: `正在提取第 ${messageIndex} 楼剧情事实与角色知情权…`
             });
-            source = state.source;
-            expectedStamp = state.expectedStamp;
-            return res;
+            job._liveOp = liveOp;
+            try {
+                const roleParts = [];
+                let parsed;
+                try {
+                    parsed = await extractTurnParts({floor:messageIndex,assistantText:assistantProse,roleParts,
+                        userText,gaps,raw:rawAssistant,settings:s,ctx,job,active,deadline});
+                } catch (err) {
+                    if (patching && active()) auditReviewGaps(job.writeAudit,graph,messageIndex,gaps,'补缺请求或解析失败，未能核实该角色');
+                    throw err;
+                }
+                if (!parsed || !active()) {
+                    if (!active() && !controller?.signal?.aborted && !signal?.aborted &&
+                        currentChatId() === chatId && storeState.activeGraphChatId === chatId && getSettings().enabled) {
+                        if (!noteStaleProse(getContext())) traceFlow('rejected', messageIndex);
+                    }
+                    return;
+                }
+                let preloadedLore = null;
+                if (!patching) {
+                    const loaded = await _gePreloadTurnLore({
+                        chatId, messageIndex, parsed, rawAssistant, assistantProse, sharedLore, signal, active, controller, job
+                    });
+                    if (loaded.aborted) return;
+                    preloadedLore = loaded.preloadedLore;
+                }
+                const res = await _geCommitSilentExtractResult({
+                    chatId, messageIndex, job, state, rawAssistant, assistantProse, signature, prevUserFloor, prevUserStamp,
+                    gaps, patching, parsed, roleParts, preloadedLore, active, controller, reconcileActive, noteStaleProse,
+                    appearingUnseeded, refusedGrantObjects
+                });
+                source = state.source;
+                expectedStamp = state.expectedStamp;
+                return res;
+            } finally {
+                if (job._liveOp === liveOp) job._liveOp = null;
+                if (!liveOp.settled) liveOp.discard();
+            }
         };
         try {
             const current = realtimeEventAt(graph,messageIndex);

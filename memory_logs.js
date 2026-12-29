@@ -268,6 +268,7 @@ export function summarizeLogs(entries = []) {
     const list = Array.isArray(entries) ? entries : [];
     let recallCount = 0;
     let opCount = 0;
+    let runningOpCount = 0;
     let ratedCount = 0;
     let scoreSum = 0;
     let scoredCount = 0;
@@ -313,6 +314,7 @@ export function summarizeLogs(entries = []) {
             }
         } else {
             opCount++;
+            if (entry.status === 'running') runningOpCount++;
         }
     }
 
@@ -320,6 +322,7 @@ export function summarizeLogs(entries = []) {
         total: list.length,
         recallCount,
         opCount,
+        runningOpCount,
         ratedCount,
         aiEvaluatedCount,
         unratedRecallCount,
@@ -800,6 +803,7 @@ export function createMemoryLogStore({
     // Active tasks own their evidence independently of the bounded display log.
     // References are memory-only, released at settlement or explicit deletion.
     const pending = new Map();
+    const liveOps = new Map();
     const pinKey = (chatId,id) => JSON.stringify([chatId,id]);
     const receipt = (list,chatId,id) => pending.get(pinKey(chatId,id)) || list.find(e=>e.id===id && e.kind==='recall');
     let seq = 0;
@@ -854,6 +858,9 @@ export function createMemoryLogStore({
                 // for it twice or leave a permanent "running" indicator.
                 if (restored.aiEval?.status === 'pending') restored.aiEval = null;
                 restored.autoJudgeStatus = 'judgeInterrupted';
+            }
+            if (restored.kind === 'op' && restored.status === 'running') {
+                restored.status = 'interrupted';
             }
             if (restored.traceVersion === 2 && restored.deliveryStatus === 'selected') {
                 setDelivery(restored, 'unverified');
@@ -1024,12 +1031,97 @@ export function createMemoryLogStore({
         },
         releaseJudge(chatId,id) { pending.delete(pinKey(chatId,id)); },
         getEntry(chatId, logId) {
-            const found = pending.get(pinKey(chatId,logId)) || loadChat(chatId).find(e => e.id === logId);
+            const k = pinKey(chatId, logId);
+            const found = pending.get(k) || liveOps.get(k) || loadChat(chatId).find(e => e.id === logId);
             return found ? copyEntry(found) : null;
         },
 
         getSummary(chatId) {
             return summarizeLogs(loadChat(chatId));
+        },
+
+        getActiveOps(chatId) {
+            const cid = String(chatId || '').trim();
+            if (!cid) return [];
+            const out = [];
+            for (const entry of liveOps.values()) {
+                if (entry.chatId === cid && entry.status === 'running') out.push(copyEntry(entry));
+            }
+            out.sort((a, b) => (b.startedAt || b.ts || 0) - (a.startedAt || a.ts || 0));
+            return out;
+        },
+
+        startOp(chatId, { opType = 'op', floor = null, title = '', summary = '', stats = null } = {}) {
+            const cid = String(chatId || '').trim();
+            if (!cid) return null;
+            const ts = now();
+            const entry = {
+                id: makeId('op', ts),
+                ts,
+                startedAt: ts,
+                updatedAt: ts,
+                chatId: cid,
+                kind: 'op',
+                status: 'running',
+                opType: clipText(opType, 40),
+                floor: Number.isInteger(floor) ? floor : null,
+                title: clipText(title || opType, 100),
+                summary: clipText(summary, 320),
+                ...(stats && typeof stats === 'object' ? { stats: stats.writeAudit ?
+                    { ...stats, writeAudit: copyWriteAudit(stats.writeAudit) } : { ...stats } } : {})
+            };
+            liveOps.set(pinKey(cid, entry.id), entry);
+            appendEntry(cid, entry);
+            return copyEntry(entry);
+        },
+
+        updateOp(chatId, logId, patch = {}, { persist = false } = {}) {
+            const cid = String(chatId || '').trim();
+            if (!cid || !logId || !patch || typeof patch !== 'object') return null;
+            const k = pinKey(cid, logId);
+            const list = loadChat(cid);
+            const target = liveOps.get(k) || list.find(e => e.id === logId && e.kind === 'op');
+            if (!target) return null;
+            if (typeof patch.opType === 'string' && patch.opType.trim()) target.opType = clipText(patch.opType, 40);
+            if (patch.floor !== undefined) target.floor = Number.isInteger(patch.floor) ? patch.floor : null;
+            if (typeof patch.title === 'string' && patch.title.trim()) target.title = clipText(patch.title, 100);
+            if (typeof patch.summary === 'string') target.summary = clipText(patch.summary, 320);
+            if (patch.stats && typeof patch.stats === 'object') {
+                const nextStats = { ...(target.stats || {}), ...patch.stats };
+                if (patch.stats.writeAudit) nextStats.writeAudit = copyWriteAudit(patch.stats.writeAudit);
+                target.stats = nextStats;
+            }
+            const tNow = now();
+            target.updatedAt = tNow;
+            if (typeof patch.status === 'string' && ['running', 'done', 'warn', 'error', 'stopped', 'interrupted'].includes(patch.status)) {
+                target.status = patch.status;
+            }
+            const settled = target.status && target.status !== 'running';
+            if (settled) {
+                liveOps.delete(k);
+                target.elapsedMs = Math.max(0, tNow - (Number(target.startedAt) || Number(target.ts) || tNow));
+            } else {
+                liveOps.set(k, target);
+            }
+            encoded.delete(target);
+            if (settled || persist) persistChat(cid, list);
+            return copyEntry(target);
+        },
+
+        finishOp(chatId, logId, patch = {}) {
+            return this.updateOp(chatId, logId, { status: 'done', ...patch }, { persist: true });
+        },
+
+        discardOp(chatId, logId) {
+            const cid = String(chatId || '').trim();
+            if (!cid || !logId) return false;
+            liveOps.delete(pinKey(cid, logId));
+            const list = loadChat(cid);
+            const idx = list.findIndex(e => e.id === logId && e.kind === 'op');
+            if (idx < 0) return false;
+            list.splice(idx, 1);
+            persistChat(cid, list);
+            return true;
         },
 
         appendOp(chatId, { opType = 'op', floor = null, title = '', summary = '', stats = null } = {}) {
@@ -1329,6 +1421,7 @@ export function createMemoryLogStore({
 
         clearChat(chatId) {
             for (const [key,e] of pending) if (e.chatId===chatId) pending.delete(key);
+            for (const [key,e] of liveOps) if (e.chatId===chatId) liveOps.delete(key);
             flowCache.delete(chatId);
             try { getStore()?.removeItem(flowKey(chatId)); } catch { /* session only */ }
             const cid = String(chatId || '').trim();

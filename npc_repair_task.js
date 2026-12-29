@@ -3,7 +3,7 @@ import { planSources } from './backfill_sources.js';
 import { summaryBook } from './floor_source.js';
 import { buildRoute, currentChatId, currentStoryFilter, getSettings } from './runtime_config.js';
 import { archiveState, jobState, panelState, scoreState, storeState, uiHooks } from './runtime_state.js';
-import { recordMemoryOp, setMemoryProgress, traceApiCall } from './diagnostics.js';
+import { beginLiveOp, recordMemoryOp, setMemoryProgress, traceApiCall } from './diagnostics.js';
 import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { reconcileFloors } from './branch_sync.js';
@@ -58,6 +58,12 @@ export async function startNpcRepair(npcId, mode='smart') {
         return sources;
     }
     const job=beginManualJob('repair',{chatId,stop:false,controller,npcId:target,kind:'npcRepair'});
+    const liveOp = beginLiveOp(chatId, {
+        opType: 'npc_repair',
+        title: `单人物补缺 · ${target}`,
+        summary: `正在寻找「${target}」的历史记忆来源…`
+    });
+    job._liveOp = liveOp;
     try {
         syncHaroBridgeState();
         progress('正在寻找「'+target+'」的历史记忆来源…');
@@ -158,8 +164,9 @@ export async function startNpcRepair(npcId, mode='smart') {
         if (!active() && !job.stop) throw Error('人物补缺来源或接口已变化，请重新核对');
         progress('「'+target+'」'+(job.stop?'已停止':'补缺完成')+' · 扫描 '+total.scanned+'/'+total.sources+' · 新增 '+total.added+' · 补授 '+total.reused+(total.profiles?' · 档案补充 '+total.profiles+' 项':'')+' · 跳过重复 '+total.duplicates+' · 依据不足 '+total.rejected);
         if (total.scanned > 0) {
-            recordMemoryOp(chatId, {
+            liveOp.finish({
                 opType: 'npc_repair',
+                status: job.stop ? 'stopped' : 'done',
                 title: `单人物补缺 · ${target}${job.stop ? '（已停止）' : ''}`,
                 summary: `扫描 ${total.scanned}/${total.sources} 来源 · 新增 ${total.added} · 补授 ${total.reused}${total.profiles?' · 档案补充 '+total.profiles+' 项':''} · 跳过重复 ${total.duplicates} · 依据不足 ${total.rejected}`,
                 stats: { ...total, target, mode,writeAudit }
@@ -167,7 +174,7 @@ export async function startNpcRepair(npcId, mode='smart') {
         }
         return total;
     }catch(err){
-        if (writeAudit.rows.length) recordMemoryOp(chatId,{opType:'npc_repair',title:'单人物补缺已暂停',
+        if (writeAudit.rows.length) liveOp.finish({opType:'npc_repair',status:job.stop?'stopped':'error',title:'单人物补缺已暂停',
             summary:'已核验 '+total.scanned+' 个来源，未完成的批次未计入',stats:{...total,target,mode,writeAudit}});
         if (!job.stop && currentChatId()===chatId && route!==buildRoute()) {
             progress('「'+target+'」补缺暂停，接口已变化 · 已保存 '+(total.added+total.reused)+' 条');
@@ -180,6 +187,7 @@ export async function startNpcRepair(npcId, mode='smart') {
         progress('「'+target+'」补缺暂停：'+(err?.message||String(err))+' · 已保存 '+(total.added+total.reused)+' 条');
         throw err;
     }finally{
+        if (!liveOp.settled) liveOp.discard();
         finishManualJob(job);
         reconcileTransamSyncState(getContext(), { notify: false });
         syncHaroBridgeState();

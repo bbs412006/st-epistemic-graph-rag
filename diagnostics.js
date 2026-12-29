@@ -5,7 +5,7 @@ import { currentChatId, formatSeconds, getSettings } from './runtime_config.js';
 import { getContext } from '../../../extensions.js';
 import { floorStamp, rowData } from './floor_source.js';
 import { graph } from './runtime_session.js';
-import { jobState, panelState, storeState, uiHooks } from './runtime_state.js';
+import { archiveState, jobState, panelState, scoreState, storeState, taskRegistry, uiHooks } from './runtime_state.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 
 export const memoryLogStore = typeof createMemoryLogStore === 'function'
@@ -25,6 +25,132 @@ export function recordMemoryOp(chatId, payload) {
     } catch {
         return null;
     }
+}
+
+const LIVE_PHASE_LABELS = {
+    profiles: '角色建档',
+    graph: '后台建图',
+    judge: 'AI 召回评分',
+    vector: '补齐向量',
+    chapter: '阶段结晶',
+    repair: '人物补缺',
+    backfill: '历史回填',
+    reindex: '补齐向量'
+};
+
+export function beginLiveOp(chatId, { opType = 'op', floor = null, title = '', summary = '', stats = null } = {}) {
+    const cid = String(chatId || currentChatId() || '').trim();
+    const entry = cid && typeof memoryLogStore?.startOp === 'function'
+        ? memoryLogStore.startOp(cid, { opType, floor, title, summary, stats })
+        : null;
+    const handle = {
+        id: entry?.id || '',
+        chatId: cid,
+        settled: !entry,
+        update(patch = {}) {
+            if (handle.settled || !handle.id || !memoryLogStore?.updateOp) return null;
+            const out = memoryLogStore.updateOp(cid, handle.id, patch);
+            refreshMemoryPanel('live');
+            return out;
+        },
+        finish(patch = {}) {
+            if (handle.settled) return null;
+            handle.settled = true;
+            if (!handle.id || !memoryLogStore?.finishOp) return recordMemoryOp(cid, patch);
+            const out = memoryLogStore.finishOp(cid, handle.id, patch);
+            refreshMemoryPanel('live');
+            return out;
+        },
+        discard() {
+            if (handle.settled) return false;
+            handle.settled = true;
+            if (!handle.id || !memoryLogStore?.discardOp) return false;
+            const ok = memoryLogStore.discardOp(cid, handle.id);
+            refreshMemoryPanel('live');
+            return ok;
+        }
+    };
+    if (entry) refreshMemoryPanel('live');
+    return handle;
+}
+
+export function buildLiveActivities(chatId = currentChatId()) {
+    const cid = String(chatId || '').trim();
+    if (!cid) return [];
+    const items = [];
+    const seenOps = new Set();
+    const activeOps = typeof memoryLogStore?.getActiveOps === 'function'
+        ? memoryLogStore.getActiveOps(cid)
+        : [];
+    for (const op of activeOps) {
+        seenOps.add(op.opType);
+        items.push({
+            id: op.id,
+            kind: 'op',
+            opType: op.opType || 'op',
+            floor: Number.isInteger(op.floor) ? op.floor : null,
+            title: op.title || op.opType || '进行中任务',
+            summary: op.summary || '',
+            startedAt: Number(op.startedAt || op.ts) || Date.now()
+        });
+    }
+    const judgeJob = (scoreState.recallJudgeJob?.chatId === cid && scoreState.recallJudgeJob)
+        || (scoreState.autoJudgeActive?.chatId === cid && scoreState.autoJudgeActive)
+        || null;
+    if (judgeJob) {
+        seenOps.add('judge');
+        const target = judgeJob.currentLogId ? memoryLogStore?.getEntry?.(cid, judgeJob.currentLogId) : null;
+        items.push({
+            id: target?.id || judgeJob.currentLogId || '',
+            kind: target ? 'recall' : 'flow',
+            opType: 'judge',
+            floor: Number.isInteger(target?.floor) ? target.floor : null,
+            title: judgeJob.isAuto ? '后台 AI 召回评分' : 'AI 召回评分',
+            summary: String(judgeJob.progress || '正在进行 AI 召回评分…'),
+            startedAt: Number(judgeJob.startedAt) || Date.now()
+        });
+    }
+    if (archiveState.coexistRunning && cid === storeState.activeGraphChatId && !seenOps.has('transam_batch') && !seenOps.has('coexist_backdrop')) {
+        seenOps.add('transam_batch');
+        items.push({
+            id: '',
+            kind: 'flow',
+            opType: 'transam_batch',
+            floor: null,
+            title: '协同共存 · 宏观底稿生成',
+            summary: '正在调用记忆分析接口拆分三红归档…',
+            startedAt: Date.now()
+        });
+    }
+    const taskPhaseToOp = {
+        graph: ['ingest', 'graph'],
+        profiles: ['npc_profile', 'profiles'],
+        backfill: ['backfill'],
+        reindex: ['reindex', 'vector'],
+        vector: ['reindex', 'vector'],
+        repair: ['npc_repair', 'repair'],
+        chapter: ['chapter'],
+        judge: ['judge']
+    };
+    const tasks = typeof taskRegistry?.snapshot === 'function' ? taskRegistry.snapshot(cid) : [];
+    for (const t of tasks) {
+        if (t.status !== 'running' || ['ingest', 'write'].includes(t.phase)) continue;
+        const coveredKeys = taskPhaseToOp[t.phase] || [t.phase];
+        if (coveredKeys.some(k => seenOps.has(k))) continue;
+        seenOps.add(t.phase);
+        const label = LIVE_PHASE_LABELS[t.phase] || t.phase;
+        const floorText = t.floor >= 0 ? `第 ${t.floor} 楼` : '';
+        items.push({
+            id: '',
+            kind: 'flow',
+            opType: t.phase,
+            floor: t.floor >= 0 ? t.floor : null,
+            title: floorText ? `${label} · ${floorText}` : label,
+            summary: (t.phase === 'backfill' && panelState.memoryProgress) ? panelState.memoryProgress : `正在执行${label}…`,
+            startedAt: Date.now() - (Number(t.elapsed) || 0)
+        });
+    }
+    return items;
 }
 
 // The matrix may refresh on every search keystroke. Use the same selected
@@ -87,7 +213,7 @@ export function recordRecallLog(chatId, payload) {
     }
 }
 
-export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图') {
+export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时建图', liveOp = null) {
     if (!memoryLogStore || !report) return;
     if (report.writeAudit?.rows.length || report.unboundThreads || report.diagnostics || report.ingestedFacts || report.refusedGrants || report.rejectedFacts || report.commitmentUpdatedCount || report.noNewFacts || report.addedGrants || report.reviewGaps || report.profileUpdatedCount || report.relationUpdatedCount || report.beliefChanges) {
         const parts = [report.noNewFacts ? '无新增事实' : `写入 ${report.ingestedFacts || 0} 条事实`];
@@ -129,7 +255,7 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
         if (!writeAudit.rows.length && Array.isArray(report.factSamples) && report.factSamples.length) {
             parts.push(`示例：${report.factSamples[0]}`);
         }
-        recordMemoryOp(chatId, {
+        const payload = {
             opType: 'ingest',
             floor,
             title: `${sourceLabel} · 第 ${floor} 楼`,
@@ -141,7 +267,12 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
                 ...(report.noNewFacts && { noNewFacts: true }),
                 refusedGrants: report.refusedGrants || 0
             }
-        });
+        };
+        if (liveOp && !liveOp.settled) {
+            liveOp.finish({ ...payload, status: (report.saved === false || report.partial) ? 'warn' : 'done' });
+        } else {
+            recordMemoryOp(chatId, payload);
+        }
     }
     if (Array.isArray(report.tells) && report.tells.length > 0) {
         recordMemoryOp(chatId, {
@@ -359,8 +490,13 @@ export function turnDiagnostics(job, reason, report) {
 
 export function setMemoryProgress(text, skipSummary = '') {
     panelState.memoryProgress = text;
+    const summaryText = skipSummary ? `${text} · 跳过：${skipSummary}` : text;
+    const liveOp = archiveState.backfillJob?._liveOp;
+    if (liveOp && !liveOp.settled) {
+        liveOp.update({ summary: summaryText });
+    }
     // The memory center has a separate skip hint. The sidebar has one line.
-    jQuery('#eg_backfill_progress').text(skipSummary ? `${text} · 跳过：${skipSummary}` : text);
+    jQuery('#eg_backfill_progress').text(summaryText);
     refreshMemoryPanel();
     uiHooks.syncHaroFab();
 }

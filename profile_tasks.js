@@ -7,7 +7,7 @@ import { getContext } from '../../../extensions.js';
 import { buildChapterConsolidationMessages, heuristicConsolidateChapter, parseChapterConsolidationResponse, planNpcChapterCandidates } from './chapter_consolidation.js';
 import { analysisProvider } from './judge_tasks.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
-import { recordMemoryOp, setTurnActivity, traceApiCall, traceFlow } from './diagnostics.js';
+import { beginLiveOp, recordMemoryOp, setTurnActivity, traceApiCall, traceFlow } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, createLinkedAbort, isTimeoutError, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
@@ -55,103 +55,118 @@ export async function consolidateChapters(npcId,{useLlm,minFactsPerChapter,keepR
         const canUseLlm = Boolean(useLlm && (apiCfg.mode || 'tavern') !== 'tavern');
         const builtEntries = [];
         let usedLlmCount = 0;
-
-        for (const cand of candidates.slice(0, 6)) {
-            if (!valid() || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) break;
-            // 快照本章节依赖的事实可见文本与获知楼层，用于写入前防竞态二次校验（修复 #4）
-            const expectedSources = (cand.items || []).map(it => ({
-                factId: it.factId,
-                visibleText: it.visibleText,
-                sourceType: it.sourceType,
-                sourceNpc: it.sourceNpc,
-                distorted: it.distorted,
-                learnedAtMsg: it.learnedAtMsg
-            }));
-            let chapter = null;
-            if (canUseLlm) {
-                const call = createLinkedAbort(signal);
-                try {
-                    const msgs = buildChapterConsolidationMessages(resolved, cand, getSettings().customPrompts?.chapterConsolidate || '');
-                    const chapSys = buildBackfillSystemPrompt(msgs[0].content, {
-                        mode: apiCfg.mode || 'tavern',
-                        customSystemPrefix: apiCfg.customSystemPrefix || ''
-                    });
-                    chapter = await traceApiCall('阶段结晶',ctx,async diagnostics=>{
-                        const raw = await boundedTurnWait(generateSummary(apiCfg, {
-                            ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                            kind,
-                            systemPrompt: chapSys, requireComplete:true,
-                            prompt: msgs[1].content,
-                            diagnostics,
-                            responseLength: 1536, signal: call.signal,
-                            timeoutMs: 60000
-                        }, ctx),60000,signal,call.abort);
-                        diagnostics.responseChars = raw?.length;
-                        diagnostics.decoding = true;
-                        const parsed = parseChapterConsolidationResponse(raw, cand);
-                        if (!parsed) throw Object.assign(Error('阶段结晶返回格式不完整'), { code: 'INVALID_JSON' });
-                        return parsed;
-                    });
-                    if (chapter) usedLlmCount++;
-                } catch (err) {
-                    if (signal?.aborted || isTimeoutError(err)) throw err;
-                    traceFlow('fallback', -1, {}, true, chatId);
-                    log('阶段结晶 LLM 失败，降级本地启发式凝聚:', err?.message || err);
-                } finally {
-                    call.cleanup();
-                }
-            }
-            if (!chapter) chapter = heuristicConsolidateChapter(resolved, cand);
-            if (chapter) builtEntries.push({ chapter, expectedSources });
-        }
-
-        if (!builtEntries.length) {
-            return { ok: false, npcId: resolved, createdCount: 0, totalChapters: graph.getNpcChapters(resolved).length, usedLlm: false };
-        }
-
-        let committedCount = 0;
-        let skippedStaleCount = 0;
-        await enqueueGraphWrite(chatId, async () => {
-            if (!valid() || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !graph.npcs.has(resolved)) return;
-            const liveEdges = graph.knowledgeEdges.get(resolved);
-            for (const { chapter, expectedSources } of builtEntries) {
-                const stillValid = Boolean(liveEdges) && expectedSources.every(src => {
-                    const liveFact = graph.facts.get(src.factId);
-                    if (!liveFact || graph.isFactSourceDeleted(liveFact)) return false;
-                    const liveEdge = graph._evidenceAt(resolved, src.factId);
-                    if (!liveEdge || liveEdge.forgotten) return false;
-                    const liveText = String(liveEdge.distortedContent || liveFact.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-                    const liveLearned = Number.isInteger(liveEdge.learnedAtMsg) ? liveEdge.learnedAtMsg : (Number.isInteger(liveFact.messageId) ? liveFact.messageId : 0);
-                    return liveText === src.visibleText && liveLearned === src.learnedAtMsg &&
-                        (liveEdge.sourceType || 'WITNESS') === src.sourceType && (liveEdge.sourceNpc || null) === src.sourceNpc &&
-                        Boolean(liveEdge.distortedContent) === src.distorted;
-                });
-                if (!stillValid) {
-                    skippedStaleCount++;
-                    continue;
-                }
-                graph.upsertNpcChapter(resolved, chapter);
-                committedCount++;
-            }
-            if (committedCount > 0) {
-                await persistCurrentGraph(chatId);
-                recordMemoryOp(chatId, {
-                    opType: 'chapter',
-                    title: `主观阶段结晶 · ${resolved}`,
-                    summary: `新凝聚 ${committedCount} 个阶段章节（${usedLlmCount > 0 ? `AI 选取原文 ${usedLlmCount}` : '本地凝聚'}${skippedStaleCount ? ` · 跳过已变更来源 ${skippedStaleCount} 章` : ''}）`,
-                    stats: { npcId: resolved, createdCount: committedCount, skippedStaleCount, usedLlmCount }
-                });
-                uiHooks.updateStatus();
-            }
+        const sliceCands = candidates.slice(0, 6);
+        const liveOp = beginLiveOp(chatId, {
+            opType: 'chapter',
+            title: `主观阶段结晶 · ${resolved}`,
+            summary: `正在为「${resolved}」凝聚 ${sliceCands.length} 个阶段章节…`
         });
-        return {
-            ok: committedCount > 0,
-            npcId: resolved,
-            createdCount: committedCount,
-            skippedStaleCount,
-            totalChapters: graph.getNpcChapters(resolved).length,
-            usedLlm: usedLlmCount > 0
-        };
+
+        try {
+            for (let cIdx = 0; cIdx < sliceCands.length; cIdx++) {
+                const cand = sliceCands[cIdx];
+                if (!valid() || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) break;
+                liveOp.update({
+                    summary: `正在凝聚「${resolved}」第 ${cIdx + 1}/${sliceCands.length} 章（${canUseLlm ? '分析接口' : '本地启发式'}）…`
+                });
+                // 快照本章节依赖的事实可见文本与获知楼层，用于写入前防竞态二次校验（修复 #4）
+                const expectedSources = (cand.items || []).map(it => ({
+                    factId: it.factId,
+                    visibleText: it.visibleText,
+                    sourceType: it.sourceType,
+                    sourceNpc: it.sourceNpc,
+                    distorted: it.distorted,
+                    learnedAtMsg: it.learnedAtMsg
+                }));
+                let chapter = null;
+                if (canUseLlm) {
+                    const call = createLinkedAbort(signal);
+                    try {
+                        const msgs = buildChapterConsolidationMessages(resolved, cand, getSettings().customPrompts?.chapterConsolidate || '');
+                        const chapSys = buildBackfillSystemPrompt(msgs[0].content, {
+                            mode: apiCfg.mode || 'tavern',
+                            customSystemPrefix: apiCfg.customSystemPrefix || ''
+                        });
+                        chapter = await traceApiCall('阶段结晶',ctx,async diagnostics=>{
+                            const raw = await boundedTurnWait(generateSummary(apiCfg, {
+                                ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
+                                kind,
+                                systemPrompt: chapSys, requireComplete:true,
+                                prompt: msgs[1].content,
+                                diagnostics,
+                                responseLength: 1536, signal: call.signal,
+                                timeoutMs: 60000
+                            }, ctx),60000,signal,call.abort);
+                            diagnostics.responseChars = raw?.length;
+                            diagnostics.decoding = true;
+                            const parsed = parseChapterConsolidationResponse(raw, cand);
+                            if (!parsed) throw Object.assign(Error('阶段结晶返回格式不完整'), { code: 'INVALID_JSON' });
+                            return parsed;
+                        });
+                        if (chapter) usedLlmCount++;
+                    } catch (err) {
+                        if (signal?.aborted || isTimeoutError(err)) throw err;
+                        traceFlow('fallback', -1, {}, true, chatId);
+                        log('阶段结晶 LLM 失败，降级本地启发式凝聚:', err?.message || err);
+                    } finally {
+                        call.cleanup();
+                    }
+                }
+                if (!chapter) chapter = heuristicConsolidateChapter(resolved, cand);
+                if (chapter) builtEntries.push({ chapter, expectedSources });
+            }
+
+            if (!builtEntries.length) {
+                return { ok: false, npcId: resolved, createdCount: 0, totalChapters: graph.getNpcChapters(resolved).length, usedLlm: false };
+            }
+
+            let committedCount = 0;
+            let skippedStaleCount = 0;
+            await enqueueGraphWrite(chatId, async () => {
+                if (!valid() || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !graph.npcs.has(resolved)) return;
+                const liveEdges = graph.knowledgeEdges.get(resolved);
+                for (const { chapter, expectedSources } of builtEntries) {
+                    const stillValid = Boolean(liveEdges) && expectedSources.every(src => {
+                        const liveFact = graph.facts.get(src.factId);
+                        if (!liveFact || graph.isFactSourceDeleted(liveFact)) return false;
+                        const liveEdge = graph._evidenceAt(resolved, src.factId);
+                        if (!liveEdge || liveEdge.forgotten) return false;
+                        const liveText = String(liveEdge.distortedContent || liveFact.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+                        const liveLearned = Number.isInteger(liveEdge.learnedAtMsg) ? liveEdge.learnedAtMsg : (Number.isInteger(liveFact.messageId) ? liveFact.messageId : 0);
+                        return liveText === src.visibleText && liveLearned === src.learnedAtMsg &&
+                            (liveEdge.sourceType || 'WITNESS') === src.sourceType && (liveEdge.sourceNpc || null) === src.sourceNpc &&
+                            Boolean(liveEdge.distortedContent) === src.distorted;
+                    });
+                    if (!stillValid) {
+                        skippedStaleCount++;
+                        continue;
+                    }
+                    graph.upsertNpcChapter(resolved, chapter);
+                    committedCount++;
+                }
+                if (committedCount > 0) {
+                    await persistCurrentGraph(chatId);
+                    liveOp.finish({
+                        opType: 'chapter',
+                        status: 'done',
+                        title: `主观阶段结晶 · ${resolved}`,
+                        summary: `新凝聚 ${committedCount} 个阶段章节（${usedLlmCount > 0 ? `AI 选取原文 ${usedLlmCount}` : '本地凝聚'}${skippedStaleCount ? ` · 跳过已变更来源 ${skippedStaleCount} 章` : ''}）`,
+                        stats: { npcId: resolved, createdCount: committedCount, skippedStaleCount, usedLlmCount }
+                    });
+                    uiHooks.updateStatus();
+                }
+            });
+            return {
+                ok: committedCount > 0,
+                npcId: resolved,
+                createdCount: committedCount,
+                totalChapters: graph.getNpcChapters(resolved).length,
+                usedLlm: usedLlmCount > 0,
+                skippedStaleCount
+            };
+        } finally {
+            if (!liveOp.settled) liveOp.discard();
+        }
 }
 
 export function collectUnseededParticipants(participantNames = [], targetGraph = graph) {
@@ -916,37 +931,61 @@ export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysi
     let liveStamp = expectedStamp;
     let liveSource = source;
     const uniqueIds = [...new Set(npcIds.filter(Boolean))];
-    for (let idx = 0; idx < uniqueIds.length; idx++) {
-        const nid = uniqueIds[idx];
-        const settings = getSettings();
-        if (!route || route!==analysisRoute(settings)) {
-            traceFlow('profileRoute',floorIndex,{},true,chatId);
-            return;
-        }
-        if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
-            currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return;
-        if (backgroundSuspended() || archiveState.backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) {
-            const remainingIds = uniqueIds.slice(idx);
-            if (!Number.isInteger(floorIndex)) {
-                queueProfileBacklogEntry(null, { source: null, ids: remainingIds, options: { route, filter, refusedGrants } });
+    if (!uniqueIds.length) return;
+    const liveOp = beginLiveOp(chatId, {
+        opType: 'npc_profile',
+        floor: Number.isInteger(floorIndex) ? floorIndex : null,
+        title: `角色建档 · ${uniqueIds.slice(0, 3).join('、')}${uniqueIds.length > 3 ? ` 等 ${uniqueIds.length} 人` : ''}`,
+        summary: `正在核对世界书与剧情，补全 ${uniqueIds.length} 位角色的档案…`
+    });
+    let updatedNpcs = 0;
+    try {
+        for (let idx = 0; idx < uniqueIds.length; idx++) {
+            const nid = uniqueIds[idx];
+            const settings = getSettings();
+            if (!route || route!==analysisRoute(settings)) {
+                traceFlow('profileRoute',floorIndex,{},true,chatId);
                 return;
             }
-            const liveCtx = getContext();
-            const ref = liveSource || (liveCtx?.chat?.[floorIndex]
-                ? { ...silentSource(liveCtx, floorIndex, true), ...(liveStamp ? { stamp: liveStamp } : {}) } : null);
-            const rec = ref ? reconcileLiveTurnSource(liveCtx, ref, { allowArchived: false, filter, expectedProse }) : { ok: false };
-            if (rec.ok) {
-                queueProfileBacklogEntry(floorIndex,{source:rec.live,ids:remainingIds,options:{route,expectedStamp:rec.live.stamp,source:rec.live,expectedProse,filter,refusedGrants}});
+            if (signal?.aborted || !settings.enabled || settings.autoSeedProfileFromLore === false ||
+                currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return;
+            if (backgroundSuspended() || archiveState.backfillJob || rubyBusy(chatId) || detectTransAmPresence(getContext(),globalThis).busy) {
+                const remainingIds = uniqueIds.slice(idx);
+                if (!Number.isInteger(floorIndex)) {
+                    queueProfileBacklogEntry(null, { source: null, ids: remainingIds, options: { route, filter, refusedGrants } });
+                    return;
+                }
+                const liveCtx = getContext();
+                const ref = liveSource || (liveCtx?.chat?.[floorIndex]
+                    ? { ...silentSource(liveCtx, floorIndex, true), ...(liveStamp ? { stamp: liveStamp } : {}) } : null);
+                const rec = ref ? reconcileLiveTurnSource(liveCtx, ref, { allowArchived: false, filter, expectedProse }) : { ok: false };
+                if (rec.ok) {
+                    queueProfileBacklogEntry(floorIndex,{source:rec.live,ids:remainingIds,options:{route,expectedStamp:rec.live.stamp,source:rec.live,expectedProse,filter,refusedGrants}});
+                }
+                return;
             }
-            return;
-        }
-        try {
-            const res = await syncNpcProfileFromLore(chatId, nid, {
-                shared: sharedCache, floorIndex, expectedStamp: liveStamp, source: liveSource, expectedProse, filter, pendingRefusedGrants: refusedGrants, signal
+            liveOp.update({
+                summary: `正在补全「${nid}」档案（${idx + 1}/${uniqueIds.length}）…`
             });
-            if (res?.stamp) liveStamp = res.stamp;
-            if (res?.source) liveSource = res.source;
-        } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
+            try {
+                const res = await syncNpcProfileFromLore(chatId, nid, {
+                    shared: sharedCache, floorIndex, expectedStamp: liveStamp, source: liveSource, expectedProse, filter, pendingRefusedGrants: refusedGrants, signal
+                });
+                if (res?.stamp) liveStamp = res.stamp;
+                if (res?.source) liveSource = res.source;
+                if (res?.updated) updatedNpcs++;
+            } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
+        }
+        if (updatedNpcs > 0) {
+            liveOp.finish({
+                opType: 'npc_profile',
+                status: 'done',
+                title: `角色建档完成 · ${uniqueIds.slice(0, 3).join('、')}${uniqueIds.length > 3 ? ` 等` : ''}`,
+                summary: `已更新 ${updatedNpcs}/${uniqueIds.length} 位角色的设定与档案`
+            });
+        }
+    } finally {
+        if (!liveOp.settled) liveOp.discard();
     }
 }
 

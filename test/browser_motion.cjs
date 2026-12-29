@@ -44,7 +44,7 @@ async function exercise(page, reduced) {
     };
 
     await settle();
-    for (const name of ['settings', 'overview', 'logs', 'backfill', 'matrix', 'memories']) {
+    for (const name of ['settings', 'overview', 'data', 'logs', 'backfill', 'matrix', 'memories']) {
         const target = tab(name);
         assert.deepEqual(await press(target), reduced ? idle : {pages:[name], roles:0, sliding:true}, name);
         await checkTrack('.egm-tabs', target + '[aria-selected="true"]');

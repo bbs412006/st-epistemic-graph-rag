@@ -6,7 +6,7 @@ import { currentChatId, getSettings, log } from './runtime_config.js';
 import { enqueueGraphWrite, commitStagedGraph, freezeGraphSync, graphSourceChanged } from './graph_commit.js';
 import { beginManualJob, finishManualJob, backgroundSuspended, boundedTurnWait, createLinkedAbort, judgeDeferred, queueTurnTask, rubyBusy, turnBusy } from './turn_lifecycle.js';
 import { detectTransAmPresence } from './transam_bridge.js';
-import { recordMemoryOp, setMemoryProgress, silentFailureReason, traceFlow } from './diagnostics.js';
+import { beginLiveOp, recordMemoryOp, setMemoryProgress, silentFailureReason, traceFlow } from './diagnostics.js';
 import { syncHaroBridgeState } from './integration_bridge.js';
 import { refreshMemoryPanel } from './memory_panel.js';
 import { drainDeferredSilentJobs } from './task_recovery.js';
@@ -160,6 +160,12 @@ export async function reindexVectors() {
     if (!space) { setMemoryProgress('先在向量 API 中选择连接并保存'); return; }
     const controller = new AbortController();
     const job = beginManualJob('reindex',{chatId,stop:false,controller});
+    const liveOp = beginLiveOp(chatId, {
+        opType: 'reindex',
+        title: '补齐记忆向量',
+        summary: '正在核对向量空间与待补齐记忆…'
+    });
+    job._liveOp = liveOp;
     let done = 0, rumors = 0, dimension = embedder.dimension, failure = null;
     const active = () => archiveState.backfillJob === job && !job.stop && current() &&
         (!dimension || !embedder.dimension || dimension === embedder.dimension);
@@ -209,14 +215,17 @@ export async function reindexVectors() {
         finishManualJob(job);
         if ((done > 0 || failure) && currentChatId() === chatId) {
             const failSummary = failure ? silentFailureReason(failure, 'request', failure?.status) : '';
-            recordMemoryOp(chatId, {
+            liveOp.finish({
                 opType: failure ? 'api_failed' : 'reindex',
+                status: failure ? 'error' : (job.stop ? 'stopped' : 'done'),
                 title: job.stop ? '补向量已停止' : failure ? '补向量失败' : '向量索引更新',
                 summary: failure
                     ? `${failSummary}${done > 0 ? `（已保存 ${done - rumors} 条事实和 ${rumors} 条传闻）` : ''}`
                     : `已保存 ${done - rumors} 条事实和 ${rumors} 条传闻的向量`,
                 stats: { done, rumors, aborted: Boolean(job.stop), ...(failure ? { failed: true } : {}) }
             });
+        } else if (!liveOp.settled) {
+            liveOp.discard();
         }
         syncHaroBridgeState();
         refreshMemoryPanel();

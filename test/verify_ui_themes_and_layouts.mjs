@@ -313,7 +313,7 @@ for (const file of ['manifest.json', 'package.json']) {
     assert.equal(panel.querySelector('.egm-version').textContent, 'v' + version, file);
 }
 assert.equal(panel.querySelector('[data-state="headerFloor"]').textContent, '第 108 楼');
-assert.equal(panel.querySelectorAll('[role="tab"]').length, 6);
+assert.equal(panel.querySelectorAll('[role="tab"]').length, 7);
 const ovPills = panel.querySelector('[data-state="overviewTaPills"]').textContent;
 assert.ok(ovPills.includes('5.0.23.6-ta-core.1.5.0.3') && ovPills.includes('已让权给外置脚本 (5.4.5)'));
 assert.ok(ovPills.includes('内核未接管记忆请求'));
@@ -324,7 +324,7 @@ for (const selector of ['[data-state="quickLayoutBtn"]', '[data-state="sheetLayo
     '[data-action="toggleUiLayout"]', '[data-action="setUiLayout"]', '[data-ui-layout]']) {
     assert.equal(panel.querySelector(selector), null, selector);
 }
-assert.deepEqual(panel.querySelectorAll('[role="tab"]').map(t => t.textContent), ['总览','记忆','矩阵','日志','回填','设置']);
+assert.deepEqual(panel.querySelectorAll('[role="tab"]').map(t => t.textContent), ['总览','记忆','矩阵','数据','日志','回填','设置']);
 assert.equal(panel.querySelectorAll('[data-state="appearanceCard"] .egm-pref-row').length, 3);
 for (const key of ['showHaroFab', 'autoHideFabWithTransam']) {
     assert.ok(panel.querySelector(`[data-state="appearanceCard"] [data-config-field="${key}"]`));

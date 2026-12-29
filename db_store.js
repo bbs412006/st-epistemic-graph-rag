@@ -495,4 +495,93 @@ export class GraphStorage {
             tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务已中止'));
         });
     }
+
+    async listSavedChatsSummary() {
+        const summarizeRecords = (records) => {
+            const chats = [];
+            let aliasCount = 0;
+            let deltaCount = 0;
+            let pairCount = 0;
+            let upgradeCopyCount = 0;
+            for (const rec of records) {
+                const key = String(rec?.chatId || '');
+                if (!key) continue;
+                if (key.startsWith('alias:')) { aliasCount++; continue; }
+                if (key.startsWith('haro:delta:')) { deltaCount++; continue; }
+                if (key.startsWith('haro:pair:')) { pairCount++; continue; }
+                if (key.startsWith('haro:upgrade:')) { upgradeCopyCount++; continue; }
+                const g = rec.graph && typeof rec.graph === 'object' ? rec.graph : rec;
+                const isUidRec = key.startsWith('uid:');
+                const countOf = v => Array.isArray(v) ? v.length : (Number.isFinite(Number(v?.length)) ? Number(v.length) : 0);
+                chats.push({
+                    storageKey: key,
+                    chatId: isUidRec ? (rec.ownerChatId || key.slice(4)) : key,
+                    uid: isUidRec ? key.slice(4) : String(g?._syncMeta?.uid || ''),
+                    updatedAt: Number(rec.updatedAt || g?._syncMeta?.updatedAt) || 0,
+                    revision: Number(g?._syncMeta?.revision) || 0,
+                    npcCount: countOf(g?.npcs),
+                    factCount: countOf(g?.facts),
+                    eventCount: countOf(g?.events),
+                    backdropCount: countOf(g?.coexistBackdrops),
+                    commitmentCount: countOf(g?.commitments)
+                });
+            }
+            chats.sort((a, b) => b.updatedAt - a.updatedAt || a.chatId.localeCompare(b.chatId, 'zh'));
+            return {
+                mode: this.memoryOnly ? 'session' : 'indexeddb',
+                chatCount: chats.length,
+                aliasCount,
+                deltaCount,
+                pairCount,
+                upgradeCopyCount,
+                chats: chats.slice(0, 80)
+            };
+        };
+        const db = await this.init();
+        if (!db) {
+            return summarizeRecords([...this.memoryFallback.values()]);
+        }
+        return new Promise((resolve, reject) => {
+            const tx = guardedTransaction(db, 'readonly', reject);
+            const store = tx.objectStore(STORE_NAME);
+            const records = [];
+            const req = typeof store.openCursor === 'function' ? store.openCursor() : store.getAll();
+            if (typeof store.openCursor === 'function') {
+                req.onsuccess = (e) => {
+                    const cursor = e.target.result;
+                    if (!cursor) return;
+                    const rec = cursor.value;
+                    if (rec && typeof rec === 'object') {
+                        const key = String(rec.chatId || cursor.key || '');
+                        if (key.startsWith('alias:') || key.startsWith('haro:delta:') || key.startsWith('haro:pair:') || key.startsWith('haro:upgrade:')) {
+                            records.push({ chatId: key });
+                        } else {
+                            const g = rec.graph && typeof rec.graph === 'object' ? rec.graph : rec;
+                            records.push({
+                                chatId: key,
+                                ownerChatId: rec.ownerChatId,
+                                updatedAt: rec.updatedAt,
+                                graph: {
+                                    _syncMeta: g?._syncMeta,
+                                    npcs: { length: Array.isArray(g?.npcs) ? g.npcs.length : 0 },
+                                    facts: { length: Array.isArray(g?.facts) ? g.facts.length : 0 },
+                                    events: { length: Array.isArray(g?.events) ? g.events.length : 0 },
+                                    coexistBackdrops: { length: Array.isArray(g?.coexistBackdrops) ? g.coexistBackdrops.length : 0 },
+                                    commitments: { length: Array.isArray(g?.commitments) ? g.commitments.length : 0 }
+                                }
+                            });
+                        }
+                    }
+                    cursor.continue();
+                };
+            } else {
+                req.onsuccess = () => {
+                    if (Array.isArray(req.result)) records.push(...req.result);
+                };
+            }
+            tx.oncomplete = () => resolve(summarizeRecords(records));
+            tx.onerror = (e) => reject(e.target.error);
+            tx.onabort = () => reject(tx.error || new Error('读取本机存档清单已中止'));
+        });
+    }
 }

@@ -10,7 +10,7 @@ import {
     getValidCoexistBackdrop,
     parseCoexistSplitResponse
 } from './coexist_backdrop.js';
-import { recordMemoryOp, traceApiCall } from './diagnostics.js';
+import { beginLiveOp, recordMemoryOp, traceApiCall } from './diagnostics.js';
 import { summaryBook } from './floor_source.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { analysisProvider } from './judge_tasks.js';
@@ -139,6 +139,11 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
     archiveState.coexistController = ctrl;
     archiveState.coexistRunning = true;
     archiveState.coexistLastError = '';
+    const liveOp = beginLiveOp(cid, {
+        opType: 'transam_batch',
+        title: '协同共存 · 宏观底稿生成',
+        summary: '正在读取三红归档批次并核对脱敏缓存…'
+    });
     uiHooks.updateStatus?.();
 
     const stillValid = () => {
@@ -178,6 +183,8 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
             customSystemPrefix: provider.config.customSystemPrefix
         });
 
+        let stepIdx = 0;
+        const estimatedNeed = candidates.filter(s => coexistNeedsApiSplit(s, graph) && (force || !getValidCoexistBackdrop(graph, s, { requireDigest: true }))).length;
         for (const source of candidates) {
             if (!stillValid()) break;
             if (!coexistNeedsApiSplit(source, graph)) {
@@ -195,10 +202,15 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
                 skipped++;
                 continue;
             }
+            stepIdx++;
             const prompt = buildCoexistSplitPrompt(source, graph);
             const floors = [...new Set((source.refs || []).map(([fl]) => fl).filter(fl => Number.isInteger(fl) && fl >= 0))].sort((a, b) => a - b);
             const rangeLabel = floors.length > 1 ? `#${floors[0]}–#${floors[floors.length - 1]}` : (floors.length === 1 ? `#${floors[0]}` : '归档单元');
             const firstFloor = floors[0] ?? null;
+            liveOp.update({
+                floor: firstFloor,
+                summary: `正在使用 ${modelLabel} 精细脱敏第 ${stepIdx}/${Math.max(stepIdx, estimatedNeed)} 条三红归档（${rangeLabel}）…`
+            });
             try {
                 const record = await traceApiCall('协同底稿脱敏', liveCtx, async diagnostics => {
                     // Do not hardcode a tight responseLength cap (e.g. 2048): let thinking/custom endpoints use
@@ -293,15 +305,17 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
                 };
             }
             if (processed > 0) {
-                recordMemoryOp(cid, {
+                liveOp.finish({
                     opType: 'transam_batch',
+                    status: failed > 0 ? 'warn' : 'done',
                     title: '协同共存 · 宏观底稿精细脱敏',
                     summary: `已通过记忆分析接口（${modelLabel}）生成 ${processed} 条纯净宏观底稿${failed > 0 ? `（另有 ${failed} 条失败：${lastError}）` : '，出站 0ms 复用并保留本地规则双保险'}`,
                     stats: { processed, skipped, failed, model: modelLabel }
                 });
             } else if (failed > 0 && manual) {
-                recordMemoryOp(cid, {
+                liveOp.finish({
                     opType: 'transam_batch',
+                    status: 'error',
                     title: '协同共存 · 宏观底稿生成失败',
                     summary: `${failed} 条底稿生成失败（${lastError}），当前继续使用本地 0-API 规则安全兜底`,
                     stats: { processed, skipped, failed, model: modelLabel, error: lastError }
@@ -310,6 +324,7 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
         }
         return { ok: failed === 0 || processed > 0, processed, skipped, failed, lastError, model: modelLabel, items };
     } finally {
+        if (!liveOp.settled) liveOp.discard();
         if (archiveState.coexistController === ctrl) {
             archiveState.coexistController = null;
             archiveState.coexistRunning = false;

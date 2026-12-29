@@ -50,6 +50,8 @@ import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
 import { buildExportFilename, exportGraphJson as exportGraphJsonImpl } from './graph_io.js';
 import { exportGraphJson, importGraphJson } from './graph_commands.js';
 import { receiptKey } from './opening_turn.js';
+import { BACKEND_BACKUP_MAX_BYTES } from './backend_sync.js';
+import { buildPersistedDataSnapshot } from './persisted_data_view.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { enqueueProviderSave } from './provider_settings_save.js';
 import { calendarExtractionRules, extractionRules } from './extraction_rules.js';
@@ -2524,6 +2526,70 @@ export const wandActions = {
     },
     getTransAmSummaryApi() {
         return typeof readTransAmSummaryApiConfig === 'function' ? readTransAmSummaryApiConfig(globalThis) : null;
+    },
+    getPersistedData(dbInventory = null) {
+        const ctx = getContext() || {};
+        const cid = currentChatId();
+        const s = getSettings();
+        const keyStatus = Object.fromEntries(['summary', 'analysis', 'vector', 'rerank'].map(kind => {
+            const c = s[kind + 'Api'];
+            if (kind === 'rerank' && (!String(c?.baseUrl || '').trim() || !String(c?.model || '').trim())) return [kind, '未配置（沿用记忆分析接口）'];
+            return [kind, isDirectProviderMode(c?.mode) ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind, c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥' : '未保存密钥'))) : '由酒馆管理或未启用'];
+        }));
+        const logSnap = cid && memoryLogStore ? {
+            summary: memoryLogStore.getSummary(cid),
+            sessionOnly: Boolean(memoryLogStore.hasVolatileLogs?.(cid))
+        } : { summary: null, sessionOnly: false };
+        let logsBytes = 0;
+        let openingReceiptCount = 0;
+        let hasFabPos = false;
+        try {
+            const ls = globalThis.localStorage;
+            if (ls) {
+                if (cid) {
+                    const rawLogs = ls.getItem('eg_memory_logs_v1:' + cid);
+                    if (typeof rawLogs === 'string') {
+                        logsBytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(rawLogs).length : rawLogs.length;
+                    }
+                    const rawReceipts = ls.getItem(receiptKey(cid));
+                    if (typeof rawReceipts === 'string') {
+                        const parsed = JSON.parse(rawReceipts);
+                        if (Array.isArray(parsed)) openingReceiptCount = parsed.length;
+                    }
+                }
+                hasFabPos = Boolean(ls.getItem('eg_haro_fab_pos_v1') || ls.getItem('haro_fab_pos'));
+            }
+        } catch { /* ignore restricted storage */ }
+        return buildPersistedDataSnapshot({
+            graph,
+            chatId: cid,
+            uid: ctx?.chatMetadata?.epistemic_graph_uid || '',
+            revision: storeState.activeGraphRevision || 0,
+            updatedAt: storeState.activeGraphUpdatedAt || 0,
+            storageMode: storage?.memoryOnly ? 'session' : 'indexeddb',
+            backendSyncStatus: storeState.backendSyncStatus || 'idle',
+            backendSyncBytes: storeState.backendSyncBytes || 0,
+            backendSyncError: storeState.backendSyncError || '',
+            backendMaxBytes: BACKEND_BACKUP_MAX_BYTES,
+            hasUpgradeCopy: Boolean(cid && cid === storeState.upgradeCopyChat),
+            hasConflict: Boolean(cid && storeState.snapshotConflict?.chatId === cid),
+            logsSummary: logSnap.summary,
+            logsBytes,
+            logsSessionOnly: logSnap.sessionOnly,
+            openingReceiptCount,
+            hasFabPos,
+            settings: s,
+            keyStatus,
+            dbInventory
+        });
+    },
+    async inspectStorageInventory() {
+        if (!storage || typeof storage.listSavedChatsSummary !== 'function') return null;
+        try {
+            return await storage.listSavedChatsSummary();
+        } catch {
+            return null;
+        }
     },
     previewBackfill,
     previewBackfillFloor,

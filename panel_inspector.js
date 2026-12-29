@@ -5,7 +5,7 @@ import { getContext } from '../../../extensions.js';
 import { taskRegistry, archiveState, buildState, jobState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
 import { bindCurrentPersona, relationStamp, silentFailureMatches } from './turn_source.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
-import { recordMemoryOp } from './diagnostics.js';
+import { buildLiveActivities, recordMemoryOp } from './diagnostics.js';
 import { currentChatId, getSettings } from './runtime_config.js';
 import { followupScope } from './followup_review.js';
 import { ownedLegacyBook } from './followup_legacy.js';
@@ -119,6 +119,7 @@ export function buildInspectorState(legacyVectorCount) {
         activeSpeaker: resolveActiveNpc(),
         workflow: {
             tasks:taskRegistry.snapshot(cid),
+            liveActivities: buildLiveActivities(cid),
             paused:getSettings().pauseBackground===true, pending:buildState.silentExtractJobs.size+buildState.deferredSilentJobs.size,
             phase:jobState.turnActivity?.chatId===cid?jobState.turnActivity.phase:'',
             revision:storeState.activeGraphRevision, saved:storeState.unsavedGraph===cid ? 'failed':storage.memoryOnly ? 'session':storeState.backendSyncStatus

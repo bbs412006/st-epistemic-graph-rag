@@ -404,7 +404,7 @@
     font-size:18px;opacity:1;border-radius:9px;
 }
 #eg-memory-panel .egm-tabs {
-    display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0;
+    display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:0;
     flex:none;height:41px;padding:0 9px;border-radius:0;border:none;
     background:linear-gradient(90deg,color-mix(in srgb,var(--egm-finish) 8%,var(--egm-panel-bg)),color-mix(in srgb,var(--egm-start) 5%,var(--egm-panel-bg)));
     border-bottom:1px solid var(--egm-line);
@@ -465,6 +465,7 @@
         padding-inline:11px 16px;
     }
     #eg-memory-panel .egm-tabs {padding-inline:4px}
+    #eg-memory-panel .egm-tabs .egm-tab {font-size:12px;letter-spacing:.01em}
     #eg-memory-panel .egm-subtitle {max-width:151px;gap:5px}
 }
 @container (max-width:330px) {

@@ -4,7 +4,7 @@ import { backfillAttemptId, formatBackfillSkipSummary, formatEmptySmartBackfillM
 import { summaryBook } from './floor_source.js';
 import { analysisRoute, buildRoute, MODULE, currentChatId, currentStoryFilter, getSettings, persistSettings, toast } from './runtime_config.js';
 import { archiveState, floorState, jobState, panelState, scoreState, storeState, uiHooks } from './runtime_state.js';
-import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
+import { beginLiveOp, recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
 import { bindCurrentPersona, personaStamp } from './turn_source.js';
 import { getContext } from '../../../extensions.js';
 import { detectTransAmPresence } from './transam_bridge.js';
@@ -186,6 +186,13 @@ export async function startBackfill(mode = 'gap', approved = null) {
     };
     const requests = createBackfillRequests(ctx,s,{controller,active,abortErr,setProgress,approved,sharedLore});
     const job = beginManualJob('backfill',{ stop: false, chatId, controller });
+    const liveOp = beginLiveOp(chatId, {
+        opType: 'backfill',
+        ...(approved && { floor: approved.floor }),
+        title: operation,
+        summary: '正在核对当前聊天的来源…'
+    });
+    job._liveOp = liveOp;
     try {
         traceFlow('backfill',-1);
         archiveState.lastBackfillDiagnostics = null;
@@ -218,7 +225,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
                     const summary=formatEmptySmartBackfillMessage({ tailReserve, diagnostics: archiveState.lastBackfillDiagnostics });
                     setProgress(summary);
                     auditSkipped(archiveState.lastBackfillDiagnostics);
-                    recordMemoryOp(chatId,{opType:'backfill',title:'回填无可用正文',summary,stats:{mode,completed,...auditStats()}});
+                    liveOp.finish({opType:'backfill',status:'warn',title:'回填无可用正文',summary,stats:{mode,completed,...auditStats()}});
                     return { succeeded: true, aborted: false, completed: 0, noFactsCount: 0, emptyCount: 0, partialCount: 0, skippedRefusedCount: 0, remainingSources: 0 };
                 }
                 break;
@@ -492,8 +499,9 @@ export async function startBackfill(mode = 'gap', approved = null) {
         if (completed || noFactsCount || details.length || profileUpdatedCount || restoredGrants || writtenGrantsCount || relationChangesTotal || profileReview?.checked || profileReview?.unmatched || writeAudit.rows.length || pendingAudit?.rows.length) {
             traceFlow('backfillDone',approved?.floor ?? -1,{sources:completed+noFactsCount,profiles:profileUpdatedCount,grants:writtenGrantsCount+restoredGrants,gaps:partialCount+skippedRefusedCount+emptyCount},
                 !!(partialCount+skippedRefusedCount+emptyCount),chatId);
-            recordMemoryOp(chatId, {
+            liveOp.finish({
                 opType: 'backfill',
+                status: (partialCount || skippedRefusedCount || emptyCount) ? 'warn' : 'done',
                 title: operation+'完成',
                 ...(approved && {floor:approved.floor}),
                 summary: summary + finalSkipSuffix,
@@ -503,7 +511,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         return { succeeded: true, aborted: false, completed, ...(writtenGrantsCount ? { writtenGrantsCount } : {}), ...(profileReview?.checked && {profileReview}), ...(profileUpdatedCount && {profileUpdatedCount}), ...(restoredGrants && {restoredGrants}), ...(grantReview?.checked && {grantReview}), ...(hasRelationSummary && {relationReview}), noFactsCount, emptyCount, partialCount, skippedRefusedCount, ...(topWarningReasons.length ? { grantWarnings: topWarningReasons } : {}), remainingSources: lastPlannedCount };
     } catch (e) {
         const why=job.stop ? '回填已停止，本批未保存' : '本批未确认保存，请核对来源和接口诊断';
-        recordMemoryOp(chatId,{opType:'backfill',title:operation+(job.stop ? '已停止' : '暂停'),
+        liveOp.finish({opType:'backfill',status:job.stop?'stopped':'error',title:operation+(job.stop ? '已停止' : '暂停'),
             summary:'已核验 '+completed+' 个来源 · '+why,stats:{mode,completed,aborted:true,...auditStats(why)}});
         if (job.stop) {
             setProgress('已停止；已保存 ' + completed + ' 个来源，可恢复');
@@ -517,6 +525,7 @@ export async function startBackfill(mode = 'gap', approved = null) {
         console.error(MODULE, '长聊天回填失败:', e);
         throw e;
     } finally {
+        if (!liveOp.settled) liveOp.discard();
         finishManualJob(job);
         reconcileTransamSyncState(getContext(), { book: lastBook, bookName, notify: false });
         syncHaroBridgeState();
