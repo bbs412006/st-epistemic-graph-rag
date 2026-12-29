@@ -1,6 +1,7 @@
 // Pure Plan-C backdrop splitting, validation, caching digest and 0ms assembly for Coexist mode.
 // Zero SillyTavern runtime imports so both core library modules and offline tests share it directly.
 import { sourceHash } from './floor_source.js';
+import { extractJsonPayload, tryParseJson } from './model_json.js';
 
 export const COEXIST_BACKDROP_VERSION = 1;
 export const MAX_COEXIST_BACKDROPS = 400;
@@ -140,59 +141,69 @@ export function buildCoexistSplitPrompt(source, graph) {
     ].join('\n');
 }
 
-function extractJsonObject(raw) {
-    const text = String(raw || '')
-        .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
-        .replace(/```(?:json)?\s*([\s\S]*?)```/gi, '$1')
-        .trim();
-    if (!text) return null;
-    try {
-        const direct = JSON.parse(text);
-        if (direct && typeof direct === 'object' && !Array.isArray(direct)) return direct;
-    } catch { /* scan braces */ }
-    const start = text.indexOf('{');
-    if (start < 0) return null;
-    let depth = 0, inStr = false, escaped = false;
-    for (let i = start; i < text.length; i++) {
-        const ch = text[i];
-        if (inStr) {
-            if (escaped) escaped = false;
-            else if (ch === '\\') escaped = true;
-            else if (ch === '"') inStr = false;
-        } else {
-            if (ch === '"') inStr = true;
-            else if (ch === '{') depth++;
-            else if (ch === '}') {
-                depth--;
-                if (depth === 0) {
-                    const slice = text.slice(start, i + 1);
-                    try {
-                        const parsed = JSON.parse(slice);
-                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-                    } catch {
-                        return null;
-                    }
-                    return null;
-                }
-            }
+function unwrapCoexistEnvelope(val) {
+    if (!val || typeof val !== 'object') return null;
+    if (Array.isArray(val)) {
+        return val.length === 1 && val[0] && typeof val[0] === 'object' && !Array.isArray(val[0])
+            ? unwrapCoexistEnvelope(val[0])
+            : null;
+    }
+    const hasOwnPayload = (
+        'clean' in val || 'publicBackdrop' in val || 'public_backdrop' in val || 'backdrop' in val ||
+        'gatedDetails' in val || 'gated_details' in val || 'privateDetails' in val || 'private_details' in val
+    );
+    if (hasOwnPayload) return val;
+    if (Array.isArray(val.items) && val.items.length === 1 && val.items[0] && typeof val.items[0] === 'object') {
+        return unwrapCoexistEnvelope(val.items[0]);
+    }
+    for (const k of ['result', 'data', 'output']) {
+        if (val[k] && typeof val[k] === 'object' && !Array.isArray(val[k])) {
+            const inner = unwrapCoexistEnvelope(val[k]);
+            if (inner) return inner;
         }
     }
+    return val;
+}
+
+function extractJsonObject(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    const direct = tryParseJson(text);
+    if (direct.ok && direct.value && typeof direct.value === 'object') {
+        const unwrapped = unwrapCoexistEnvelope(direct.value);
+        if (unwrapped) return unwrapped;
+    }
+    try {
+        const extracted = extractJsonPayload(text);
+        if (extracted && typeof extracted === 'object') {
+            const unwrapped = unwrapCoexistEnvelope(extracted);
+            if (unwrapped) return unwrapped;
+        }
+    } catch { /* ignore invalid json */ }
     return null;
 }
 
-export function parseCoexistSplitResponse(rawText, source, graph, { model = '' } = {}) {
+export function parseCoexistSplitResponse(rawText, source, graph, { model = '', onReject = null } = {}) {
+    const reject = reason => {
+        try { onReject?.(reason); } catch { /* ignore */ }
+        return null;
+    };
     const parsed = extractJsonObject(rawText);
-    if (!parsed) return null;
+    if (!parsed) return reject('未返回合法 JSON 对象');
     const origText = String(source?.text || '').trim();
-    if (!origText) return null;
+    if (!origText) return reject('源归档文本为空');
     const { floors, facts } = collectSourceFloorFacts(source, graph);
     const validFactIds = new Set(facts.map(f => f.id));
     const sourceStamp = coexistSourceStamp(source);
     const factsDigest = coexistFactsDigest(source, graph);
 
-    const clean = parsed.clean === true;
-    const rawBackdrop = typeof parsed.publicBackdrop === 'string' ? parsed.publicBackdrop.trim() : '';
-    const rawDetails = Array.isArray(parsed.gatedDetails) ? parsed.gatedDetails : [];
+    const clean = parsed.clean === true || (typeof parsed.clean === 'string' && parsed.clean.trim().toLowerCase() === 'true');
+    const rawBackdropField = parsed.publicBackdrop ?? parsed.public_backdrop ?? parsed.backdrop;
+    const rawBackdrop = typeof rawBackdropField === 'string' ? rawBackdropField.trim() : '';
+    const rawDetailsField = parsed.gatedDetails ?? parsed.gated_details ?? parsed.privateDetails ?? parsed.private_details ?? parsed.details;
+    const rawDetails = Array.isArray(rawDetailsField)
+        ? rawDetailsField
+        : (rawDetailsField && typeof rawDetailsField === 'object' ? [rawDetailsField] : []);
 
     if (clean) {
         return {
@@ -207,19 +218,22 @@ export function parseCoexistSplitResponse(rawText, source, graph, { model = '' }
         };
     }
 
-    if (rawBackdrop.length > Math.max(origText.length * 1.45 + 90, 260)) {
-        return null;
+    if (rawBackdrop.length > Math.max(origText.length * 1.8 + 200, 420)) {
+        return reject('改写后底稿明显超长（疑似扩写）');
     }
     const cleanBackdrop = rawBackdrop.replace(PLACEHOLDER_LEAK_RE, '').replace(/\s{2,}/g, ' ').trim();
     const gatedDetails = [];
     const seenDetailText = new Set();
-    for (const item of rawDetails) {
+    for (const rawItem of rawDetails) {
+        const item = typeof rawItem === 'string' ? { text: rawItem, factIds: [], secret: true } : rawItem;
         if (!item || typeof item !== 'object') continue;
-        const text = typeof item.text === 'string' ? item.text.trim() : '';
-        if (!text || text.length < 2 || text.length > 400) continue;
+        const textField = item.text ?? item.content ?? item.detail ?? item.clause ?? item.summary;
+        const text = typeof textField === 'string' ? textField.trim() : '';
+        if (!text || text.length < 2 || text.length > Math.max(origText.length + 200, 1200)) continue;
         if (seenDetailText.has(text)) continue;
         seenDetailText.add(text);
-        const rawIds = Array.isArray(item.factIds) ? item.factIds : (typeof item.factId === 'string' ? [item.factId] : []);
+        const idSource = item.factIds ?? item.fact_ids ?? item.factId ?? item.fact_id;
+        const rawIds = Array.isArray(idSource) ? idSource : (typeof idSource === 'string' ? [idSource] : []);
         const factIds = [...new Set(rawIds
             .map(id => {
                 const s = String(id || '').trim();
@@ -238,7 +252,7 @@ export function parseCoexistSplitResponse(rawText, source, graph, { model = '' }
     }
 
     // Guard against degenerate empty output that wipes a real summary without extracting anything.
-    if (!cleanBackdrop && !gatedDetails.length) return null;
+    if (!cleanBackdrop && !gatedDetails.length) return reject('返回内容双空（无宏观底稿且无剥离细节）');
 
     return {
         key: source.key,

@@ -450,25 +450,80 @@ export const wandActions = {
             archiveState.pendingTransamSync?.chatId !== chatId && !detectTransAmPresence(getContext(), globalThis).busy;
         const before = await wandActions.inspectTransam();
         const s = getSettings();
-        const wantBackdrops = s.transamArchivePolicy === 'coexist' && s.coexistApiRefine !== false;
-        if (!before.units || (!before.pending && !before.stale && !before.partial && !before.gapFloors?.length)) {
+        const isCoexist = s.transamArchivePolicy === 'coexist';
+        const wantBackdrops = isCoexist && s.coexistApiRefine !== false;
+        const beforeFilteredSet = new Set(Array.isArray(before.filteredFloors) ? before.filteredFloors : []);
+        const beforeUnbuilt = (Array.isArray(before.unbuiltFloors) ? before.unbuiltFloors : []).filter(fl => !beforeFilteredSet.has(fl));
+        const coexistNoBackfillNeeded = Boolean(isCoexist && before.units > 0 && !before.stale && beforeUnbuilt.length === 0);
+        const isBackdropFailure = res => Boolean(
+            res &&
+            !res.processed &&
+            (res.failed > 0 || (res.ok === false && !['busy', 'aborted', 'tavern_only', 'refine_off'].includes(res.reason)))
+        );
+        const recordSyncSummary = (payload) => {
+            if (currentChatId() === chatId) {
+                archiveState.lastTransamSyncResult = { chatId, at: Date.now(), ...payload };
+            }
+        };
+        if (!before.units || coexistNoBackfillNeeded || (!before.pending && !before.stale && !before.partial && !before.gapFloors?.length)) {
             let backdropRes = null;
             if (wantBackdrops && before.coexistBackdrops?.pending > 0) {
                 backdropRes = await runCoexistBackdropSync(chatId, { manual: true });
             }
-            const after = backdropRes?.processed > 0 ? await wandActions.inspectTransam() : before;
+            const after = backdropRes && (backdropRes.processed > 0 || backdropRes.failed > 0)
+                ? await wandActions.inspectTransam()
+                : before;
             const inputOnly = !after.units && after.inputOnlyUnits > 0 && !after.stale;
-            const syncOutcome = backdropRes?.processed > 0 ? 'synced'
-                : inputOnly ? 'input_only' : !verified(after) ? 'unverified' :
-                after.noFactsUnits ? 'no_new_facts' : 'already_covered';
+            const backdropFailed = isBackdropFailure(backdropRes);
+            const syncOutcome = backdropRes?.reason === 'busy' ? 'busy'
+                : backdropRes?.reason === 'aborted' ? 'aborted'
+                : backdropFailed ? 'backdrop_failed'
+                : backdropRes?.processed > 0 ? 'synced'
+                : inputOnly ? 'input_only'
+                : coexistNoBackfillNeeded ? 'already_covered'
+                : !verified(after) ? 'unverified'
+                : after.noFactsUnits ? 'no_new_facts' : 'already_covered';
+            if (backdropRes && !backdropRes.processed && !backdropRes.failed) {
+                recordSyncSummary({
+                    kind: 'backdrop',
+                    title: '协同共存 · 精细宏观底稿生成',
+                    outcome: syncOutcome,
+                    summary: backdropFailed
+                        ? `生成未完成：${backdropRes.lastError || '请检查记忆分析接口'}`
+                        : (backdropRes.lastError || '当前所有归档底稿均已就绪，无需重复生成'),
+                    model: backdropRes.model || '',
+                    processed: 0,
+                    skipped: backdropRes.skipped || 0,
+                    failed: 0,
+                    lastError: backdropRes.lastError || '',
+                    items: Array.isArray(backdropRes.items) ? backdropRes.items : []
+                });
+            } else if (!backdropRes) {
+                recordSyncSummary({
+                    kind: isCoexist ? 'backdrop' : 'backfill',
+                    title: isCoexist ? '协同共存 · 状态核验' : '三红大总结同步补缺',
+                    outcome: syncOutcome,
+                    summary: inputOnly
+                        ? '归档仅含用户输入，无需单独回填'
+                        : (isCoexist ? '所有已建图归档与宏观底稿均已就绪，无需重复操作' : '实时图谱已全覆盖，无需重复抽取'),
+                    beforeGaps: [],
+                    afterGaps: [],
+                    completedUnits: 0,
+                    items: []
+                });
+            }
             if (currentChatId() === chatId && !archiveState.backfillJob && syncOutcome !== 'unverified') {
                 archiveState.lastBackfillDiagnostics = null;
-                setMemoryProgress(backdropRes?.processed > 0
-                    ? `已生成 ${backdropRes.processed} 条协同共存纯净宏观底稿`
-                    : (inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填'));
+                setMemoryProgress(backdropFailed
+                    ? `宏观底稿生成失败：${backdropRes.lastError || '请检查记忆分析接口'}`
+                    : (backdropRes?.processed > 0
+                        ? `已生成 ${backdropRes.processed} 条协同共存纯净宏观底稿`
+                        : (inputOnly ? '归档仅含用户输入，无需单独回填' : '三红归档无需重复回填')));
             }
+            refreshMemoryPanel();
             return { ...after, syncOutcome, syncCompleted: backdropRes?.processed || 0, coexistBackdropResult: backdropRes };
         }
+        const beforeGapList = isCoexist ? [...beforeUnbuilt] : (Array.isArray(before.gapFloors) ? [...before.gapFloors] : []);
         const res = await startBackfill('transam_gaps');
         if (currentChatId() !== chatId || summaryBook(getContext()) !== book) {
             return { ...before, syncOutcome: 'aborted', syncCompleted: 0 };
@@ -478,8 +533,46 @@ export const wandActions = {
             backdropRes = await runCoexistBackdropSync(chatId, { manual: true });
         }
         const report = await wandActions.inspectTransam();
-        const syncOutcome = res?.skippedBusy ? 'busy' : res?.aborted ? 'aborted'
-            : res?.succeeded && verified(report) ? ((res.completed > 0 || backdropRes?.processed > 0) ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered') : 'unverified';
+        const afterFilteredSet = new Set(Array.isArray(report.filteredFloors) ? report.filteredFloors : []);
+        const afterUnbuilt = (Array.isArray(report.unbuiltFloors) ? report.unbuiltFloors : []).filter(fl => !afterFilteredSet.has(fl));
+        const afterGapList = isCoexist ? [...afterUnbuilt] : (Array.isArray(report.gapFloors) ? [...report.gapFloors] : []);
+        const resolvedFloors = beforeGapList.filter(fl => !afterGapList.includes(fl));
+        const coexistDone = Boolean(isCoexist && !report.stale && afterUnbuilt.length === 0);
+        const backdropFailed = isBackdropFailure(backdropRes);
+        const syncOutcome = res?.skippedBusy || backdropRes?.reason === 'busy' ? 'busy'
+            : (res?.aborted || backdropRes?.reason === 'aborted') ? 'aborted'
+            : (backdropFailed && coexistDone) ? 'backdrop_failed'
+            : (res?.succeeded && (verified(report) || coexistDone))
+                ? ((res.completed > 0 || backdropRes?.processed > 0) ? 'synced' : report.noFactsUnits ? 'no_new_facts' : 'already_covered')
+                : 'unverified';
+        const parts = [];
+        if (Number(res?.completed) > 0) parts.push(`补齐 ${res.completed} 单元`);
+        if (resolvedFloors.length > 0) parts.push(`已结清 #${resolvedFloors.slice(0, 6).join('、#')}${resolvedFloors.length > 6 ? '…' : ''}`);
+        if (afterGapList.length > 0) parts.push(`仍待补 ${afterGapList.length} 楼（#${afterGapList.slice(0, 6).join('、#')}${afterGapList.length > 6 ? '…' : ''}）`);
+        if (backdropRes?.processed > 0) parts.push(`生成 ${backdropRes.processed} 条宏观底稿`);
+        if (backdropRes?.failed > 0) parts.push(`底稿失败 ${backdropRes.failed} 条`);
+        if (!parts.length) {
+            parts.push(syncOutcome === 'aborted' ? '已停止同步'
+                : syncOutcome === 'busy' ? '三红运行中，未执行'
+                : syncOutcome === 'already_covered' || syncOutcome === 'no_new_facts' ? '归档已核验，无新增缺口'
+                : '本次同步未新增有效记忆');
+        }
+        recordSyncSummary({
+            kind: 'backfill',
+            title: isCoexist ? '协同共存 · 补缺与底稿生成' : '三红大总结同步补缺',
+            outcome: syncOutcome,
+            summary: parts.join(' · '),
+            model: backdropRes?.model || '',
+            completedUnits: Number(res?.completed) || 0,
+            beforeGaps: beforeGapList,
+            afterGaps: afterGapList,
+            resolvedFloors,
+            processed: backdropRes?.processed || 0,
+            failed: backdropRes?.failed || 0,
+            lastError: backdropRes?.lastError || '',
+            items: Array.isArray(backdropRes?.items) ? backdropRes.items : []
+        });
+        refreshMemoryPanel();
         return { ...report, syncOutcome, syncCompleted: (Number(res?.completed) || 0) + (backdropRes?.processed || 0), coexistBackdropResult: backdropRes };
     },
     async refreshCoexistBackdrops({ force = false } = {}) {
@@ -488,6 +581,22 @@ export const wandActions = {
         if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请等待当前聊天载入');
         if (!summaryBook(ctx)) throw Error('未发现三红总结书');
         const res = await runCoexistBackdropSync(chatId, { manual: true, force: Boolean(force) });
+        if (currentChatId() === chatId && !res.processed && !res.failed) {
+            archiveState.lastTransamSyncResult = {
+                chatId,
+                at: Date.now(),
+                kind: 'backdrop',
+                title: force ? '协同共存 · 全部底稿重新生成' : '协同共存 · 精细宏观底稿生成',
+                outcome: res.ok ? 'already_covered' : 'backdrop_failed',
+                summary: res.lastError || (res.skipped > 0 ? `已跳过 ${res.skipped} 条无需拆分的归档` : '暂无需要重新生成的精细宏观底稿'),
+                model: res.model || '',
+                processed: 0,
+                skipped: res.skipped || 0,
+                failed: 0,
+                lastError: res.lastError || '',
+                items: Array.isArray(res.items) ? res.items : []
+            };
+        }
         const report = await wandActions.inspectTransam();
         return { ...report, coexistBackdropResult: res };
     },
@@ -527,6 +636,17 @@ export const wandActions = {
             const floorLabel = outcome.acceptedFloors.length
                 ? `楼层 #${outcome.acceptedFloors.slice(0, 8).join('、#')}${outcome.acceptedFloors.length > 8 ? '…' : ''}`
                 : `${outcome.acceptedUnits} 条部分覆盖归档`;
+            archiveState.lastTransamSyncResult = {
+                chatId,
+                at: Date.now(),
+                kind: 'accept_gaps',
+                title: '已保留现有记忆并清除缺口提醒',
+                outcome: 'synced',
+                summary: `零 API 收口 ${outcome.acceptedFloors.length} 楼 / ${outcome.acceptedUnits} 条归档（${floorLabel}）`,
+                resolvedFloors: [...outcome.acceptedFloors],
+                afterGaps: [],
+                items: []
+            };
             recordMemoryOp(chatId, {
                 opType: 'backfill',
                 title: '已确认保留现有记忆并清除缺口提醒',
@@ -538,6 +658,10 @@ export const wandActions = {
         refreshMemoryPanel();
         uiHooks.syncHaroFab();
         return { ...report, acceptedFloors: outcome.acceptedFloors, acceptedUnits: outcome.acceptedUnits };
+    },
+    dismissLastTransamResult() {
+        archiveState.lastTransamSyncResult = null;
+        refreshMemoryPanel();
     },
     dismissPendingSync() {
         archiveState.pendingTransamSync = null;
@@ -2029,6 +2153,10 @@ export const wandActions = {
             });
         });
         if (updates.rerankApi || updates.analysisApi) promptState.rerankLruCache?.clear();
+        if (updates.summaryApi || updates.analysisApi) {
+            archiveState.coexistLastError = '';
+            archiveState.coexistFailures?.clear?.();
+        }
         if (summary && (!onlyKind || onlyKind==='summary')) resumeRecovery(true);
         syncHaroBridgeState();
         refreshMemoryPanel();

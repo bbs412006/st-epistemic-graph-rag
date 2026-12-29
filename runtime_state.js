@@ -121,6 +121,8 @@ export const archiveState = {
     coexistChain: Promise.resolve(),
     coexistController: null,
     coexistRunning: false,
+    coexistLastError: '',
+    lastTransamSyncResult: null,
     coexistFailures: new Map(),
 };
 

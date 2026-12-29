@@ -11,7 +11,7 @@ import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 import { relationPolarityLabel } from './relation_history.js';
 
-const PANEL_VERSION = '3.3.3';
+const PANEL_VERSION = '3.3.4';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1948,6 +1948,15 @@ function overviewTabHtml() {
           <button class="menu_button egm-btn-sm egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
           <button class="menu_button egm-btn-sm" type="button" data-action="auditMemory">快速记忆体检</button>
         </div>
+        <div class="egm-ta-result-box" data-state="overviewTaLastResult" hidden></div>
+        <details class="egm-ta-backdrops" data-state="overviewTaBackdrops" hidden>
+          <summary class="egm-ta-backdrops-summary" data-state="overviewTaBackdropsTitle">精细宏观底稿明细</summary>
+          <div class="egm-ta-backdrops-toolbar">
+            <span class="egm-hint-text" data-state="overviewTaBackdropsHint">已缓存在当前聊天本地图谱中，出站 0ms 自动按视角拼装。</span>
+            <button class="menu_button egm-btn-sm" type="button" data-action="forceRefreshBackdrops" hidden>全部重新生成</button>
+          </div>
+          <div class="egm-ta-backdrops-list" data-state="overviewTaBackdropsList"></div>
+        </details>
         <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
           <summary>开发者原始诊断 JSON</summary>
           <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto;"></pre>
@@ -5945,7 +5954,27 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
 
 async function handleTransamAndAuditAction({ action, button }) {
     if (action === 'inspectTransam' || action === 'syncTransam') {
-        if (action === 'syncTransam' && (graphApiDirty() || !await confirmChange('同步三红归档？', '检查三红归档，补齐提取不完整或未建图的回复。已完整处理或无新增事实的回复将自动跳过。', '开始同步', {danger:false}))) return ACTION_HANDLED;
+        const curState = actions.getState?.() || {};
+        const curSettings = curState.settings || {};
+        const curRep = curState.inspector?.transam?.report;
+        const isCoexistBefore = curSettings.transamArchivePolicy === 'coexist';
+        const curCoexistReady = Boolean(isCoexistBefore && curRep && Number(curRep.units) > 0 && transamCoexistReady(curRep));
+        const curPendingBackdrops = isCoexistBefore && curSettings.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(curSettings)
+            ? (Number(curRep?.coexistBackdrops?.pending) || 0)
+            : 0;
+        const isBackdropOnly = Boolean(curCoexistReady && curPendingBackdrops > 0);
+        if (action === 'syncTransam') {
+            if (isBackdropOnly ? analysisApiDirty() : graphApiDirty()) {
+                setNotice(isBackdropOnly ? '请先保存记忆分析所用的接口设置' : '请先保存自定义接口设置再运行', 'warn');
+                return ACTION_HANDLED;
+            }
+            const confirmTitle = isBackdropOnly ? `生成 ${curPendingBackdrops} 条精细宏观底稿？` : '同步三红归档？';
+            const confirmBody = isBackdropOnly
+                ? '使用记忆分析副 API 对待处理的三红大总结做一次性“公开宏观底稿 / 受控私密子句”拆分，并缓存进当前聊天图谱。后续出站 0ms 复用，不会重复回填旧楼层。'
+                : '检查三红归档，补齐提取不完整或未建图的回复。已完整处理或无新增事实的回复将自动跳过。';
+            const confirmBtn = isBackdropOnly ? '开始生成' : '开始同步';
+            if (!await confirmChange(confirmTitle, confirmBody, confirmBtn, { danger: false })) return ACTION_HANDLED;
+        }
         const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
         const curPanel = root();
         curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
@@ -5955,8 +5984,21 @@ async function handleTransamAndAuditAction({ action, button }) {
         curPanel?.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
             el.hidden = false;
         });
+        const afterState = actions.getState?.() || curState;
+        const afterSettings = afterState.settings || curSettings;
+        const afterCoexist = afterSettings.transamArchivePolicy === 'coexist';
+        const afterCoexistReady = Boolean(afterCoexist && report && Number(report.units) > 0 && transamCoexistReady(report));
+        const bdRes = report?.coexistBackdropResult || null;
         if (report?.syncOutcome === 'input_only' || (action === 'inspectTransam' && !report?.units && report?.inputOnlyUnits && !report?.stale)) {
             setNotice('归档仅含用户输入，无需单独回填', 'muted');
+        } else if (report?.syncOutcome === 'backdrop_failed') {
+            const errMsg = bdRes?.lastError || '请检查记忆分析接口配置或模型返回格式';
+            setNotice(`精细宏观底稿生成失败：${errMsg}（当前继续使用本地 0-API 规则安全兜底）`, 'warn', 0);
+        } else if (action === 'syncTransam' && afterCoexist && bdRes?.processed > 0) {
+            const failNote = bdRes.failed > 0
+                ? `；另有 ${bdRes.failed} 条失败（${bdRes.lastError || '请检查记忆分析接口'}）`
+                : '（已缓存进图谱，出站 0ms 复用）';
+            setNotice(`✓ 已生成 ${bdRes.processed} 条精细宏观底稿${failNote}`, bdRes.failed > 0 ? 'warn' : 'ok', bdRes.failed > 0 ? 0 : undefined);
         } else if (report?.syncOutcome === 'no_new_facts' || (action === 'inspectTransam' && report?.noFactsUnits && transamFullyCovered(report))) {
             setNotice(`✓ ${transamArchiveSummary(report)}${transamRetainedSummary(report)}，无需重复提取`, 'ok');
         } else if (action === 'inspectTransam') {
@@ -5964,14 +6006,33 @@ async function handleTransamAndAuditAction({ action, button }) {
                 setNotice('✓ 基础联动诊断完成（当前聊天尚未绑定三红总结书）', 'ok');
             } else if (!Number(report?.units)) {
                 setNotice('✓ 联动诊断完成：当前总结书中尚无有效归档单元（0 条）', 'muted');
+            } else if (afterCoexistReady) {
+                const pend = afterSettings.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(afterSettings)
+                    ? (Number(report?.coexistBackdrops?.pending) || 0)
+                    : 0;
+                setNotice(pend > 0
+                    ? `✓ 协同共存就绪（保留 ${report.units} 单元）· 另有 ${pend} 条宏观底稿可生成`
+                    : `✓ 协同共存就绪（保留 ${report.units} 单元，出站自动防剧透）`, 'ok');
+            } else if (afterCoexist) {
+                const unbuilt = transamUnbuiltActionable(report);
+                const detail = [];
+                if (report.stale > 0) detail.push(`过期 ${report.stale} 条`);
+                if (unbuilt.length > 0) detail.push(`未建图 ${unbuilt.length} 楼`);
+                setNotice(`协同共存待补：${detail.join(' · ') || transamOutstanding(report)}`, 'warn');
             } else if (!transamFullyCovered(report)) {
                 setNotice(`${transamArchiveSummary(report)} · ${transamOutstanding(report)}${transamGapBreakdown(report)}`, 'warn');
             } else {
                 setNotice(`✓ 联动诊断完成：归档已全覆盖（${report.converted || 0}/${report.units}）`, 'ok');
             }
-        } else if (report?.gapFloors?.length && !['busy', 'aborted'].includes(report.syncOutcome)) {
-            const gaps = report.gapFloors;
-            setNotice(`仍有 ${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）${transamGapBreakdown(report)}`, 'warn');
+        } else if (afterCoexistReady && report?.syncOutcome === 'already_covered') {
+            setNotice('✓ 协同共存已就绪，无需重复处理', 'ok');
+        } else if (!afterCoexistReady && report?.gapFloors?.length && !['busy', 'aborted'].includes(report.syncOutcome)) {
+            const gaps = afterCoexist ? transamUnbuiltActionable(report) : report.gapFloors;
+            if (gaps.length) {
+                setNotice(`仍有 ${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）${afterCoexist ? '' : transamGapBreakdown(report)}`, 'warn');
+            } else {
+                setNotice('✓ 协同共存已就绪', 'ok');
+            }
         } else if (report?.syncOutcome === 'already_covered') {
             setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
         } else if (report?.syncOutcome === 'synced') {
@@ -5988,6 +6049,40 @@ async function handleTransamAndAuditAction({ action, button }) {
             setNotice('三红大总结未执行同步', 'warn');
         }
         refreshMemoryPanel();
+        if (action === 'syncTransam' && afterCoexist && (bdRes?.processed > 0 || bdRes?.failed > 0)) {
+            const bdWrap = root()?.querySelector('[data-state="overviewTaBackdrops"]');
+            if (bdWrap && !bdWrap.hidden) bdWrap.open = true;
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'forceRefreshBackdrops') {
+        if (analysisApiDirty()) {
+            setNotice('请先保存记忆分析所用的接口设置', 'warn');
+            return ACTION_HANDLED;
+        }
+        if (!await confirmChange(
+            '全部重新生成精细宏观底稿？',
+            '将使用当前记忆分析接口重新拆分本聊天的所有三红归档宏观底稿并覆盖旧缓存。',
+            '开始重新生成',
+            { danger: false }
+        )) return ACTION_HANDLED;
+        const res = await actions.refreshCoexistBackdrops?.({ force: true });
+        const bdRes = res?.coexistBackdropResult || {};
+        if (bdRes.processed > 0) {
+            const failNote = bdRes.failed > 0 ? `；另有 ${bdRes.failed} 条失败（${bdRes.lastError || '请检查记忆分析接口'}）` : '';
+            setNotice(`✓ 已重新生成 ${bdRes.processed} 条精细宏观底稿${failNote}`, bdRes.failed > 0 ? 'warn' : 'ok', bdRes.failed > 0 ? 0 : undefined);
+        } else if (bdRes.failed > 0 || bdRes.ok === false) {
+            setNotice(`精细宏观底稿重新生成失败：${bdRes.lastError || '请检查记忆分析接口配置'}`, 'warn', 0);
+        } else {
+            setNotice('当前没有需要重新拆分的归档条目', 'muted');
+        }
+        refreshMemoryPanel();
+        const bdWrap = root()?.querySelector('[data-state="overviewTaBackdrops"]');
+        if (bdWrap && !bdWrap.hidden) bdWrap.open = true;
+        return ACTION_HANDLED;
+    }
+    if (action === 'dismissLastTransamResult') {
+        actions.dismissLastTransamResult?.();
         return ACTION_HANDLED;
     }
     if (action === 'acceptTransamGaps') {
@@ -6481,7 +6576,8 @@ const PANEL_ACTION_GROUPS = [
         'clearLogs', 'exportRatedLogs', 'exportAllLogs'
     ]],
     ['transamAudit', handleTransamAndAuditAction, [
-        'gotoOverview', 'inspectTransam', 'syncTransam', 'acceptTransamGaps', 'releaseBlockingFloors',
+        'gotoOverview', 'inspectTransam', 'syncTransam', 'forceRefreshBackdrops', 'dismissLastTransamResult',
+        'acceptTransamGaps', 'releaseBlockingFloors',
         'dismissPendingSync', 'dismissInvalidated', 'auditMemory', 'closeOverviewAudit',
         'resolveAuditDup', 'resolveAuditConflict', 'chainAuditEvolution', 'chainAllAuditEvolutions'
     ]],
@@ -6914,6 +7010,17 @@ function transamCoexistReady(report) {
     return Boolean(report && report.stale === 0 && transamUnbuiltActionable(report).length === 0);
 }
 
+function hasUsableCoexistAnalysisApi(settings) {
+    const analysis = settings?.analysisApi;
+    const cfg = analysis?.mode && analysis.mode !== 'inherit'
+        ? analysis
+        : (settings?.summaryApi || { mode: 'tavern' });
+    if (!cfg || cfg.mode === 'tavern') return false;
+    if (cfg.mode === 'profile') return Boolean(String(cfg.profileId || '').trim());
+    if (cfg.mode === 'openai-compatible') return Boolean(String(cfg.baseUrl || '').trim() && String(cfg.model || '').trim());
+    return false;
+}
+
 function transamOutstanding(report) {
     const parts = [];
     if (report.pending > 0) parts.push(`${report.pending} 个待补三红归档单元`);
@@ -6977,19 +7084,21 @@ function renderTransamPillsHtml(ta, settings = null) {
     }
     pills.push(`<span class="egm-ta-pill ${ta.book ? 'is-ok' : ''}">总结书：${escapeHtml(ta.book || '未绑定')}</span>`);
     const isCoexist = settings?.transamArchivePolicy === 'coexist';
-    const effectiveAnalysisMode = settings?.analysisApi?.mode && settings.analysisApi.mode !== 'inherit'
-        ? settings.analysisApi.mode
-        : (settings?.summaryApi?.mode || 'tavern');
-    const coexistHasSubApi = effectiveAnalysisMode !== 'tavern';
+    const coexistHasSubApi = hasUsableCoexistAnalysisApi(settings);
     if (isCoexist) {
         pills.push('<span class="egm-ta-pill is-info">策略：协同共存</span>');
         if (settings?.coexistApiRefine === false) {
             pills.push('<span class="egm-ta-pill">底稿：纯本地 0-API 脱敏</span>');
         } else if (!coexistHasSubApi) {
             pills.push('<span class="egm-ta-pill">底稿：本地脱敏（配分析副API可开启精细去密）</span>');
+        } else if (ta.coexistRunning) {
+            pills.push('<span class="egm-ta-pill is-info">精细宏观底稿：生成中…</span>');
         } else if (ta.report?.coexistBackdrops?.total > 0) {
             const bd = ta.report.coexistBackdrops;
-            pills.push(`<span class="egm-ta-pill ${bd.pending === 0 ? 'is-ok' : 'is-info'}">精细宏观底稿：${bd.ready}/${bd.total}${bd.pending > 0 ? '（后台/同步可补）' : ''}</span>`);
+            pills.push(`<span class="egm-ta-pill ${bd.pending === 0 ? 'is-ok' : (ta.coexistLastError ? 'is-warn' : 'is-info')}">精细宏观底稿：${bd.ready}/${bd.total}${bd.pending > 0 ? (ta.coexistLastError ? '（上次失败，可重试）' : '（后台/同步可补）') : ''}</span>`);
+        }
+        if (ta.coexistLastError) {
+            pills.push(`<span class="egm-ta-pill is-warn" title="${escapeHtml(ta.coexistLastError)}">底稿异常：${escapeHtml(ta.coexistLastError.slice(0, 36))}${ta.coexistLastError.length > 36 ? '…' : ''}</span>`);
         }
     }
     if (ta.report && Number(ta.report.units) > 0) {
@@ -7024,6 +7133,95 @@ function renderTransamPillsHtml(ta, settings = null) {
     else if (ta.mvuMode === 'managed') pills.push(`<span class="egm-ta-pill is-info">MVU：内置托管</span>`);
     if (ta.busy) pills.push(`<span class="egm-ta-pill is-warn">三红大总结运行中</span>`);
     return pills.join('');
+}
+
+function formatShortClock(ts) {
+    if (!Number.isFinite(Number(ts)) || Number(ts) <= 0) return '';
+    try { return new Date(Number(ts)).toTimeString().slice(0, 8); } catch { return ''; }
+}
+
+function renderTransamLastResultHtml(result) {
+    if (!result || typeof result !== 'object') return '';
+    const isWarn = ['backdrop_failed', 'partial_failed', 'unverified', 'busy', 'aborted'].includes(result.outcome) || Number(result.failed) > 0;
+    const isOk = !isWarn && ['synced', 'already_covered', 'no_new_facts'].includes(result.outcome);
+    const badge = isWarn ? '存在未完成项' : isOk ? '已完成' : '状态记录';
+    const badgeCls = isWarn ? 'is-warn' : isOk ? 'is-ok' : 'is-info';
+    const clock = formatShortClock(result.at);
+    const metaParts = [result.model ? `模型：${result.model}` : '', clock].filter(Boolean);
+    const rows = Array.isArray(result.items) ? result.items : [];
+    const itemsHtml = rows.length
+        ? `<ul class="egm-ta-result-items">${rows.slice(0, 20).map(item => {
+            const batchTag = Array.isArray(item.batches) && item.batches.length ? ` · 批次 ${item.batches[0]}` : '';
+            if (item.status === 'failed') {
+                return `<li class="egm-ta-result-item is-warn"><span class="egm-ta-pill is-warn">失败</span><strong>${escapeHtml(item.label || '归档单元')}${escapeHtml(batchTag)}</strong><span>${escapeHtml(item.error || '未知错误')}</span></li>`;
+            }
+            const desc = item.status === 'clean'
+                ? '原文即纯净宏观（无需删改）'
+                : `已拆出纯净宏观底稿（剥离 ${Number(item.gatedCount) || 0} 条受控私密子句）`;
+            return `<li class="egm-ta-result-item"><span class="egm-ta-pill is-ok">${item.status === 'clean' ? '纯净' : '已脱敏'}</span><strong>${escapeHtml(item.label || '归档单元')}${escapeHtml(batchTag)}</strong><span>${escapeHtml(desc)}</span></li>`;
+        }).join('')}</ul>`
+        : '';
+    const errLine = result.lastError && !rows.some(it => it.status === 'failed')
+        ? `<p class="egm-ta-result-summary">原因：${escapeHtml(result.lastError)}</p>`
+        : '';
+    return `<div class="egm-ta-result-head">
+        <span class="egm-ta-result-title"><span class="egm-ta-pill ${badgeCls}">${badge}</span>${escapeHtml(result.title || '最近同步结果')}</span>
+        <span class="egm-ta-result-meta">${metaParts.length ? `<span>${escapeHtml(metaParts.join(' · '))}</span>` : ''}<button class="menu_button egm-btn-sm" type="button" data-action="dismissLastTransamResult" aria-label="收起本次结果">收起</button></span>
+      </div>
+      <p class="egm-ta-result-summary">${escapeHtml(result.summary || '')}</p>
+      ${errLine}
+      ${itemsHtml}`;
+}
+
+function renderCoexistBackdropItemsHtml(items, settings = null) {
+    if (!Array.isArray(items) || !items.length) return '';
+    const canApi = settings?.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(settings);
+    return items.map((item, idx) => {
+        const statusMeta = ({
+            ready: ['✓ 精细去密', 'is-ok'],
+            clean: ['✓ 原文纯净', 'is-ok'],
+            stale: ['↻ 事实已变待刷新', 'is-warn'],
+            pending: [canApi ? '⏳ 待生成' : '本地 0-API 兜底', canApi ? 'is-info' : '']
+        })[item.status] || ['未知', ''];
+        const batchTag = Array.isArray(item.batches) && item.batches.length ? ` · 批次 ${item.batches.join(', ')}` : '';
+        const metaParts = [item.model ? `模型：${item.model}` : '', formatShortClock(item.updatedAt)].filter(Boolean);
+        const isGenerated = item.status === 'ready' || item.status === 'clean' || item.status === 'stale';
+        const backdropSection = isGenerated
+            ? `<div class="egm-ta-bd-sec">
+                <div class="egm-ta-bd-label">纯净宏观底稿（未知角色可见）</div>
+                ${item.publicBackdrop
+                    ? `<div class="egm-ta-bd-text">${escapeHtml(item.publicBackdrop)}</div>`
+                    : '<div class="egm-ta-bd-empty">整段均为私密内容，对未知角色留空（不留黑洞占位符）</div>'}
+              </div>`
+            : `<div class="egm-ta-bd-sec"><div class="egm-ta-bd-empty">${canApi ? '尚未生成精细底稿（点击上方「生成精细宏观底稿」即可拆分；生成前出站由本地规则自动遮蔽）' : '当前使用本地 0-API 句级遮蔽；配置独立副 API 后可开启精细拆分。'}</div></div>`;
+        const gated = Array.isArray(item.gatedDetails) ? item.gatedDetails : [];
+        const gatedSection = gated.length
+            ? `<div class="egm-ta-bd-sec">
+                <div class="egm-ta-bd-label">剥离的受控子句（仅知情人出站 0ms 拼回 · ${gated.length} 条）</div>
+                <ul class="egm-ta-bd-gated">${gated.map(d => {
+                    const fids = Array.isArray(d.factIds) && d.factIds.length
+                        ? d.factIds.map(id => `<span class="egm-ta-pill">${escapeHtml(id)}</span>`).join('')
+                        : '<span class="egm-ta-pill">仅旁白/未绑事实</span>';
+                    const kindPill = `<span class="egm-ta-pill ${d.secret !== false ? 'is-warn' : 'is-info'}">${d.secret !== false ? '秘密' : '局部'}</span>`;
+                    return `<li>${kindPill}${fids} <span>${escapeHtml(d.text || '')}</span></li>`;
+                }).join('')}</ul>
+              </div>`
+            : (isGenerated && item.status === 'clean'
+                ? '<div class="egm-ta-bd-sec"><div class="egm-ta-bd-empty">未含需遮蔽秘密或私下独白，保留原文宏观脉络。</div></div>'
+                : '');
+        const origSection = item.originalText
+            ? `<details class="egm-ta-bd-orig"><summary>查看三红原总结对照（${item.originalText.length} 字）</summary><div class="egm-ta-bd-text">${escapeHtml(item.originalText)}</div></details>`
+            : '';
+        return `<article class="egm-ta-bd-card" data-backdrop-idx="${idx}">
+          <div class="egm-ta-bd-head">
+            <span class="egm-ta-bd-title"><span class="egm-ta-pill ${statusMeta[1]}">${statusMeta[0]}</span><span>${escapeHtml(item.label || `条目 ${idx + 1}`)}${escapeHtml(batchTag)}</span></span>
+            ${metaParts.length ? `<span class="egm-ta-bd-meta">${escapeHtml(metaParts.join(' · '))}</span>` : ''}
+          </div>
+          ${backdropSection}
+          ${gatedSection}
+          ${origSection}
+        </article>`;
+    }).join('');
 }
 
 function renderBridgeBanner(panel, inspector) {
@@ -7157,6 +7355,69 @@ function renderOverviewTab(panel, state) {
             ovTaNote.textContent = `总结书「${ta.report.book || '未命名'}」中尚无通过来源校验的有效归档单元（0 条）。`;
         }
     }
+    const lastResNode = panel.querySelector('[data-state="overviewTaLastResult"]');
+    if (lastResNode) {
+        const res = ta?.lastSyncResult;
+        lastResNode.hidden = !res;
+        if (res) {
+            const isWarn = ['backdrop_failed', 'partial_failed', 'unverified', 'busy', 'aborted'].includes(res.outcome) || Number(res.failed) > 0;
+            const isOk = !isWarn && ['synced', 'already_covered', 'no_new_facts'].includes(res.outcome);
+            lastResNode.className = `egm-ta-result-box${isWarn ? ' is-warn' : isOk ? ' is-ok' : ''}`;
+            const html = renderTransamLastResultHtml(res);
+            if (lastResNode.dataset.rendered !== html) {
+                lastResNode.innerHTML = html;
+                lastResNode.dataset.rendered = html;
+            }
+        } else {
+            lastResNode.innerHTML = '';
+            delete lastResNode.dataset.rendered;
+        }
+    }
+    const bdWrap = panel.querySelector('[data-state="overviewTaBackdrops"]');
+    if (bdWrap) {
+        const isCoexist = state.settings?.transamArchivePolicy === 'coexist';
+        const bdItems = Array.isArray(ta?.report?.coexistBackdropItems) ? ta.report.coexistBackdropItems : [];
+        const cachedCount = Number(ta?.cachedBackdropCount) || 0;
+        const showBd = Boolean(isCoexist && (bdItems.length > 0 || cachedCount > 0));
+        bdWrap.hidden = !showBd;
+        if (showBd) {
+            const titleNode = bdWrap.querySelector('[data-state="overviewTaBackdropsTitle"]');
+            const hintNode = bdWrap.querySelector('[data-state="overviewTaBackdropsHint"]');
+            const listNode = bdWrap.querySelector('[data-state="overviewTaBackdropsList"]');
+            const regenBtn = bdWrap.querySelector('[data-action="forceRefreshBackdrops"]');
+            const bdStat = ta?.report?.coexistBackdrops;
+            if (titleNode) {
+                titleNode.textContent = bdItems.length > 0 && bdStat
+                    ? `查看精细宏观底稿明细（已就绪 ${bdStat.ready}/${bdStat.total}${bdStat.pending > 0 ? ` · 待生成 ${bdStat.pending}` : ''}）`
+                    : `查看精细宏观底稿明细（图谱已缓存 ${cachedCount} 条）`;
+            }
+            if (hintNode) {
+                hintNode.textContent = bdItems.length > 0
+                    ? '已缓存在当前聊天本地图谱中，出站 0ms 自动按视角拼装（可展开每条对照三红原文）。'
+                    : '点击上方「刷新联动诊断」后可展开查看每条底稿与三红原文对照。';
+            }
+            if (regenBtn) {
+                const canRegen = Boolean(
+                    bdItems.length > 0 &&
+                    state.settings?.coexistApiRefine !== false &&
+                    hasUsableCoexistAnalysisApi(state.settings) &&
+                    state.hasChat &&
+                    ta?.book
+                );
+                regenBtn.hidden = !canRegen;
+                regenBtn.disabled = Boolean(state.running || ta?.busy || ta?.coexistRunning || analysisApiDirty());
+            }
+            if (listNode) {
+                const html = bdItems.length > 0
+                    ? renderCoexistBackdropItemsHtml(bdItems, state.settings)
+                    : '<div class="egm-empty">点击上方「刷新联动诊断」加载每条宏观底稿与受控私密子句明细。</div>';
+                if (listNode.dataset.rendered !== html) {
+                    listNode.innerHTML = html;
+                    listNode.dataset.rendered = html;
+                }
+            }
+        }
+    }
 
     const tokenNode = panel.querySelector('[data-state="tokenBreakdown"]');
     if (tokenNode) {
@@ -7198,6 +7459,9 @@ function renderOverviewTab(panel, state) {
             if (unbuilt.length > 0) {
                 const unbuiltText = `（#${escapeHtml(unbuilt.slice(0, 6).join(', #'))}${unbuilt.length > 6 ? '…' : ''}）`;
                 todos.push(`<li>${egIcon('book')} 协同共存：有 ${unbuilt.length} 楼尚未建图${unbuiltText}，可按需补齐以增强秘密防剧透。</li>`);
+            }
+            if (ta.coexistLastError) {
+                todos.push(`<li>${egIcon('warning')} 精细宏观底稿上次生成失败：${escapeHtml(ta.coexistLastError)}（当前继续使用本地 0-API 规则安全兜底）。</li>`);
             }
         } else {
             if (ta.report && (ta.report.pending > 0 || (Array.isArray(ta.report.gapFloors) && ta.report.gapFloors.length > 0))) {
@@ -8815,30 +9079,30 @@ function syncPanelConfigFields(panel, state, ta, s) {
     const isCoexist = s.transamArchivePolicy === 'coexist';
     const allCovered = transamFullyCovered(rep);
     const coexistReady = Boolean(isCoexist && rep && Number(rep.units) > 0 && transamCoexistReady(rep));
-    const effectiveAnalysisMode = s.analysisApi?.mode && s.analysisApi.mode !== 'inherit'
-        ? s.analysisApi.mode
-        : (s.summaryApi?.mode || 'tavern');
-    const coexistPendingBackdrops = isCoexist && s.coexistApiRefine !== false && effectiveAnalysisMode !== 'tavern'
+    const coexistPendingBackdrops = isCoexist && s.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(s)
         ? (Number(rep?.coexistBackdrops?.pending) || 0)
         : 0;
-    const syncDisabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || graphApiDirty();
+    const coexistBackdropOnly = Boolean(coexistReady && coexistPendingBackdrops > 0);
+    const syncDisabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || Boolean(ta?.coexistRunning) || (coexistBackdropOnly ? analysisApiDirty() : graphApiDirty());
     const repGaps = Array.isArray(rep?.gapFloors) ? rep.gapFloors : [];
     const repFilteredSet = new Set(Array.isArray(rep?.filteredFloors) ? rep.filteredFloors : []);
     const repActionableGaps = repGaps.filter(fl => !repFilteredSet.has(fl));
     const repUnbuiltActionable = transamUnbuiltActionable(rep);
-    const syncLabel = coexistReady
-        ? (coexistPendingBackdrops > 0
-            ? `生成 ${coexistPendingBackdrops} 条精细宏观底稿`
-            : '✓ 协同共存就绪（保留大总结）')
-        : (isCoexist && repUnbuiltActionable.length > 0
-            ? `补齐 ${repUnbuiltActionable.length} 个未建图楼层`
-            : (allCovered
-                ? (rep.noFactsUnits ? '✓ 已核验，无需同步' : '✓ 实时图谱已全覆盖（无需同步）')
-                : (repActionableGaps.length > 0
-                    ? `补齐 ${repActionableGaps.length} 个缺口楼层`
-                    : (repFilteredSet.size > 0 && !rep?.stale && !rep?.partial
-                        ? `规则跳过 ${repFilteredSet.size} 楼（核对筛选）`
-                        : '补齐缺口 / 同步三红'))));
+    const syncLabel = ta?.coexistRunning
+        ? '精细宏观底稿生成中…'
+        : (coexistReady
+            ? (coexistPendingBackdrops > 0
+                ? `生成 ${coexistPendingBackdrops} 条精细宏观底稿`
+                : '✓ 协同共存就绪（保留大总结）')
+            : (isCoexist && repUnbuiltActionable.length > 0
+                ? `补齐 ${repUnbuiltActionable.length} 个未建图楼层`
+                : (allCovered
+                    ? (rep.noFactsUnits ? '✓ 已核验，无需同步' : '✓ 实时图谱已全覆盖（无需同步）')
+                    : (repActionableGaps.length > 0
+                        ? `补齐 ${repActionableGaps.length} 个缺口楼层`
+                        : (repFilteredSet.size > 0 && !rep?.stale && !rep?.partial
+                            ? `规则跳过 ${repFilteredSet.size} 楼（核对筛选）`
+                            : '补齐缺口 / 同步三红')))));
     panel.querySelectorAll('[data-action="syncTransam"]').forEach(btn => {
         btn.disabled = syncDisabled;
         if (!btn.closest('.egm-bridge-banner')) {

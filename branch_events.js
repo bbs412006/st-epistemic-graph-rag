@@ -154,6 +154,8 @@ export async function handleChatChange() {
     archiveState.transamReport=null;
     archiveState.lastBackfillDiagnostics = null;
     archiveState.pendingTransamSync = null;
+    archiveState.coexistLastError = '';
+    archiveState.lastTransamSyncResult = null;
     promptState.lastTokenBreakdown = null;
     promptState.lastInterceptorSnapshot = null;
     promptState.pendingRecallContext = null;

@@ -28,13 +28,50 @@ function coexistModelLabel(cfg = {}) {
     return '酒馆主模型';
 }
 
+export function resolveCoexistProvider(settings = getSettings()) {
+    const base = analysisProvider(settings);
+    const analysis = settings?.analysisApi;
+    const summary = settings?.summaryApi;
+    if ((!analysis?.mode || analysis.mode === 'inherit') && summary && base.config) {
+        const cfg = { ...base.config };
+        const hasAnalysisThinking = analysis?.disableThinking !== undefined ||
+            (typeof analysis?.thinkingLevel === 'string' && analysis.thinkingLevel && analysis.thinkingLevel !== 'default');
+        if (!hasAnalysisThinking) {
+            if (summary.disableThinking !== undefined) cfg.disableThinking = summary.disableThinking;
+            if (summary.thinkingLevel !== undefined) cfg.thinkingLevel = summary.thinkingLevel;
+            if (summary.thinkingParam !== undefined) cfg.thinkingParam = summary.thinkingParam;
+        }
+        if (analysis?.maxOutputTokens === undefined && summary.maxOutputTokens !== undefined) {
+            cfg.maxOutputTokens = summary.maxOutputTokens;
+        }
+        if (analysis?.stream === undefined && summary.stream === true) {
+            cfg.stream = true;
+        }
+        if (analysis?.customSystemPrefix === undefined && typeof summary.customSystemPrefix === 'string' && summary.customSystemPrefix.trim()) {
+            cfg.customSystemPrefix = summary.customSystemPrefix;
+        }
+        if (!analysis?.twinTailMode && summary.twinTailMode) {
+            cfg.twinTailMode = summary.twinTailMode;
+        }
+        return { kind: base.kind, config: cfg };
+    }
+    return base;
+}
+
 export function canRunCoexistBackdropApi(settings = getSettings(), { manual = false } = {}) {
-    const provider = analysisProvider(settings);
+    const provider = resolveCoexistProvider(settings);
     if (settings?.enabled === false) return { ok: false, provider, reason: 'disabled' };
     if (settings?.transamArchivePolicy !== 'coexist') return { ok: false, provider, reason: 'policy' };
     if (settings?.coexistApiRefine === false) return { ok: false, provider, reason: 'refine_off' };
     if (!manual && settings?.pauseBackground) return { ok: false, provider, reason: 'paused' };
-    if (!provider?.config || provider.config.mode === 'tavern') return { ok: false, provider, reason: 'tavern_only' };
+    const cfg = provider?.config;
+    if (!cfg || cfg.mode === 'tavern') return { ok: false, provider, reason: 'tavern_only' };
+    if (cfg.mode === 'profile' && !String(cfg.profileId || '').trim()) {
+        return { ok: false, provider, reason: 'incomplete_api' };
+    }
+    if (cfg.mode === 'openai-compatible' && (!String(cfg.baseUrl || '').trim() || !String(cfg.model || '').trim())) {
+        return { ok: false, provider, reason: 'incomplete_api' };
+    }
     return { ok: true, provider, reason: '' };
 }
 
@@ -63,20 +100,37 @@ export function pruneInvalidatedCoexistBackdrops(targetGraph, batchName = '') {
     return removed;
 }
 
+const COEXIST_SKIP_REASONS = {
+    disabled: '哈罗记忆库当前未启用',
+    policy: '当前未处于协同共存模式',
+    refine_off: '已关闭「副 API 精细脱敏」开关',
+    paused: '后台任务已暂停',
+    tavern_only: '未配置独立副 API，协同模式自动使用本地 0-API 脱敏',
+    incomplete_api: '记忆分析接口配置不完整（请先选择连接档或填写 Base URL 与模型名）',
+    no_book: '当前聊天的图谱尚未载入或未绑定三红总结书',
+    busy: '三红大总结正在运行，请稍后重试',
+    aborted: '生成已取消或聊天已切换'
+};
+
 export async function runCoexistBackdropSync(chatId = currentChatId(), { manual = false, batches = null, force = false } = {}) {
     const settings = getSettings();
     const check = canRunCoexistBackdropApi(settings, { manual });
     if (!check.ok) {
-        return { ok: false, reason: check.reason, processed: 0, skipped: 0, failed: 0 };
+        const msg = COEXIST_SKIP_REASONS[check.reason] || '';
+        if (manual && check.reason === 'incomplete_api') {
+            archiveState.coexistLastError = msg;
+            uiHooks.updateStatus?.();
+        }
+        return { ok: false, reason: check.reason, processed: 0, skipped: 0, failed: 0, lastError: msg };
     }
     const ctx = getContext();
     const cid = chatId || ctx?.chatId;
     const bookName = summaryBook(ctx || {});
     if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId || !bookName || typeof ctx?.loadWorldInfo !== 'function') {
-        return { ok: false, reason: 'no_book', processed: 0, skipped: 0, failed: 0 };
+        return { ok: false, reason: 'no_book', processed: 0, skipped: 0, failed: 0, lastError: COEXIST_SKIP_REASONS.no_book };
     }
     if (detectTransAmPresence(ctx, globalThis).busy) {
-        return { ok: false, reason: 'busy', processed: 0, skipped: 0, failed: 0 };
+        return { ok: false, reason: 'busy', processed: 0, skipped: 0, failed: 0, lastError: COEXIST_SKIP_REASONS.busy };
     }
 
     const epoch = storeState.sessionEpoch;
@@ -84,6 +138,8 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
     abortCoexistBackdropJobs();
     archiveState.coexistController = ctrl;
     archiveState.coexistRunning = true;
+    archiveState.coexistLastError = '';
+    uiHooks.updateStatus?.();
 
     const stillValid = () => {
         if (ctrl.signal?.aborted) return false;
@@ -100,11 +156,13 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
     let processed = 0;
     let skipped = 0;
     let failed = 0;
+    let lastError = '';
+    const items = [];
     let book = null;
     try {
         book = await ctx.loadWorldInfo(bookName);
         if (!book || !stillValid()) {
-            return { ok: false, reason: 'aborted', processed: 0, skipped: 0, failed: 0 };
+            return { ok: false, reason: 'aborted', processed: 0, skipped: 0, failed: 0, lastError: COEXIST_SKIP_REASONS.aborted, items };
         }
         const liveCtx = getContext();
         const allSources = bookSources(bookName, book, liveCtx.chat);
@@ -138,9 +196,13 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
                 continue;
             }
             const prompt = buildCoexistSplitPrompt(source, graph);
-            const firstFloor = source.refs?.[0]?.[0] ?? null;
+            const floors = [...new Set((source.refs || []).map(([fl]) => fl).filter(fl => Number.isInteger(fl) && fl >= 0))].sort((a, b) => a - b);
+            const rangeLabel = floors.length > 1 ? `#${floors[0]}–#${floors[floors.length - 1]}` : (floors.length === 1 ? `#${floors[0]}` : '归档单元');
+            const firstFloor = floors[0] ?? null;
             try {
-                const rawText = await traceApiCall('协同底稿脱敏', liveCtx, async diagnostics => {
+                const record = await traceApiCall('协同底稿脱敏', liveCtx, async diagnostics => {
+                    // Do not hardcode a tight responseLength cap (e.g. 2048): let thinking/custom endpoints use
+                    // their native limit or the user's explicit maxOutputTokens, matching backfill_requests.js.
                     const out = await generateSummary(provider.config, {
                         ...STRUCTURED_EXTRACTION_OPTIONS,
                         kind: provider.kind,
@@ -149,20 +211,27 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
                         diagnostics,
                         singleResult: true,
                         requireComplete: true,
-                        responseLength: 2048,
                         signal: ctrl.signal,
-                        timeoutMs: 90000
+                        timeoutMs: 180000
+                    }, liveCtx);
+                    if (diagnostics) {
+                        diagnostics.responseChars = out?.length;
+                        diagnostics.decoding = true;
+                    }
+                    let rejectReason = '';
+                    const parsedRecord = parseCoexistSplitResponse(out, source, graph, {
+                        model: modelLabel,
+                        onReject: reason => { rejectReason = reason; }
                     });
-                    if (diagnostics) diagnostics.responseChars = out?.length;
-                    return out;
+                    if (!parsedRecord) {
+                        throw Object.assign(
+                            new Error(`模型返回内容无法解析为底稿拆分 JSON（${rejectReason || '格式不符'}）`),
+                            { code: 'INVALID_JSON' }
+                        );
+                    }
+                    return parsedRecord;
                 }, firstFloor);
                 if (!stillValid()) break;
-                const record = parseCoexistSplitResponse(rawText, source, graph, { model: modelLabel });
-                if (!record) {
-                    failed++;
-                    archiveState.coexistFailures.set(failKey, (archiveState.coexistFailures.get(failKey) || 0) + 1);
-                    continue;
-                }
                 const saved = await enqueueGraphWrite(cid, async () => {
                     if (!stillValid()) return false;
                     if (!graph.coexistBackdrops) graph.coexistBackdrops = new Map();
@@ -174,37 +243,84 @@ export async function runCoexistBackdropSync(chatId = currentChatId(), { manual 
                 if (saved) {
                     processed++;
                     archiveState.coexistFailures.delete(failKey);
+                    items.push({
+                        key: source.key,
+                        label: rangeLabel,
+                        batches: Array.isArray(source.contributingBatches) ? [...source.contributingBatches] : [],
+                        status: record.clean ? 'clean' : 'ready',
+                        gatedCount: Array.isArray(record.gatedDetails) ? record.gatedDetails.length : 0,
+                        error: ''
+                    });
                 }
-            } catch {
+            } catch (err) {
                 if (ctrl.signal?.aborted) break;
                 failed++;
+                lastError = String(err?.message || err || '请求失败').slice(0, 180);
                 archiveState.coexistFailures.set(failKey, (archiveState.coexistFailures.get(failKey) || 0) + 1);
+                items.push({
+                    key: source.key,
+                    label: rangeLabel,
+                    batches: Array.isArray(source.contributingBatches) ? [...source.contributingBatches] : [],
+                    status: 'failed',
+                    gatedCount: 0,
+                    error: lastError
+                });
+                console.warn('[EpistemicGraphRAG] 协同底稿脱敏失败:', source.key, lastError);
             }
         }
 
-        if (processed > 0 && storeState.sessionEpoch === epoch && currentChatId() === cid) {
+        if (storeState.sessionEpoch === epoch && currentChatId() === cid) {
+            if (lastError && failed > 0) archiveState.coexistLastError = lastError;
+            else if (processed > 0) archiveState.coexistLastError = '';
             const finalCtx = getContext();
-            reconcileTransamSyncState(finalCtx, { book, bookName, notify: false });
-            recordMemoryOp(cid, {
-                opType: 'transam_batch',
-                title: '协同共存 · 宏观底稿精细脱敏',
-                summary: `已通过记忆分析接口（${modelLabel}）生成 ${processed} 条纯净宏观底稿，出站 0ms 复用并保留本地规则双保险`,
-                stats: { processed, skipped, failed, model: modelLabel }
-            });
-            uiHooks.updateStatus?.();
+            if (book) reconcileTransamSyncState(finalCtx, { book, bookName, notify: false });
+            if (processed > 0 || failed > 0) {
+                archiveState.lastTransamSyncResult = {
+                    chatId: cid,
+                    at: Date.now(),
+                    kind: 'backdrop',
+                    title: '协同共存 · 精细宏观底稿生成',
+                    outcome: failed > 0 && !processed ? 'backdrop_failed' : (failed > 0 ? 'partial_failed' : 'synced'),
+                    summary: processed > 0
+                        ? `已生成 ${processed} 条精细宏观底稿${failed > 0 ? `，另有 ${failed} 条失败` : ''}`
+                        : `${failed} 条精细宏观底稿生成失败`,
+                    model: modelLabel,
+                    processed,
+                    skipped,
+                    failed,
+                    lastError,
+                    items
+                };
+            }
+            if (processed > 0) {
+                recordMemoryOp(cid, {
+                    opType: 'transam_batch',
+                    title: '协同共存 · 宏观底稿精细脱敏',
+                    summary: `已通过记忆分析接口（${modelLabel}）生成 ${processed} 条纯净宏观底稿${failed > 0 ? `（另有 ${failed} 条失败：${lastError}）` : '，出站 0ms 复用并保留本地规则双保险'}`,
+                    stats: { processed, skipped, failed, model: modelLabel }
+                });
+            } else if (failed > 0 && manual) {
+                recordMemoryOp(cid, {
+                    opType: 'transam_batch',
+                    title: '协同共存 · 宏观底稿生成失败',
+                    summary: `${failed} 条底稿生成失败（${lastError}），当前继续使用本地 0-API 规则安全兜底`,
+                    stats: { processed, skipped, failed, model: modelLabel, error: lastError }
+                });
+            }
         }
-        return { ok: true, processed, skipped, failed };
+        return { ok: failed === 0 || processed > 0, processed, skipped, failed, lastError, model: modelLabel, items };
     } finally {
         if (archiveState.coexistController === ctrl) {
             archiveState.coexistController = null;
             archiveState.coexistRunning = false;
+            uiHooks.updateStatus?.();
         }
     }
 }
 
 export function enqueueCoexistBackdropSync(chatId = currentChatId(), opts = {}) {
     const cid = chatId || currentChatId();
-    if (!cid) return Promise.resolve({ ok: false, reason: 'no_chat', processed: 0, skipped: 0, failed: 0 });
+    if (!cid) return Promise.resolve({ ok: false, reason: 'no_chat', processed: 0, skipped: 0, failed: 0, lastError: '' });
     const next = (archiveState.coexistChain || Promise.resolve())
         .catch(() => {})
         .then(() => runCoexistBackdropSync(cid, opts));

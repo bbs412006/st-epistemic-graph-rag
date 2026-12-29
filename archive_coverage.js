@@ -273,19 +273,45 @@ export function inspectTransamArchive(ctx, name, book, graph, { haroFollowups = 
     const overlaps = pendingThreads.filter(t => ledger.some(line => norm(line).includes(norm(t.key)) || norm(line).includes(norm(t.content)))).map(t => t.key);
     const verifiedBatches = [...new Set(valid.flatMap(s => Array.isArray(s.contributingBatches) ? s.contributingBatches : []).filter(Boolean))];
     let backdropTotal = 0, backdropReady = 0, backdropPending = 0;
+    const coexistBackdropItems = [];
     for (const source of valid) {
         const cached = getValidCoexistBackdrop(graph, source);
         const needs = coexistNeedsApiSplit(source, graph);
-        if (!needs && !cached) continue;
+        if (!needs && !cached?.digestMatches) continue;
+        const floors = [...new Set((source.refs || []).map(([fl]) => fl).filter(fl => Number.isInteger(fl) && fl >= 0))].sort((a, b) => a - b);
+        const label = floors.length > 1 ? `#${floors[0]}–#${floors[floors.length - 1]}` : (floors.length === 1 ? `#${floors[0]}` : '归档单元');
         backdropTotal++;
         if (cached?.digestMatches) backdropReady++;
         else backdropPending++;
+        if (coexistBackdropItems.length < 60) {
+            const rec = cached?.record || null;
+            const status = cached?.digestMatches ? (rec?.clean ? 'clean' : 'ready') : (cached ? 'stale' : 'pending');
+            coexistBackdropItems.push({
+                key: source.key,
+                label,
+                batches: Array.isArray(source.contributingBatches) ? [...source.contributingBatches] : [],
+                floors,
+                status,
+                originalText: String(source.text || '').trim().slice(0, 4000),
+                publicBackdrop: rec ? String(rec.publicBackdrop || '').slice(0, 4000) : '',
+                gatedDetails: rec && Array.isArray(rec.gatedDetails)
+                    ? rec.gatedDetails.slice(0, 20).map(d => ({
+                        text: String(d?.text || '').slice(0, 1000),
+                        factIds: Array.isArray(d?.factIds) ? [...d.factIds] : [],
+                        secret: d?.secret !== false
+                    }))
+                    : [],
+                model: rec?.model || '',
+                updatedAt: Number(rec?.updatedAt) || 0
+            });
+        }
     }
     return {
         book: name,
         validSources: valid.length,
         verifiedBatches,
         coexistBackdrops: { total: backdropTotal, ready: backdropReady, pending: backdropPending },
+        ...(coexistBackdropItems.length ? { coexistBackdropItems } : {}),
         units: units.length - inputOnlyUnits,
         inputOnlyUnits,
         noFactsUnits,

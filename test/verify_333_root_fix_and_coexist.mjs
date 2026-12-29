@@ -772,3 +772,446 @@ test('9. 方案C运行时后台Worker：优先走记忆分析接口（analysisAp
     assert.equal(apiCalls.length, 1, '全流程仅调用 1 次分析接口，绝不重复浪费');
 });
 
+test('10. 回归修复：协同共存 + 酒馆连接档(profile) + 历史partial缺口点击「生成3条精细宏观底稿」传liveCtx、不误触回填且立刻变就绪', async () => {
+    const chat = [
+        { is_user: true, name: '林舟', mes: '第一段。', extra: {} },
+        { is_user: false, name: '旁白', mes: '北境封城。沈星暗中藏起铜钥匙。', extra: {} },
+        { is_user: true, name: '林舟', mes: '第二段。', extra: {} },
+        { is_user: false, name: '旁白', mes: '港口加派巡逻。沈星悄悄烧毁密信。', extra: {} },
+        { is_user: true, name: '林舟', mes: '第三段。', extra: {} },
+        { is_user: false, name: '旁白', mes: '南门宵禁。沈星私下更换了暗号。', extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'coexist-profile-3-pending', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, panel } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+    ctx.ConnectionManagerRequestService = { sendRequest: async () => ({ content: '{}' }) };
+
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        transamArchivePolicy: 'coexist',
+        coexistApiRefine: true,
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: { mode: 'profile', profileId: 'prof-analysis-1' },
+        analysisApi: { mode: 'inherit' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.ensureNpc('沈星', { name: '沈星' });
+    graph.ensureNpc('陈岚', { name: '陈岚' });
+
+    // 3 楼都已实时建图，但故意设 reviewPending: true + coverageComplete: false（模拟历史 partial 缺口！）
+    for (const [fl, id, content] of [
+        [1, 'f_k1', '沈星暗中藏起铜钥匙。'],
+        [3, 'f_k2', '沈星悄悄烧毁密信。'],
+        [5, 'f_k3', '沈星私下更换了暗号。']
+    ]) {
+        await graph.ingestEvent({
+            event: {
+                id: `evt_msg_${fl}`,
+                messageId: fl,
+                participants: ['沈星', '陈岚'],
+                floorStamp: floorStamp(chat[fl]),
+                swipe: 0,
+                userStamp: floorStamp(chat[fl - 1]),
+                userSwipe: 0,
+                reviewPending: true,
+                coverageComplete: false
+            },
+            facts: [{ id, content, isSecret: true, entities: ['沈星'] }],
+            epistemicGrants: [{ npcId: '沈星', factId: id, sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+    }
+
+    archiveChat(ctx, chat, [
+        { batch: 'b1', floors: [0, 1], content: '北境封城。沈星暗中藏起铜钥匙。' },
+        { batch: 'b2', floors: [2, 3], content: '港口加派巡逻。沈星悄悄烧毁密信。' },
+        { batch: 'b3', floors: [4, 5], content: '南门宵禁。沈星私下更换了暗号。' }
+    ]);
+
+    const calls = [];
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary(cfg, req, callCtx) {
+            calls.push({
+                mode: cfg.mode,
+                profileId: cfg.profileId,
+                hasCtxService: Boolean(callCtx?.ConnectionManagerRequestService?.sendRequest),
+                isBackdropCall: String(req.systemPrompt || '').includes('[HARO_COEXIST_BACKDROP]')
+            });
+            if (cfg.mode === 'profile' && !callCtx?.ConnectionManagerRequestService?.sendRequest) {
+                throw new Error('当前酒馆未提供所选连接档请求服务');
+            }
+            return JSON.stringify({
+                clean: false,
+                publicBackdrop: '宏观背景已保留。',
+                gatedDetails: [{ text: '被剥离的私密动作。', factIds: [], secret: true }]
+            });
+        }
+    });
+
+    const beforeRep = await actions.inspectTransam();
+    assert.deepEqual([...beforeRep.partialFloors], [1, 3, 5], '前置条件：3 个楼层确实带有历史 partialFloors 标记');
+    assert.deepEqual([...beforeRep.gapFloors], [1, 3, 5], '前置条件：历史 gapFloors 存在');
+    assert.deepEqual([...beforeRep.unbuiltFloors], [], '前置条件：所有楼层都已建图（unbuiltFloors 为空）');
+    assert.deepEqual(JSON.parse(JSON.stringify(beforeRep.coexistBackdrops)), { total: 3, ready: 0, pending: 3 });
+
+    const syncBtn = panel.querySelector('[data-tabpanel="overview"] [data-action="syncTransam"]');
+    assert.equal(syncBtn.textContent, '生成 3 条精细宏观底稿', '首页按钮应准确显示待生成 3 条精细宏观底稿');
+
+    // 点击「生成 3 条精细宏观底稿」：模拟弹窗确认并直接走面板点击链路
+    const syncRes = await actions.syncTransam();
+    assert.equal(calls.length, 3, '应仅调用 3 次精细宏观底稿生成，绝不误触发旧楼层 transam_gaps 回填');
+    assert.ok(calls.every(c => c.isBackdropCall), '全部 3 次调用都必须是底稿拆分，不能混入回填建图');
+    assert.ok(calls.every(c => c.mode === 'profile' && c.profileId === 'prof-analysis-1' && c.hasCtxService), 'profile 模式必须把带 ConnectionManagerRequestService 的 liveCtx 作为第 3 参数传给 generateSummary');
+    assert.equal(syncRes.syncOutcome, 'synced');
+    assert.equal(syncRes.syncCompleted, 3);
+    assert.deepEqual(JSON.parse(JSON.stringify(syncRes.coexistBackdrops)), { total: 3, ready: 3, pending: 0 });
+    assert.equal(syncBtn.textContent, '✓ 协同共存就绪（保留大总结）', '生成完成后按钮必须立刻翻转成已就绪，不再持续提醒！');
+});
+
+test('11. 回归修复：真实模型脏 JSON（思考块/未转义引号/snake_case/长私密段）稳定解析，且无关陈旧底稿不卡住 pending', async () => {
+    const { parseCoexistSplitResponse } = await import('../coexist_backdrop.js');
+    const graph = new LongTermEpistemicGraph();
+    graph.ensureNpc('沈星', { name: '沈星' });
+
+    const longPrivate = '沈星在密室里逐页核对旧账并悄悄写下密令，'.repeat(25) + '全程无人知晓。';
+    const chat = [
+        { is_user: true, name: '林舟', mes: '查账', extra: {} },
+        { is_user: false, name: '旁白', mes: '北境下雪。' + longPrivate, extra: {} },
+        { is_user: true, name: '林舟', mes: '纯风景', extra: {} },
+        { is_user: false, name: '旁白', mes: '雪停了。', extra: {} }
+    ];
+    const ctx = { chatId: 'coexist-messy-json', chat, chatMetadata: {} };
+    const book = archiveChat(ctx, chat, [
+        { batch: 'b1', floors: [0, 1], content: '北境下雪。' + longPrivate },
+        { batch: 'b2', floors: [2, 3], content: '雪停了。' }
+    ]);
+    await graph.ingestEvent({
+        event: { id: 'evt_msg_1', messageId: 1, participants: ['沈星'], floorStamp: floorStamp(chat[1]), coverageComplete: true },
+        facts: [{ id: 'f_acc', content: '沈星核对旧账并悄悄写下密令。', isSecret: true, entities: ['沈星'] }],
+        epistemicGrants: [{ npcId: '沈星', factId: 'f_acc', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+
+    const sources = bookSources(BOOK, book, chat);
+    const messyReply = [
+        '<think>先分析哪句是宏观背景，哪句是私密细节。</think>',
+        '```json',
+        `{"clean": false, "public_backdrop": "北境下雪，人们称这场雪为"白灾"。", "gated_details": [{"text": "${longPrivate}", "fact_ids": ["f_acc"], "secret": true}, "沈星独自留存了备用印章。"]}`,
+        '```'
+    ].join('\n');
+
+    const rec = parseCoexistSplitResponse(messyReply, sources[0], graph, { model: 'real-llm' });
+    assert.ok(rec, '带思考标签、代码块、未转义内引号、snake_case 与长私密句的真实模型回包应成功解析');
+    assert.ok(rec.publicBackdrop.includes('白灾'));
+    assert.equal(rec.gatedDetails.length, 2);
+    assert.deepEqual(rec.gatedDetails[0].factIds, ['f_acc']);
+    assert.equal(rec.gatedDetails[1].text, '沈星独自留存了备用印章。');
+
+    // 第 2 条（"雪停了。"）短于 6 字符不需要拆分，即使旧缓存 digest 不一致也不得卡住 backdropPending！
+    graph.coexistBackdrops.set(sources[0].key, rec);
+    graph.coexistBackdrops.set(sources[1].key, {
+        key: sources[1].key,
+        sourceStamp: 'stale_ignored',
+        factsDigest: 'old_digest',
+        clean: true,
+        publicBackdrop: '雪停了。',
+        gatedDetails: [],
+        updatedAt: Date.now()
+    });
+    const rep = inspectTransamArchive(ctx, BOOK, book, graph, { requireKnowledge: true });
+    assert.deepEqual(rep.coexistBackdrops, { total: 1, ready: 1, pending: 0 }, '无需拆分的条目不应被计入 backdropPending');
+});
+
+test('12. 回归修复：底稿生成真失败时绝不静默吞错，明确暴露错误并把未配完的连接档降级为本地脱敏提示', async () => {
+    const chat = [
+        { is_user: true, name: '林舟', mes: '试探', extra: {} },
+        { is_user: false, name: '旁白', mes: '北境下雪。沈星悄悄藏起铜钥匙。', extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'coexist-error-surface', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, panel } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        transamArchivePolicy: 'coexist',
+        coexistApiRefine: true,
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: { mode: 'openai-compatible', model: 'analysis-bad', baseUrl: 'https://bad.invalid/v1' },
+        analysisApi: { mode: 'inherit' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.ensureNpc('沈星', { name: '沈星' });
+    await graph.ingestEvent({
+        event: { id: 'evt_msg_1', messageId: 1, participants: ['沈星'], floorStamp: floorStamp(chat[1]), swipe: 0, userStamp: floorStamp(chat[0]), userSwipe: 0, coverageComplete: true },
+        facts: [{ id: 'f_k', content: '沈星悄悄藏起铜钥匙。', isSecret: true, entities: ['沈星'] }],
+        epistemicGrants: [{ npcId: '沈星', factId: 'f_k', sourceType: 'ACTOR' }]
+    }, { skipEmbedding: true });
+    archiveChat(ctx, chat, [{ batch: 'b_err', floors: [0, 1], content: '北境下雪。沈星悄悄藏起铜钥匙。' }]);
+
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary() {
+            throw new Error('HTTP 401: 无效的 API Key');
+        }
+    });
+
+    await actions.inspectTransam();
+    const res = await actions.syncTransam();
+    assert.equal(res.syncOutcome, 'backdrop_failed', '全部失败时必须返回 backdrop_failed 而非伪装成 already_covered');
+    assert.match(res.coexistBackdropResult.lastError, /401|无效的 API Key/);
+    assert.match(actions.getState().inspector.transam.coexistLastError, /401|无效的 API Key/, '错误原因必须暴露到 inspector.transam.coexistLastError');
+    const pillsText = panel.querySelector('[data-state="overviewTaPills"]')?.textContent || '';
+    const todosText = panel.querySelector('[data-state="overviewTodos"]')?.textContent || '';
+    assert.match(pillsText, /底稿异常.*401|无效的 API Key/, '概览状态胶囊必须显示失败原因');
+    assert.match(todosText, /精细宏观底稿上次生成失败.*401/, '概览待办列表必须显示失败原因');
+
+    // 当连接档未填完整（profileId 为空）时，UI 按钮应直接显示就绪（本地脱敏兜底），不再显示「生成 N 条精细宏观底稿」诱使用户空点
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        summaryApi: { mode: 'profile', profileId: '' },
+        analysisApi: { mode: 'inherit' }
+    });
+    await actions.inspectTransam();
+    const syncBtn = panel.querySelector('[data-tabpanel="overview"] [data-action="syncTransam"]');
+    assert.equal(syncBtn.textContent, '✓ 协同共存就绪（保留大总结）', '连接档未选完整时不应提示去生成精细底稿');
+});
+
+test('13. 回归修复：自定义端点（openai-compatible）+ 复用建图连接时继承思考/流式/输出上限、不硬限2048、解包items/result信封并记录失败诊断日志', async () => {
+    const chat = [
+        { is_user: true, name: '林舟', mes: '第一段。', extra: {} },
+        { is_user: false, name: '旁白', mes: '北境下雪。沈星暗中藏起钥匙。', extra: {} },
+        { is_user: true, name: '林舟', mes: '第二段。', extra: {} },
+        { is_user: false, name: '旁白', mes: '港口戒严。沈星悄悄烧毁密信。', extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'coexist-custom-endpoint-inherit', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, panel } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        transamArchivePolicy: 'coexist',
+        coexistApiRefine: true,
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: {
+            mode: 'openai-compatible',
+            baseUrl: 'https://custom.proxy.invalid/v1',
+            model: 'gemini-2.5-flash',
+            disableThinking: true,
+            stream: true,
+            maxOutputTokens: 8192,
+            twinTailMode: 'direct'
+        },
+        analysisApi: { mode: 'inherit' }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.ensureNpc('沈星', { name: '沈星' });
+
+    for (const [fl, id, content] of [
+        [1, 'f_c1', '沈星暗中藏起钥匙。'],
+        [3, 'f_c2', '沈星悄悄烧毁密信。']
+    ]) {
+        await graph.ingestEvent({
+            event: {
+                id: `evt_msg_${fl}`,
+                messageId: fl,
+                participants: ['沈星'],
+                floorStamp: floorStamp(chat[fl]),
+                swipe: 0,
+                userStamp: floorStamp(chat[fl - 1]),
+                userSwipe: 0,
+                reviewPending: true,
+                coverageComplete: false
+            },
+            facts: [{ id, content, isSecret: true, entities: ['沈星'] }],
+            epistemicGrants: [{ npcId: '沈星', factId: id, sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+    }
+    archiveChat(ctx, chat, [
+        { batch: 'b_c1', floors: [0, 1], content: '北境下雪。沈星暗中藏起钥匙。' },
+        { batch: 'b_c2', floors: [2, 3], content: '港口戒严。沈星悄悄烧毁密信。' }
+    ]);
+
+    const seen = [];
+    let callIdx = 0;
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary(cfg, req) {
+            seen.push({
+                mode: cfg.mode,
+                model: cfg.model,
+                disableThinking: cfg.disableThinking,
+                stream: cfg.stream,
+                maxOutputTokens: cfg.maxOutputTokens,
+                twinTailMode: cfg.twinTailMode,
+                responseLength: req.responseLength
+            });
+            callIdx++;
+            if (callIdx === 1) {
+                // 模拟双马尾 / 模型套了一层 items 信封 + clean 字符串 "true"
+                return JSON.stringify({ items: [{ clean: 'true' }] });
+            }
+            // 模拟套了一层 result 信封 + 单对象 gated_details + detail 别名
+            return JSON.stringify({
+                result: {
+                    clean: false,
+                    public_backdrop: '港口戒严。',
+                    gated_details: { detail: '沈星悄悄烧毁密信。', fact_id: 'f_c2', secret: true }
+                }
+            });
+        }
+    });
+
+    await actions.inspectTransam();
+    const res = await actions.syncTransam();
+    assert.equal(res.syncOutcome, 'synced');
+    assert.equal(res.syncCompleted, 2);
+    assert.equal(seen.length, 2);
+    for (const c of seen) {
+        assert.equal(c.mode, 'openai-compatible');
+        assert.equal(c.disableThinking, true, '复用建图连接时必须继承 summaryApi 的关闭思考设置');
+        assert.equal(c.stream, true, '复用建图连接时必须继承 summaryApi 的流式传输设置');
+        assert.equal(c.maxOutputTokens, 8192, '复用建图连接时必须继承 summaryApi 的最大输出上限');
+        assert.equal(c.twinTailMode, 'direct', '复用建图连接时必须继承 summaryApi 的双马尾模式');
+        assert.equal(c.responseLength, undefined, '不得用硬编码 2048 截断思考/自定义模型输出');
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(res.coexistBackdrops)), { total: 2, ready: 2, pending: 0 });
+    assert.equal(panel.querySelector('[data-tabpanel="overview"] [data-action="syncTransam"]').textContent, '✓ 协同共存就绪（保留大总结）');
+
+    // 验证当自定义端点返回非 JSON 时，traceApiCall 会写入 api_failed 诊断日志并展示精确原因
+    graph.coexistBackdrops.clear();
+    Object.assign(host, {
+        async generateSummary() {
+            return '抱歉，我无法按要求输出。';
+        }
+    });
+    const badRes = await actions.refreshCoexistBackdrops({ force: true });
+    assert.equal(badRes.coexistBackdropResult.failed, 2);
+    assert.match(badRes.coexistBackdropResult.lastError, /未返回合法 JSON 对象/);
+    const opLogs = actions.getLogs?.()?.entries || [];
+    assert.ok(opLogs.some(op => op.opType === 'api_failed' && op.title === '协同底稿脱敏'), '解析失败必须写入操作记录 api_failed 诊断日志');
+});
+
+test('14. 回归与可视化：独立自定义 analysisApi 端点生成底稿后，总览页直接展示本次执行结果、逐条纯净宏观底稿、受控私密子句与三红原文对照', async () => {
+    const chat = [
+        { is_user: true, name: '林舟', mes: '北境来信', extra: {} },
+        { is_user: false, name: '旁白', mes: '北境下雪导致封城。沈星暗中藏起紫铜印信。', extra: {} },
+        { is_user: true, name: '林舟', mes: '港口巡查', extra: {} },
+        { is_user: false, name: '旁白', mes: '港口宣布宵禁三天。沈星悄悄烧毁密信。', extra: {} }
+    ];
+    const h = await bootHarness({ chatId: 'coexist-dedicated-analysis-ui', bookName: BOOK, withBridge: true, chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host, panel } = h;
+    ctx.name1 = '林舟';
+    ctx.saveMetadata = async () => {};
+
+    Object.assign(host.extension_settings['st-epistemic-graph-rag'], {
+        realtimeBuildMode: 'inline',
+        transamArchivePolicy: 'coexist',
+        coexistApiRefine: true,
+        autoHideCoveredFloors: false,
+        autoSeedProfileFromLore: false,
+        summaryApi: {
+            mode: 'openai-compatible',
+            baseUrl: 'https://build.custom.invalid/v1',
+            model: 'build-model-only'
+        },
+        analysisApi: {
+            mode: 'openai-compatible',
+            baseUrl: 'https://analysis.custom.invalid/v1',
+            model: 'dedicated-analysis-model',
+            disableThinking: true,
+            stream: true
+        }
+    });
+    graph.bindPersona({ chatId: ctx.chatId, name1: '林舟', chat }, { refresh: true });
+    graph.ensureNpc('沈星', { name: '沈星' });
+    graph.ensureNpc('陈岚', { name: '陈岚' });
+
+    for (const [fl, id, content] of [
+        [1, 'f_seal1', '沈星暗中藏起紫铜印信。'],
+        [3, 'f_burn2', '沈星悄悄烧毁密信。']
+    ]) {
+        await graph.ingestEvent({
+            event: {
+                id: `evt_msg_${fl}`,
+                messageId: fl,
+                participants: ['沈星', '陈岚'],
+                floorStamp: floorStamp(chat[fl]),
+                swipe: 0,
+                userStamp: floorStamp(chat[fl - 1]),
+                userSwipe: 0,
+                coverageComplete: true
+            },
+            facts: [{ id, content, isSecret: true, entities: ['沈星'] }],
+            epistemicGrants: [{ npcId: '沈星', factId: id, sourceType: 'ACTOR' }]
+        }, { skipEmbedding: true });
+    }
+    archiveChat(ctx, chat, [
+        { batch: 'b_d1', floors: [0, 1], content: '北境下雪导致封城。沈星暗中藏起紫铜印信。' },
+        { batch: 'b_d2', floors: [2, 3], content: '港口宣布宵禁三天。沈星悄悄烧毁密信。' }
+    ]);
+
+    const routed = [];
+    Object.assign(host, {
+        LongTermEpistemicGraph,
+        structuredClone,
+        async generateSummary(cfg, req) {
+            routed.push({ kind: req.kind, model: cfg.model, baseUrl: cfg.baseUrl, stream: cfg.stream, disableThinking: cfg.disableThinking });
+            if (routed.length === 1) {
+                return JSON.stringify({
+                    clean: false,
+                    publicBackdrop: '北境下雪导致封城。',
+                    gatedDetails: [{ text: '沈星暗中藏起紫铜印信。', factIds: ['f_seal1'], secret: true }]
+                });
+            }
+            return JSON.stringify({
+                clean: false,
+                publicBackdrop: '港口宣布宵禁三天。',
+                gatedDetails: [{ text: '沈星悄悄烧毁密信。', factIds: ['f_burn2'], secret: true }]
+            });
+        }
+    });
+
+    await actions.inspectTransam();
+    const res = await actions.syncTransam();
+    assert.equal(res.syncOutcome, 'synced');
+    assert.equal(routed.length, 2);
+    assert.ok(routed.every(r => r.kind === 'analysis' && r.model === 'dedicated-analysis-model' && r.baseUrl === 'https://analysis.custom.invalid/v1'), '必须严格走独立配置的 analysisApi 自定义端点');
+
+    // 验证总览页「最近执行结果」卡片直接呈现明细
+    const lastBox = panel.querySelector('[data-state="overviewTaLastResult"]');
+    assert.equal(lastBox.hidden, false, '同步完成后必须展示本次结果卡片');
+    assert.match(lastBox.textContent, /已生成 2 条精细宏观底稿/);
+    assert.match(lastBox.textContent, /dedicated-analysis-model/);
+    assert.match(lastBox.textContent, /已脱敏.*#0–#1.*剥离 1 条受控私密子句/);
+    assert.match(lastBox.textContent, /已脱敏.*#2–#3.*剥离 1 条受控私密子句/);
+
+    // 验证总览页「精细宏观底稿明细」查看器展示纯净底稿、受控私密子句、factId 与三红原文对照
+    const bdWrap = panel.querySelector('[data-state="overviewTaBackdrops"]');
+    assert.equal(bdWrap.hidden, false, '协同共存模式下必须展示精细宏观底稿明细查看器');
+    assert.match(bdWrap.querySelector('[data-state="overviewTaBackdropsTitle"]').textContent, /已就绪 2\/2/);
+    const cards = bdWrap.querySelectorAll('.egm-ta-bd-card');
+    assert.equal(cards.length, 2, '应逐条渲染全部 2 条宏观底稿卡片');
+    assert.match(cards[0].textContent, /北境下雪导致封城。/);
+    assert.match(cards[0].textContent, /f_seal1/);
+    assert.match(cards[0].textContent, /沈星暗中藏起紫铜印信。/);
+    assert.match(cards[0].textContent, /查看三红原总结对照/);
+    assert.match(cards[1].textContent, /港口宣布宵禁三天。/);
+    assert.match(cards[1].textContent, /f_burn2/);
+
+    // 收起本次结果卡片后，底层明细查看器依然保留
+    actions.dismissLastTransamResult();
+    assert.equal(panel.querySelector('[data-state="overviewTaLastResult"]').hidden, true);
+    assert.equal(panel.querySelector('[data-state="overviewTaBackdrops"]').hidden, false);
+});
+
+
+
+
+
+

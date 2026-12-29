@@ -163,6 +163,10 @@ export function buildInspectorState(legacyVectorCount) {
             blockingHiddenNeedsAction,
             pendingSync: curPendingSync,
             invalidatedBatches: curInvalidated,
+            coexistRunning: Boolean(archiveState.coexistRunning),
+            coexistLastError: String(archiveState.coexistLastError || ''),
+            cachedBackdropCount: graph.coexistBackdrops?.size || 0,
+            lastSyncResult: archiveState.lastTransamSyncResult?.chatId === cid ? archiveState.lastTransamSyncResult : null,
             report: archiveState.transamReport?.chatId === cid ? archiveState.transamReport : null
         },
         tokenBreakdown: curTokenBreakdown,
