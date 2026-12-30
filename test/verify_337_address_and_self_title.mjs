@@ -389,13 +389,17 @@ test('4. Strict alias-vs-address diversion: mutual address forms never enter ali
     assert.equal(isAddressLikeAliasTerm('阿星', g, '沈星', ''), true);
     assert.equal(recordAliasCandidate(g, '沈星', '阿星', 3, { prose: '沈星被称为阿星。' }).status, 'address_skipped');
 
-    // Manual addressAs lock shields against automated overwrite via ingestGraphDelta & applyVerifiedAddressForms
+    // Manual addressAs acts as high-weight baseline (not permanent lock): single casual mention stays variant, explicit rename evolves naturally
     g.updateNpcRelation('林舟', '沈星', { addressAs: '星兄' }, { floor: 3, source: 'manual' });
     assert.equal(isManualAddressLocked(g, '林舟', '沈星', 4), true);
-    assert.equal(applyVerifiedAddressForms(g, '林舟改口称沈星为「老沈」。', 4, ['林舟', '沈星'], 'ev4'), 0);
+    assert.equal(applyVerifiedAddressForms(g, '林舟看着沈星笑道：「老沈，慢走。」', 4, ['林舟', '沈星'], 'ev4a'), 0, 'single casual vocative must not overwrite manual addressAs');
     assert.equal(g.getNpcRelationsAtFloor('林舟', 4)['沈星']?.addressAs, '星兄');
+    assert.ok(g.getNpcRelationsAtFloor('林舟', 4)['沈星']?.addressVariants?.includes('老沈'));
+    assert.equal(applyVerifiedAddressForms(g, '林舟改口称沈星为「老沈」。', 5, ['林舟', '沈星'], 'ev5'), 1, 'explicit rename on later floor evolves naturally');
+    assert.equal(g.getNpcRelationsAtFloor('林舟', 5)['沈星']?.addressAs, '老沈');
 
-    // Real runtime ingestGraphDelta pipeline skips address_skipped aliases and writes evidenced relations[].addressAs (respecting manual lock)
+    // Real runtime ingestGraphDelta pipeline skips address_skipped aliases and writes evidenced relations[].addressAs
+    // (casual mention keeps manual primary & adds variant; explicit rename evolves naturally)
     const hIng = await bootHarness({ chatId: 'v337-ingest-diversion', chat: [userRow('开始')], withBridge: false });
     Object.assign(hIng.ctx, { name1: '林舟', name2: '雾港故事', chatMetadata: {}, characters: [{ name: '雾港故事', data: {} }] });
     Object.assign(hIng.idxSandbox.getSettings(), { enabled: true, includeTags: 'ta_zh', realtimeBuildMode: 'inline', autoSeedProfileFromLore: false, vectorApi: { mode: 'disabled' } });
@@ -406,13 +410,13 @@ test('4. Strict alias-vs-address diversion: mutual address forms never enter ali
         present: ['林舟', '沈星'],
         aliases: { 沈星: ['沈师兄', '笨蛋'] },
         relations: [
-            { from: '林舟', to: '沈星', addressAs: '老沈', evidence: '林舟改口称沈星为「老沈」。' },
+            { from: '林舟', to: '沈星', addressAs: '老沈', evidence: '林舟笑着对沈星说：「老沈，一起喝茶吧。」' },
             { from: '沈星', to: '林舟', addressAs: '阿舟', evidence: '沈星改口称林舟为「阿舟」。' }
         ],
         facts: [],
         grants: []
     };
-    const ingFloor = hIng.ctx.chat.push(aiRow(`<ta_zh>林舟改口称沈星为「老沈」。沈星改口称林舟为「阿舟」。</ta_zh><ta_graph_delta>${JSON.stringify(inlineDelta)}</ta_graph_delta>`)) - 1;
+    const ingFloor = hIng.ctx.chat.push(aiRow(`<ta_zh>林舟笑着对沈星说：「老沈，一起喝茶吧。」沈星改口称林舟为「阿舟」。</ta_zh><ta_graph_delta>${JSON.stringify(inlineDelta)}</ta_graph_delta>`)) - 1;
     await hIng.handlers.get('message_received')(ingFloor, 'normal');
     await hIng.handlers.get('generation_ended')();
     for (let i = 0; i < 20; i++) {
@@ -421,7 +425,8 @@ test('4. Strict alias-vs-address diversion: mutual address forms never enter ali
         if (!vm.runInNewContext('jobState.turnTasks.size + storeState.graphWrites.size', hIng.idxSandbox)) break;
     }
     assert.equal(Object.keys(hIng.graph.npcs.get('沈星').aliasCandidates || {}).length, 0, 'ingestGraphDelta must not add address-like aliases to aliasCandidates');
-    assert.equal(hIng.graph.getNpcRelationsAtFloor(hIng.graph.activePersonaId, ingFloor)['沈星']?.addressAs, '星兄', 'manual lock preserved');
+    assert.equal(hIng.graph.getNpcRelationsAtFloor(hIng.graph.activePersonaId, ingFloor)['沈星']?.addressAs, '星兄', 'casual mention keeps manual primary 星兄');
+    assert.ok(hIng.graph.getNpcRelationsAtFloor(hIng.graph.activePersonaId, ingFloor)['沈星']?.addressVariants?.includes('老沈'), 'casual mention recorded as occasional variant 老沈');
     assert.equal(hIng.graph.getNpcRelationsAtFloor('沈星', ingFloor)[hIng.graph.activePersonaId]?.addressAs, '阿舟', 'evidenced unlocked addressAs written');
 
     // 4d. Genuine global nicknames (小名/外号/人称) STILL work cleanly!
@@ -575,4 +580,174 @@ test('6. Relation graph projection (persona_link.js) & runtime_modules.mjs contr
     assert.ok(formsLive.incoming.some(r => r.from === '苏晚' && r.addressAs === '星主'));
     assert.ok(!formsLive.incoming.some(r => r.from === '老周'), 'archived NPC must be excluded from incoming');
     assert.ok(!formsLive.outgoing.some(r => r.target === '老周'), 'archived NPC must be excluded from outgoing');
+});
+
+test('7. Recent habitual ("最近常用") + occasional variants ("偶用变体"): 本王/本小王 stability, sustained shift, legacy mid-playthrough upgrade, rollback, swipe, export & manual non-locking evolution', async () => {
+    const g = new Graph();
+    g.bindPersona({ name1: '林舟', user_avatar: 'lz.png', chat: [userRow('开场')] });
+    const protagId = g.activePersonaId;
+    g.registerNpc('沈星');
+    g.registerNpc('苏晚');
+
+    // 7a. 本王 used across 4 floors (#10,#12,#14,#16), then occasional 本小王 at #17 -> 本王 stays primary, 本小王 becomes variant
+    applyVerifiedSelfTitle(g, '沈星平素自称「本王」。', 10, ['沈星']);
+    applyVerifiedSelfTitle(g, '沈星淡声道：「本王已知晓北港动向。」', 12, ['沈星']);
+    applyVerifiedSelfTitle(g, '沈星笑道：「本王自有分寸。」', 14, ['沈星']);
+    applyVerifiedSelfTitle(g, '沈星冷声道：「本王绝不姑息。」', 16, ['沈星']);
+    const hit17 = applyVerifiedSelfTitle(g, '沈星慢悠悠地道：「本小王今日心情极好。」', 17, ['沈星']);
+    assert.equal(hit17, 0, 'single casual 本小王 must NOT dethrone habitual 本王');
+    const p17 = g.getNpcProfile('沈星');
+    assert.equal(p17.selfTitle, '本王');
+    assert.deepEqual(p17.selfTitleVariants, ['本小王']);
+    assert.equal(p17.selfTitleUsage?.primaryCount, 4);
+    assert.match(formatNpcProfileText(g, '沈星', { maxFloor: 17 }).publicText, /自称「本王」（偶用「本小王」）/);
+
+    // Swipe switch on floor #17 rolls back occasional variant 本小王 and restores it cleanly when switching back
+    g.switchSwipeBranch(17, 0, 1, () => true, 'sw17-a');
+    assert.deepEqual(g.getNpcProfile('沈星').selfTitleVariants, [], 'switching to clean swipe 1 rolls back occasional variant');
+    g.switchSwipeBranch(17, 1, 0, () => true, 'sw17-b');
+    assert.deepEqual(g.getNpcProfile('沈星').selfTitleVariants, ['本小王'], 'switching back to swipe 0 restores occasional variant');
+
+    // Sustained shift: repeating 本小王 across #18,#19,#20,#21 naturally promotes 本小王 to primary and demotes 本王 to variant
+    applyVerifiedSelfTitle(g, '沈星笑道：「本小王说去便去。」', 18, ['沈星']);
+    applyVerifiedSelfTitle(g, '沈星朗声道：「本小王岂会食言。」', 19, ['沈星']);
+    applyVerifiedSelfTitle(g, '沈星傲然道：「本小王亲自督阵。」', 20, ['沈星']);
+    applyVerifiedSelfTitle(g, '沈星笑道：「本小王今日大胜而归。」', 21, ['沈星']);
+    const p21 = g.getNpcProfile('沈星');
+    assert.equal(p21.selfTitle, '本小王', 'sustained usage of 本小王 naturally promotes to 最近常用');
+    assert.deepEqual(p21.selfTitleVariants, ['本王']);
+    assert.equal(g.getNpcProfileAtFloor('沈星', 17).selfTitle, '本王', 'historical asOf replay at #17 still shows 本王');
+    assert.deepEqual(g.getNpcProfileAtFloor('沈星', 17).selfTitleVariants, ['本小王']);
+
+    // Manual promote keeps previous primary as variant; removeSelfTitleVariant strips variant without touching primary
+    g.updateNpcProfile('沈星', { selfTitle: '本王' }, { floor: 22, source: 'manual', recordRevision: true, promote: true });
+    assert.equal(g.getNpcProfile('沈星').selfTitle, '本王');
+    assert.deepEqual(g.getNpcProfile('沈星').selfTitleVariants, ['本小王']);
+    assert.equal(g.removeSelfTitleVariant('沈星', '本小王').changed, true);
+    assert.equal(g.getNpcProfile('沈星').selfTitle, '本王');
+    assert.deepEqual(g.getNpcProfile('沈星').selfTitleVariants, []);
+
+    // Manual non-locking baseline for selfTitle: single casual mention stays variant; 3 sustained later floors OR explicit rename evolves
+    g.updateNpcProfile('苏晚', { selfTitle: '妾身' }, { floor: 10, source: 'manual', recordRevision: true });
+    assert.equal(applyVerifiedSelfTitle(g, '苏晚轻声道：「奴家倒不这么看。」', 11, ['苏晚']), 0, 'single casual mention does not overwrite manual selfTitle');
+    assert.equal(g.getNpcProfile('苏晚').selfTitle, '妾身');
+    assert.deepEqual(g.getNpcProfile('苏晚').selfTitleVariants, ['奴家']);
+    applyVerifiedSelfTitle(g, '苏晚淡声道：「奴家已备好茶水。」', 12, ['苏晚']);
+    assert.equal(g.getNpcProfile('苏晚').selfTitle, '妾身', '2nd mention still respects manual baseline');
+    assert.equal(applyVerifiedSelfTitle(g, '苏晚笑道：「奴家先告退了。」', 13, ['苏晚']), 1, '3rd sustained later floor naturally evolves past manual baseline');
+    assert.equal(g.getNpcProfile('苏晚').selfTitle, '奴家');
+    assert.deepEqual(g.getNpcProfile('苏晚').selfTitleVariants, ['妾身']);
+
+    // 7b. Mid-playthrough legacy save upgrade (no selfTitleLog / no addressLog) preserves existing habitual form on next floor
+    const legacyRaw = g.serialize();
+    for (const [, npc] of legacyRaw.npcs) {
+        if (npc?.profile) delete npc.profile.selfTitleLog;
+        for (const rel of Object.values(npc?.relations || {})) {
+            if (rel) delete rel.addressLog;
+        }
+    }
+    const gLegacy = new Graph();
+    gLegacy.deserialize(legacyRaw);
+    gLegacy.updateNpcRelation(protagId, '沈星', { addressAs: '师兄' }, { floor: 5, source: 'lorebook' });
+    delete gLegacy.npcs.get(protagId).relations['沈星'].addressLog;
+    // Next floor after upgrade: casual variant 大师兄 & 本小王 -> legacy primary stays primary, variant captured cleanly!
+    applyVerifiedSelfTitle(gLegacy, '沈星笑道：「本小王倒要看看。」', 25, ['沈星']);
+    assert.equal(gLegacy.getNpcProfile('沈星').selfTitle, '本王', 'legacy mid-playthrough selfTitle preserved as primary');
+    assert.deepEqual(gLegacy.getNpcProfile('沈星').selfTitleVariants, ['本小王']);
+    gLegacy.recordAddressUsage(protagId, '沈星', '大师兄', { floor: 25, source: 'story' });
+    assert.equal(gLegacy.getNpcRelationsAtFloor(protagId, 25)['沈星']?.addressAs, '师兄', 'legacy mid-playthrough addressAs preserved as primary');
+    assert.deepEqual(gLegacy.getNpcRelationsAtFloor(protagId, 25)['沈星']?.addressVariants, ['大师兄']);
+
+    // Export / import JSON round-trip preserves selfTitleLog, addressLog, and variants
+    const exported = exportGraphJson(gLegacy);
+    const gReimp = new Graph();
+    await importGraphJson(exported, gReimp);
+    assert.deepEqual(gReimp.getNpcProfile('沈星').selfTitleVariants, ['本小王']);
+    assert.deepEqual(gReimp.getNpcRelationsAtFloor(gReimp.activePersonaId, 25)['沈星']?.addressVariants, ['大师兄']);
+});
+
+test('8. Prompt injection emits occasional variants for selfTitle, outgoing & incoming addresses while strictly isolating secret behind-the-back variants', async () => {
+    const g = new Graph();
+    g.bindPersona({ name1: '林舟', user_avatar: 'lz.png', chat: [userRow('开场')] });
+    const protagId = g.activePersonaId;
+    g.registerNpc('沈星');
+    g.registerNpc('苏晚');
+
+    // Public meeting at floor 1
+    await g.ingestEvent({
+        event: { id: 'ev1', messageId: 1, participants: ['沈星', protagId, '苏晚'] },
+        facts: [{ id: 'f1', content: '沈星、林舟与苏晚在茶楼商议。', entities: ['沈星', protagId, '苏晚'] }],
+        epistemicGrants: [
+            { npcId: '沈星', factId: 'f1', sourceType: 'ACTOR', learnedAtMsg: 1 },
+            { npcId: protagId, factId: 'f1', sourceType: 'ACTOR', learnedAtMsg: 1 },
+            { npcId: '苏晚', factId: 'f1', sourceType: 'ACTOR', learnedAtMsg: 1 }
+        ]
+    }, { skipEmbedding: true });
+    g.messagePresence.set(1, new Set(['沈星', protagId, '苏晚']));
+
+    // Self-title primary 本王 + variant 本小王
+    g.updateNpcProfile('沈星', { selfTitle: '本王', role: '亲王' }, { source: 'lorebook', floor: 0 });
+    g.recordSelfTitleUsage('沈星', '本小王', { floor: 1, source: 'story', originEvent: 'ev1' });
+
+    // Outgoing 沈星 -> 林舟: primary 阿舟 + variant 林公子
+    g.updateNpcRelation('沈星', protagId, { kind: '盟友', stance: '信任', addressAs: '阿舟' }, { floor: 0, source: 'lorebook' });
+    g.recordAddressUsage('沈星', protagId, '林公子', { floor: 1, source: 'story', originEvent: 'ev1' });
+
+    // Public incoming 林舟 -> 沈星: primary 阿星 + variant 沈姑娘
+    g.updateNpcRelation(protagId, '沈星', { kind: '盟友', stance: '亲近', addressAs: '阿星' }, { floor: 0, source: 'lorebook' });
+    g.recordAddressUsage(protagId, '沈星', '沈姑娘', { floor: 1, source: 'story', originEvent: 'ev1' });
+
+    // 苏晚 -> 沈星: public 星姐 at #1 + SECRET behind-the-back variant 蠢货 at #2 (only 苏晚 knows f2_sec!)
+    g.updateNpcRelation('苏晚', '沈星', { addressAs: '星姐' }, { floor: 1, source: 'story', originEvent: 'ev1' });
+    await g.ingestEvent({
+        event: { id: 'ev2', messageId: 2, participants: ['沈星', '苏晚'] },
+        facts: [
+            { id: 'f2_pub', content: '沈星与苏晚同行。', entities: ['沈星', '苏晚'], isSecret: false },
+            { id: 'f2_sec', content: '苏晚暗中讥讽沈星为蠢货。', entities: ['苏晚', '沈星'], isSecret: true }
+        ],
+        epistemicGrants: [
+            { npcId: '沈星', factId: 'f2_pub', sourceType: 'ACTOR', learnedAtMsg: 2 },
+            { npcId: '苏晚', factId: 'f2_pub', sourceType: 'ACTOR', learnedAtMsg: 2 },
+            { npcId: '苏晚', factId: 'f2_sec', sourceType: 'ACTOR', learnedAtMsg: 2 }
+        ]
+    }, { skipEmbedding: true });
+    g.messagePresence.set(2, new Set(['沈星', '苏晚']));
+    g.recordAddressUsage('苏晚', '沈星', '蠢货', { floor: 2, source: 'story', originEvent: 'ev2', evidenceFactId: 'f2_sec' });
+
+    const singlePrompt = buildEpistemicPrompt(g, {
+        npcId: '沈星',
+        activeFacts: [],
+        queryContext: { currentMsgId: 2, presentNpcs: ['沈星', protagId, '苏晚'], queryText: '林舟和苏晚' }
+    });
+    assert.match(singlePrompt, /自称「本王」（偶用「本小王」）/, 'single prompt must emit selfTitle with occasional variant');
+    assert.match(singlePrompt, /称呼「阿舟」（偶用「林公子」）/, 'single prompt must emit outgoing addressAs with occasional variant');
+    assert.match(singlePrompt, /林舟称你「阿星」（偶用「沈姑娘」）/, 'single prompt must emit incoming addressAs with occasional variant');
+    assert.match(singlePrompt, /苏晚称你「星姐」/, 'public incoming address from 苏晚 must show');
+    assert.ok(!singlePrompt.includes('蠢货'), 'secret behind-the-back occasional variant must NEVER leak into prompt');
+
+    const scenePrompt = await buildSceneEpistemicPrompt(g, ['沈星', protagId], 2, {
+        presentNpcs: ['沈星', protagId, '苏晚'],
+        queryText: '林舟和苏晚'
+    });
+    assert.match(scenePrompt, /自称「本王」（偶用「本小王」）/);
+    assert.match(scenePrompt, /林舟称沈星「阿星」（偶用「沈姑娘」）/);
+    assert.ok(!scenePrompt.includes('蠢货'));
+
+    // Once 沈星 learns f2_sec at floor 3, 苏晚's variant 蠢货 becomes visible to 沈星
+    g.grantKnowledge({ npcId: '沈星', factId: 'f2_sec', sourceType: 'HEARSAY', sourceNpc: '苏晚', learnedAtMsg: 3 });
+    const promptAfter = buildEpistemicPrompt(g, {
+        npcId: '沈星',
+        activeFacts: [],
+        queryContext: { currentMsgId: 3, presentNpcs: ['沈星', protagId, '苏晚'], queryText: '苏晚' }
+    });
+    assert.match(promptAfter, /苏晚称你「星姐」（偶用「蠢货」）/, 'once speaker learns secret fact, occasional variant becomes visible');
+
+    // Disguised speaker safely formats variants and strips variants leaking another NPC's name
+    g.registerNpc('黑衣人');
+    g.updateNpcProfile('黑衣人', { selfTitle: '本尊', appearance: '黑斗篷' }, { source: 'lorebook', floor: 0 });
+    g.recordSelfTitleUsage('黑衣人', '本座', { floor: 1, source: 'story' });
+    g.recordSelfTitleUsage('黑衣人', '沈星本人', { floor: 2, source: 'story' });
+    const maskText = profileForSpeaker(g, '黑衣人', 2).publicText;
+    assert.match(maskText, /自称「本尊」（偶用「本座」）/);
+    assert.ok(!maskText.includes('沈星'), 'disguised speaker variant containing real NPC name must be stripped');
 });

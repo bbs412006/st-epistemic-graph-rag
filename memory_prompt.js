@@ -15,12 +15,17 @@ import { collectOpenEpistemicQuestions } from './epistemic_evolution.js';
 import { computeReunionAnchor } from './reunion_anchor.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { relationPolarityLabel } from './relation_history.js';
+import { computeAddressUsage, formatAddressWithVariants } from './address_usage.js';
 
 function formatRelationBrief(graph, r) {
     const kind = typeof r?.kind === 'string' ? r.kind.trim() : '';
     const stance = typeof r?.stance === 'string' ? r.stance.trim() : '';
     const trust = typeof r?.trust === 'string' ? r.trust.trim() : '';
     const addressAs = typeof r?.addressAs === 'string' ? r.addressAs.trim() : '';
+    const targetName = String(r?.target || '').trim();
+    const addressVariants = Array.isArray(r?.addressVariants)
+        ? r.addressVariants.map(v => String(v || '').trim()).filter(v => v && v !== addressAs && v !== targetName)
+        : [];
     const note = typeof r?.note === 'string' ? r.note.trim() : '';
     const polLabel = !stance && r?.polarity && r.polarity !== 'neutral' ? relationPolarityLabel(r.polarity) : '';
     const headParts = [];
@@ -29,7 +34,7 @@ function formatRelationBrief(graph, r) {
     else if (polLabel && polLabel !== kind) headParts.push(polLabel);
     const labelHead = headParts.join('·');
     const summaryBase = [labelHead, trust].filter(Boolean).join('/');
-    const addrPart = addressAs && addressAs !== String(r?.target || '').trim() ? `称呼「${addressAs}」` : '';
+    const addrPart = addressAs && addressAs !== targetName ? `称呼${formatAddressWithVariants(addressAs, addressVariants)}` : '';
     const summary = [summaryBase, addrPart].filter(Boolean).join('·') || '关注';
     const refIds = Array.isArray(r?.keyFactIds)
         ? r.keyFactIds
@@ -76,6 +81,34 @@ function isSecretUnseenEvent(graph, ev, speakerId, cutoff) {
     return hasFacts && allSecret;
 }
 
+function canSpeakerKnowEvidenceRecord(graph, speakerId, { source, floor, originEvent, evidenceFactId }, cutoff) {
+    if (source === 'manual' || source === 'lorebook') return true;
+    if (evidenceFactId) {
+        const edge = graph._evidenceAt?.(speakerId, evidenceFactId, cutoff);
+        if (edge && !edge.forgotten && edge.confidence !== 0) return true;
+        if (edge && (edge.forgotten || edge.confidence === 0)) return false;
+        const fact = graph.facts?.get?.(evidenceFactId);
+        if (fact) {
+            if (fact.isSecret || fact.subtle || fact.requiresAbilities?.length) return false;
+            if (fact.authorRevoked?.includes?.(speakerId)) return false;
+            if (Number.isInteger(fact.messageId) && fact.messageId > cutoff) return false;
+            const factEv = fact.eventId ? graph.events?.get?.(fact.eventId) : null;
+            if (factEv && Array.isArray(factEv.participants) && factEv.participants.length > 0 && !factEv.participants.includes(speakerId)) {
+                return false;
+            }
+        }
+    }
+    const ev = originEvent ? graph.events?.get?.(originEvent) : null;
+    if (ev && Array.isArray(ev.participants) && ev.participants.length > 0) {
+        return ev.participants.includes(speakerId) && !isSecretUnseenEvent(graph, ev, speakerId, cutoff);
+    }
+    const floorPres = Number.isInteger(floor) ? graph.messagePresence?.get?.(floor) : null;
+    if (presenceSize(floorPres) > 0) {
+        return hasPresence(floorPres, speakerId);
+    }
+    return true;
+}
+
 function canSpeakerKnowIncomingAddress(graph, speakerId, rawRel, cutoff) {
     if (!rawRel) return false;
     const revs = Array.isArray(rawRel.revisions) ? rawRel.revisions : [];
@@ -87,34 +120,13 @@ function canSpeakerKnowIncomingAddress(graph, speakerId, rawRel, cutoff) {
             lastAddrRev = rev;
         }
     }
-    if (!lastAddrRev || lastAddrRev.source === 'manual' || lastAddrRev.source === 'lorebook') {
-        return true;
-    }
-    const fid = lastAddrRev.next?.evidenceFactId;
-    if (fid) {
-        const edge = graph._evidenceAt?.(speakerId, fid, cutoff);
-        if (edge && !edge.forgotten && edge.confidence !== 0) return true;
-        if (edge && (edge.forgotten || edge.confidence === 0)) return false;
-        const fact = graph.facts?.get?.(fid);
-        if (fact) {
-            if (fact.isSecret || fact.subtle || fact.requiresAbilities?.length) return false;
-            if (fact.authorRevoked?.includes?.(speakerId)) return false;
-            if (Number.isInteger(fact.messageId) && fact.messageId > cutoff) return false;
-            const factEv = fact.eventId ? graph.events?.get?.(fact.eventId) : null;
-            if (factEv && Array.isArray(factEv.participants) && factEv.participants.length > 0 && !factEv.participants.includes(speakerId)) {
-                return false;
-            }
-        }
-    }
-    const ev = lastAddrRev.originEvent ? graph.events?.get?.(lastAddrRev.originEvent) : null;
-    if (ev && Array.isArray(ev.participants) && ev.participants.length > 0) {
-        return ev.participants.includes(speakerId) && !isSecretUnseenEvent(graph, ev, speakerId, cutoff);
-    }
-    const floorPres = graph.messagePresence?.get?.(lastAddrRev.floor);
-    if (presenceSize(floorPres) > 0) {
-        return hasPresence(floorPres, speakerId);
-    }
-    return true;
+    if (!lastAddrRev) return true;
+    return canSpeakerKnowEvidenceRecord(graph, speakerId, {
+        source: lastAddrRev.source,
+        floor: lastAddrRev.floor,
+        originEvent: lastAddrRev.originEvent,
+        evidenceFactId: lastAddrRev.next?.evidenceFactId
+    }, cutoff);
 }
 
 // Epistemic-safe incoming address hints: expose how present or known non-archived
@@ -175,6 +187,15 @@ function selectIncomingAddressHints(graph, speakerId, cutoff, {
 
     const qLower = String(queryText || '').toLowerCase();
     const hits = [];
+    const maskLeaks = (term, fromId) => {
+        if (!speakerIsMask || !term) return false;
+        for (const otherId of graph.npcs.keys()) {
+            if (otherId !== speakerId && otherId !== fromId && containsLabel(term, otherId)) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (const fromId of knownSet) {
         if (!fromId || fromId === speakerId || fromId.startsWith('@user:')) continue;
         if (graph.archivedNpcs?.has(fromId) || graph.isNpcArchived?.(fromId)) continue;
@@ -190,22 +211,36 @@ function selectIncomingAddressHints(graph, speakerId, cutoff, {
         }
         if (!targetKey) continue;
         const rel = fromRels[targetKey];
-        const rawAddr = typeof rel?.addressAs === 'string' ? graph._safeRelationText(rel.addressAs) : '';
-        if (!rawAddr || rawAddr === speakerName || rawAddr === speakerId) continue;
-
         const rawStoredRel = fromNpc.relations?.[targetKey];
-        if (!canSpeakerKnowIncomingAddress(graph, speakerId, rawStoredRel, cutoff)) continue;
 
-        if (speakerIsMask) {
-            let leaksOther = false;
-            for (const otherId of graph.npcs.keys()) {
-                if (otherId !== speakerId && otherId !== fromId && containsLabel(rawAddr, otherId)) {
-                    leaksOther = true;
-                    break;
+        let rawAddr = '';
+        let rawVariants = [];
+        if (Array.isArray(rawStoredRel?.addressLog) && rawStoredRel.addressLog.length) {
+            const visibleUsage = computeAddressUsage(rawStoredRel.addressLog, {
+                asOfFloor: cutoff,
+                fallbackTerm: '',
+                filterEntry: e => {
+                    if (!e) return false;
+                    if (e.clear) return true;
+                    if (e.originEvent) {
+                        const ev = graph.events?.get?.(e.originEvent);
+                        if (!ev || ev.sourceDeleted || graph.isEventSourceDeleted?.(ev)) return false;
+                    }
+                    return canSpeakerKnowEvidenceRecord(graph, speakerId, e, cutoff);
                 }
+            });
+            rawAddr = visibleUsage.primary ? graph._safeRelationText(visibleUsage.primary) : '';
+            rawVariants = (visibleUsage.variants || [])
+                .map(v => graph._safeRelationText(v))
+                .filter(v => v && v !== rawAddr && v !== speakerName && v !== speakerId && !maskLeaks(v, fromId));
+        } else {
+            rawAddr = typeof rel?.addressAs === 'string' ? graph._safeRelationText(rel.addressAs) : '';
+            if (rawAddr && !canSpeakerKnowIncomingAddress(graph, speakerId, rawStoredRel, cutoff)) {
+                rawAddr = '';
             }
-            if (leaksOther) continue;
         }
+        if (!rawAddr || rawAddr === speakerName || rawAddr === speakerId) continue;
+        if (maskLeaks(rawAddr, fromId)) continue;
 
         const fromLabel = String(fromNpc.name || fromId).trim();
         let priority = 0;
@@ -217,6 +252,7 @@ function selectIncomingAddressHints(graph, speakerId, cutoff, {
             from: fromId,
             fromLabel,
             addressAs: rawAddr,
+            addressVariants: rawVariants,
             updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : -1,
             priority
         });
@@ -353,7 +389,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     });
     if (incomingAddresses.length) {
         const inAddrText = incomingAddresses
-            .map(a => `${a.fromLabel}称你「${a.addressAs}」`)
+            .map(a => `${a.fromLabel}称你${formatAddressWithVariants(a.addressAs, a.addressVariants)}`)
             .join('；');
         rawSupplemental.push(`【他人称呼】：${escapeXmlCloseTags(inAddrText)}`);
     }
@@ -684,7 +720,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         if (npcIncomingAddresses.length) {
             const speakerLabel = String(graph.npcs.get(npc)?.name || npc).trim();
             const inAddrSummary = npcIncomingAddresses
-                .map(a => `${a.fromLabel}称${speakerLabel}「${a.addressAs}」`)
+                .map(a => `${a.fromLabel}称${speakerLabel}${formatAddressWithVariants(a.addressAs, a.addressVariants)}`)
                 .join('；');
             suppItems.push({ line: escapeXmlCloseTags(`- [他人称呼] ${inAddrSummary}`), priority: 0.88 });
         }

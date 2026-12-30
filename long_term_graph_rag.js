@@ -361,6 +361,8 @@ export class LongTermEpistemicGraph {
     getNpcProfileAtFloor(...args) { return roleProfiles.getNpcProfileAtFloor(this, ...args); }
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
+    recordSelfTitleUsage(...args) { return roleProfiles.recordSelfTitleUsage(this, ...args); }
+    removeSelfTitleVariant(...args) { return roleProfiles.removeSelfTitleVariant(this, ...args); }
     syncNpcLoreStages(...args) { return roleProfiles.syncNpcLoreStages(this, ...args); }
     retractLoreStagesAbove(...args) { return roleProfiles.retractLoreStagesAbove(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }
@@ -444,10 +446,18 @@ export class LongTermEpistemicGraph {
     resolveRelationTarget(...args) { return roleRelations.resolveRelationTarget(this, ...args); }
     _relationOwner(...args) { return roleRelations._relationOwner(this, ...args); }
     _writeRelation(fromNpcId, targetName, patch, options) { return roleRelations._writeRelation(this, fromNpcId, targetName, patch, options); }
+    recordAddressUsage(...args) { return roleRelations.recordAddressUsage(this, ...args); }
+    removeAddressVariant(...args) { return roleRelations.removeAddressVariant(this, ...args); }
 
 
-    updateNpcRelation(fromNpcId, targetName, patch = {}, { floor = null, source = 'story', recordRevision = true } = {}) {
-        return this._writeRelation(fromNpcId, targetName, patch, { floor, source: recordRevision ? source : 'manual' });
+    updateNpcRelation(fromNpcId, targetName, patch = {}, { floor = null, source = 'story', recordRevision = true, evidence, originEvent, promote = false } = {}) {
+        return this._writeRelation(fromNpcId, targetName, patch, {
+            floor,
+            source: recordRevision ? source : 'manual',
+            ...(evidence !== undefined ? { evidence } : {}),
+            ...(originEvent !== undefined ? { originEvent } : {}),
+            ...(promote ? { promote: true } : {})
+        });
     }
 
     removeNpcRelation(fromNpcId, targetName, { floor = null, source = 'manual' } = {}) {

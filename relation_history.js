@@ -1,5 +1,14 @@
 // A relationship has one owner and one target. Each revision records only
 // fields supplied by that change, never the inherited state of other floors.
+import {
+    appendUsageEntry,
+    computeAddressUsage,
+    mergeUsageLogs,
+    normalizeUsageLog,
+    rebaseUsageLog,
+    removeTermFromUsageLog
+} from './address_usage.js';
+
 export const RELATION_POLARITIES = Object.freeze([
     'intimate',
     'positive',
@@ -194,6 +203,13 @@ function sameSource(a,b) {
         (!a.evidence || a.next?.evidenceFactId === b.next?.evidenceFactId);
 }
 
+function cleanAddressTerm(v) {
+    if (typeof v !== 'string') return '';
+    const stripped = v.replace(/^[\s“”「」『』"'《》<>]+|[\s“”「」『』"'《》<>]+$/gu, '').replace(/\s+/g, ' ').trim();
+    if (!stripped || stripped.length > 16 || /[<>\r\n。！？；;?!]/u.test(stripped) || ADDRESS_PRONOUN_RE.test(stripped)) return '';
+    return stripped;
+}
+
 function clean(raw, acceptBlank = true) {
     const out = {};
     for (const k of fields) {
@@ -223,12 +239,13 @@ function clean(raw, acceptBlank = true) {
                 continue;
             }
             if (typeof v !== 'string') continue;
-            const stripped = v.replace(/^[\s“”「」『』"'《》<>]+|[\s“”「」『』"'《》<>]+$/gu, '').replace(/\s+/g, ' ').trim();
-            if (!stripped) {
+            const trimmed = v.replace(/^[\s“”「」『』"'《》<>]+|[\s“”「」『』"'《》<>]+$/gu, '').replace(/\s+/g, ' ').trim();
+            if (!trimmed) {
                 if (acceptBlank) out.addressAs = '';
                 continue;
             }
-            if (stripped.length > 16 || /[<>\r\n。！？；;?!]/u.test(stripped) || ADDRESS_PRONOUN_RE.test(stripped)) continue;
+            const stripped = cleanAddressTerm(trimmed);
+            if (!stripped) continue;
             out.addressAs = stripped;
             continue;
         }
@@ -289,8 +306,9 @@ function replay(baseline, revisions, floor = Infinity, project = null) {
     return { ...state, updatedAtMsg };
 }
 
-function materialize(baseline, revisions, incomplete = false) {
-    if (!meaningful(baseline) && !revisions.length) return null;
+function materialize(baseline, revisions, incomplete = false, addressLog = null) {
+    const normalizedLog = normalizeUsageLog(addressLog, cleanAddressTerm);
+    if (!meaningful(baseline) && !revisions.length && !normalizedLog.length) return null;
     const current = replay(baseline, revisions);
     return {
         historyVersion: 2,
@@ -298,7 +316,8 @@ function materialize(baseline, revisions, incomplete = false) {
         ...(incomplete && { incompleteHistory: true }),
         ...current,
         ...(!meaningful(current) && { deleted: true }),
-        revisions
+        revisions,
+        ...(normalizedLog.length && { addressLog: normalizedLog })
     };
 }
 
@@ -325,12 +344,13 @@ export function readRelation(raw) {
     if (!stored(raw)) return null;
     const rows = (Array.isArray(raw.revisions) ? raw.revisions : [])
         .filter(r => validFloor(r?.floor)).sort(order);
+    const savedLog = normalizeUsageLog(raw.addressLog, cleanAddressTerm);
     if (raw.historyVersion === 2) {
         const revisions = rows.map(r => ({
             floor: r.floor, source: sourceName(r.source), ...proof(r),
             ...(r.remove === true && { remove: true }), next: clean(r.next)
         })).filter(r => r.remove || filled(r.next));
-        return materialize(clean(raw.baseline), compact(revisions), !!raw.incompleteHistory);
+        return materialize(clean(raw.baseline), compact(revisions), !!raw.incompleteHistory, savedLog);
     }
 
     // Pre-1.7 saves contain full snapshots, sometimes just the previous
@@ -338,10 +358,10 @@ export function readRelation(raw) {
     // first dated entry. Assign no knowledge of that state to earlier floors.
     const current = clean(raw);
     if (!rows.length) {
-        if (!meaningful(current)) return null;
+        if (!meaningful(current) && !savedLog.length) return null;
         return validFloor(raw.updatedAtMsg)
-            ? materialize(null, [{ floor: raw.updatedAtMsg, source: 'story', next: current }])
-            : materialize(current, []);
+            ? materialize(null, [{ floor: raw.updatedAtMsg, source: 'story', next: current }], false, savedLog)
+            : materialize(current, [], false, savedLog);
     }
     const revisions = [];
     let previous = blank(), incomplete = !!rows[0].prev;
@@ -361,15 +381,36 @@ export function readRelation(raw) {
             source: 'manual', next: lastEdit
         });
     }
-    return materialize(null, compact(revisions), incomplete);
+    return materialize(null, compact(revisions), incomplete, savedLog);
 }
 
-export function relationAt(raw, floor = Infinity, project = null) {
+export function relationAt(raw, floor = Infinity, project = null, filterUsage = null) {
     const rel = raw?.historyVersion === 2 ? raw : readRelation(raw);
     if (!rel) return null;
     const state = !project && (!Number.isFinite(floor) || floor >= rel.updatedAtMsg)
         ? rel : replay(rel.baseline, rel.revisions, floor, project);
     if (!meaningful(state)) return null;
+    let addressVariants = [];
+    let addressUsage = null;
+    if (state.addressAs) {
+        const computed = computeAddressUsage(rel.addressLog, {
+            asOfFloor: floor,
+            fallbackTerm: state.addressAs,
+            fallbackFloor: state.updatedAtMsg,
+            filterEntry: filterUsage,
+            sanitizeTerm: cleanAddressTerm
+        });
+        addressVariants = (computed.variants || []).filter(v => v && v !== state.addressAs);
+        if (rel.addressLog?.length) {
+            addressUsage = {
+                primary: state.addressAs,
+                variants: addressVariants,
+                variantStats: (computed.variantStats || []).filter(s => s.term !== state.addressAs),
+                totalUses: computed.totalUses,
+                primaryCount: computed.stats?.find(s => s.term === state.addressAs)?.count || 1
+            };
+        }
+    }
     return {
         stance: state.stance,
         trust: state.trust,
@@ -378,6 +419,8 @@ export function relationAt(raw, floor = Infinity, project = null) {
         ...(state.kind && { kind: state.kind }),
         ...(state.polarity && { polarity: state.polarity }),
         ...(state.addressAs && { addressAs: state.addressAs }),
+        ...(addressVariants.length && { addressVariants }),
+        ...(addressUsage && { addressUsage }),
         ...(state.keyFactIds?.length && { keyFactIds: [...state.keyFactIds] })
     };
 }
@@ -396,10 +439,27 @@ export function mergeRelationHistory(existing, incoming) {
         return !match || (!r.remove && !match.remove);
     });
     const baseline = { ...b.baseline, ...a.baseline };
-    return materialize(baseline, compact([...other, ...a.revisions]), a.incompleteHistory || b.incompleteHistory);
+    const mergedLog = mergeUsageLogs(a.addressLog, b.addressLog, cleanAddressTerm);
+    return materialize(baseline, compact([...other, ...a.revisions]), a.incompleteHistory || b.incompleteHistory, mergedLog);
 }
 
-export function writeRelation(raw, patch, { floor, source, remove = false, restore = false, evidence, originEvent, projectBefore } = {}) {
+function seedLegacyAddressLog(previous) {
+    const existing = normalizeUsageLog(previous?.addressLog, cleanAddressTerm);
+    if (existing.length || !previous?.addressAs) return existing;
+    const lastRev = [...(previous.revisions || [])].reverse().find(r => r?.next && Object.hasOwn(r.next, 'addressAs') && r.next.addressAs);
+    const seedFloor = lastRev ? lastRev.floor : (validFloor(previous.updatedAtMsg) ? previous.updatedAtMsg : -1);
+    const seedSource = lastRev ? sourceName(lastRev.source) : 'lorebook';
+    return appendUsageEntry([], {
+        term: previous.addressAs,
+        floor: seedFloor,
+        source: seedSource
+    }, cleanAddressTerm).log;
+}
+
+export function writeRelation(raw, patch, {
+    floor, source, remove = false, restore = false, evidence, originEvent, projectBefore,
+    promote = false, fromUsageSync = false, addressLog = null
+} = {}) {
     const previous = readRelation(raw), rows = previous?.revisions || [];
     const normalizedSource = sourceName(source);
     const isManual = normalizedSource === 'manual';
@@ -407,12 +467,47 @@ export function writeRelation(raw, patch, { floor, source, remove = false, resto
     const value = clean(patch, isManual || restore);
     // Legacy callers without a floor modify an undated baseline, or the last
     // known floor when a dated chain already exists.
+    const buildDirectAddressLog = (effectiveFloor) => {
+        if (fromUsageSync) return normalizeUsageLog(addressLog ?? previous?.addressLog, cleanAddressTerm);
+        const baseLog = seedLegacyAddressLog(previous);
+        if (remove && !restore) {
+            return appendUsageEntry(baseLog, {
+                term: '',
+                floor: validFloor(effectiveFloor) ? effectiveFloor : -1,
+                source: normalizedSource,
+                clear: true
+            }, cleanAddressTerm).log;
+        }
+        if (Object.hasOwn(value, 'addressAs')) {
+            if (!value.addressAs) {
+                return appendUsageEntry(baseLog, {
+                    term: '',
+                    floor: validFloor(effectiveFloor) ? effectiveFloor : -1,
+                    source: normalizedSource,
+                    clear: true
+                }, cleanAddressTerm).log;
+            }
+            return appendUsageEntry(baseLog, {
+                term: value.addressAs,
+                floor: validFloor(effectiveFloor) ? effectiveFloor : -1,
+                source: normalizedSource,
+                ...(isManual ? (promote ? { promote: true } : {}) : (!isLorebook ? { rename: true } : {})),
+                ...(originEvent ? { originEvent } : {}),
+                ...(evidence ? { evidence } : {}),
+                ...(value.evidenceFactId ? { evidenceFactId: value.evidenceFactId } : {})
+            }, cleanAddressTerm).log;
+        }
+        return normalizeUsageLog(previous?.addressLog, cleanAddressTerm);
+    };
+
     if (!validFloor(floor)) {
         if (!rows.length) {
             if (remove) return previous ? { changed: true, relation: null } : { changed: false };
             const next = changes(previous, value);
-            if (!filled(next)) return { changed: false };
-            return { changed: true, relation: materialize({ ...previous?.baseline, ...next }, []) };
+            const nextLog = buildDirectAddressLog(-1);
+            const logChanged = JSON.stringify(nextLog) !== JSON.stringify(normalizeUsageLog(previous?.addressLog, cleanAddressTerm));
+            if (!filled(next) && !logChanged) return { changed: false };
+            return { changed: true, relation: materialize({ ...previous?.baseline, ...next }, [], false, nextLog) };
         }
         floor = rows.at(-1).floor;
     }
@@ -425,8 +520,15 @@ export function writeRelation(raw, patch, { floor, source, remove = false, resto
         if (!sameValue(merged, before.keyFactIds)) delta.keyFactIds = merged;
         else delete delta.keyFactIds;
     }
+    const nextLog = buildDirectAddressLog(floor);
+    const logChanged = JSON.stringify(nextLog) !== JSON.stringify(normalizeUsageLog(previous?.addressLog, cleanAddressTerm));
     if (remove && !restore && !meaningful(before)) return { changed: false };
-    if (!remove && !filled(delta)) return { changed: false };
+    if (!remove && !filled(delta)) {
+        if (isManual && Object.hasOwn(value, 'addressAs') && logChanged && previous) {
+            return { changed: true, relation: materialize(previous.baseline, rows, previous.incompleteHistory, nextLog) };
+        }
+        return { changed: false };
+    }
     if (!remove && !isManual) {
         const override = rows.find(r => r.floor === floor && (manual(r) || (isLorebook && r.source === 'story')));
         if (override) {
@@ -446,7 +548,101 @@ export function writeRelation(raw, patch, { floor, source, remove = false, resto
     const revisions = rows.filter(r => r !== sameFloor);
     revisions.push(revision);
     revisions.sort(order);
-    return { changed: true, relation: materialize(previous?.baseline, revisions, previous?.incompleteHistory) };
+    return { changed: true, relation: materialize(previous?.baseline, revisions, previous?.incompleteHistory, nextLog) };
+}
+
+function latestManualAddressFloor(rel) {
+    if (!rel) return null;
+    let best = null;
+    for (const rev of rel.revisions || []) {
+        if (rev.source === 'manual' && rev.next && Object.hasOwn(rev.next, 'addressAs')) {
+            best = best === null ? rev.floor : Math.max(best, rev.floor);
+        }
+    }
+    for (const e of rel.addressLog || []) {
+        if (e.source === 'manual' && e.floor >= 0) {
+            best = best === null ? e.floor : Math.max(best, e.floor);
+        }
+    }
+    return best;
+}
+
+export function recordRelationAddressUsage(raw, rawTerm, {
+    floor, source = 'story', explicit = false, rename = false, promote = false,
+    evidence = '', originEvent = '', evidenceFactId = '', projectBefore = null
+} = {}) {
+    const cleanTerm = cleanAddressTerm(rawTerm);
+    const previous = readRelation(raw);
+    if (!cleanTerm || !validFloor(floor)) {
+        return { changed: false, primaryChanged: false, relation: previous, usage: null };
+    }
+    const normalizedSource = sourceName(source);
+    if (normalizedSource !== 'manual') {
+        const manFloor = latestManualAddressFloor(previous);
+        if (manFloor !== null && floor <= manFloor) {
+            return { changed: false, primaryChanged: false, relation: previous, usage: null };
+        }
+    }
+    const baseLog = seedLegacyAddressLog(previous);
+    const appended = appendUsageEntry(baseLog, {
+        term: cleanTerm,
+        floor,
+        source: normalizedSource,
+        ...(explicit && { explicit: true }),
+        ...(rename && { rename: true }),
+        ...(normalizedSource === 'manual' && promote && { promote: true }),
+        ...(originEvent ? { originEvent } : {}),
+        ...(evidence ? { evidence } : {}),
+        ...(evidenceFactId ? { evidenceFactId } : {})
+    }, cleanAddressTerm);
+    const nextLog = appended.log;
+    const prevLogSig = JSON.stringify(normalizeUsageLog(previous?.addressLog, cleanAddressTerm));
+    const logChanged = JSON.stringify(nextLog) !== prevLogSig;
+
+    const usage = computeAddressUsage(nextLog, {
+        asOfFloor: floor,
+        sanitizeTerm: cleanAddressTerm
+    });
+    const before = previous
+        ? replay(previous.baseline, previous.revisions, floor, projectBefore)
+        : blank();
+
+    if (usage.primary && usage.primary !== before.addressAs) {
+        const res = writeRelation(previous, {
+            addressAs: usage.primary,
+            ...(evidenceFactId ? { evidenceFactId } : {})
+        }, {
+            floor,
+            source: normalizedSource,
+            evidence,
+            originEvent,
+            projectBefore,
+            promote,
+            fromUsageSync: true,
+            addressLog: nextLog
+        });
+        if (res.changed) {
+            return { changed: true, primaryChanged: true, relation: res.relation, usage };
+        }
+    }
+    if (logChanged && previous) {
+        const updated = materialize(previous.baseline, previous.revisions, previous.incompleteHistory, nextLog);
+        return { changed: true, primaryChanged: false, relation: updated, usage };
+    }
+    return { changed: false, primaryChanged: false, relation: previous, usage };
+}
+
+export function removeRelationAddressVariant(raw, rawTerm) {
+    const previous = readRelation(raw);
+    if (!previous || !rawTerm) return { changed: false, relation: previous };
+    const cleanTerm = cleanAddressTerm(rawTerm) || String(rawTerm).trim();
+    if (!cleanTerm || cleanTerm.toLowerCase() === String(previous.addressAs || '').trim().toLowerCase()) {
+        return { changed: false, relation: previous };
+    }
+    const { changed, log } = removeTermFromUsageLog(previous.addressLog, cleanTerm, cleanAddressTerm);
+    if (!changed) return { changed: false, relation: previous };
+    const updated = materialize(previous.baseline, previous.revisions, previous.incompleteHistory, log);
+    return { changed: true, relation: updated };
 }
 
 export function rebaseRelation(raw, keep, shiftAfter = Infinity) {
@@ -454,7 +650,8 @@ export function rebaseRelation(raw, keep, shiftAfter = Infinity) {
     if (!rel) return null;
     const rows = rel.revisions.filter(keep);
     for (const row of rows) if (row.floor > shiftAfter) row.floor--;
-    return materialize(rel.baseline, rows, rel.incompleteHistory);
+    const nextLog = rebaseUsageLog(rel.addressLog, keep, shiftAfter, cleanAddressTerm);
+    return materialize(rel.baseline, rows, rel.incompleteHistory, nextLog);
 }
 
 export function pruneRelationFactIds(raw, factIds) {
@@ -496,7 +693,16 @@ export function pruneRelationFactIds(raw, factIds) {
             rows.push({ ...row, next });
         }
     }
+    let nextLog = rel.addressLog;
+    if (Array.isArray(rel.addressLog) && rel.addressLog.some(e => e?.evidenceFactId && factIds.has(e.evidenceFactId))) {
+        changed = true;
+        nextLog = rel.addressLog.map(e => {
+            if (!e?.evidenceFactId || !factIds.has(e.evidenceFactId)) return e;
+            const { evidenceFactId: _drop, ...rest } = e;
+            return rest;
+        });
+    }
     if (!changed) return raw;
-    return materialize(baseline, rows, rel.incompleteHistory);
+    return materialize(baseline, rows, rel.incompleteHistory, nextLog);
 }
 

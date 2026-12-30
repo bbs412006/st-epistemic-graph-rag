@@ -5704,6 +5704,7 @@
 #eg-memory-panel .egm-address-self-badge {
     display: inline-flex;
     align-items: center;
+    gap: 4px;
     padding: 2px 9px;
     border-radius: 999px;
     font: 600 12px/1.4 var(--egm-sans);
@@ -5712,6 +5713,65 @@
     border: 1px solid color-mix(in srgb, var(--egm-accent) 42%, var(--egm-line, var(--egm-border)));
     max-width: 100%;
     overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-address-freq {
+    font: 500 10.5px/1.2 var(--egm-sans);
+    color: var(--egm-sub);
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--egm-accent) 10%, transparent);
+}
+#eg-memory-panel .egm-address-pair {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+}
+#eg-memory-panel .egm-address-variant-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px dashed color-mix(in srgb, var(--egm-accent) 36%, var(--egm-line, var(--egm-border)));
+    background: color-mix(in srgb, var(--egm-accent) 5%, var(--egm-field, transparent));
+    overflow: hidden;
+    max-width: 100%;
+}
+#eg-memory-panel .egm-address-variant-promote {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--egm-sub);
+    font: 500 11px/1.35 var(--egm-sans);
+    padding: 2px 6px 2px 8px;
+    cursor: pointer;
+    transition: color 0.15s ease, background-color 0.15s ease;
+}
+#eg-memory-panel .egm-address-variant-del {
+    appearance: none;
+    border: 0;
+    border-left: 1px dashed color-mix(in srgb, var(--egm-line, var(--egm-border)) 70%, transparent);
+    background: transparent;
+    color: var(--egm-sub);
+    font: 600 11px/1.2 var(--egm-sans);
+    padding: 2px 6px;
+    cursor: pointer;
+    transition: color 0.15s ease, background-color 0.15s ease;
+}
+@media (hover: hover) {
+    #eg-memory-panel .egm-address-variant-promote:not(:disabled):hover {
+        color: var(--egm-accent);
+        background: color-mix(in srgb, var(--egm-accent) 12%, transparent);
+    }
+    #eg-memory-panel .egm-address-variant-del:not(:disabled):hover {
+        color: var(--egm-danger, #e06c75);
+        background: color-mix(in srgb, var(--egm-danger, #e06c75) 12%, transparent);
+    }
+}
+#eg-memory-panel .egm-address-variant-promote:disabled,
+#eg-memory-panel .egm-address-variant-del:disabled {
+    opacity: 0.55;
+    cursor: default;
 }
 #eg-memory-panel .egm-address-row .egm-story-origin {
     display: contents;

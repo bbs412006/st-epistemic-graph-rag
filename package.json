@@ -1,7 +1,7 @@
 {
   "private": true,
   "type": "module",
-  "version": "3.3.7",
+  "version": "3.3.8",
   "scripts": {
     "test:350": "node --test test/verify_320_350_roadmap.mjs test/verify_320_realworld_stress.mjs test/verify_330_features.mjs test/verify_331_transam_gap_sync.mjs test/verify_332_auto_evolution_and_relations.mjs test/verify_333_root_fix_and_coexist.mjs test/verify_335_persisted_data_explorer.mjs test/verify_335_live_activity_bar.mjs test/verify_336_unified_profiling_and_stages.mjs test/verify_337_address_and_self_title.mjs",
     "test:319": "node --test test/verify_319_*.mjs",

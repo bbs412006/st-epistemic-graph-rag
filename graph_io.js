@@ -412,6 +412,9 @@ function prepareImport(payload, graph, incomingShortIds) {
                 delete actor.relations[from];
             }
         }
+        for (const entry of list(actor?.profile?.selfTitleLog)) {
+            if (entry?.originEvent) entry.originEvent = eventId(entry.originEvent);
+        }
         for (const rel of Object.values(actor?.relations || {})) {
             remapEvidence(rel);
             remapEvidence(rel?.baseline);
@@ -419,6 +422,10 @@ function prepareImport(payload, graph, incomingShortIds) {
                 if (change?.originEvent) change.originEvent = eventId(change.originEvent);
                 remapEvidence(change?.prev);
                 remapEvidence(change?.next);
+            }
+            for (const entry of list(rel?.addressLog)) {
+                if (entry?.originEvent) entry.originEvent = eventId(entry.originEvent);
+                if (entry?.evidenceFactId) entry.evidenceFactId = factId(entry.evidenceFactId);
             }
         }
         for (const ch of list(actor?.chapters)) if (ch?.factIds) ch.factIds = list(ch.factIds).map(factId);
@@ -1028,6 +1035,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             const hasProfile = Boolean(v?.profile && typeof v.profile === 'object' && (
                 PROFILE_FIELDS.some(field=>v.profile[field]) || v.profile.loreSeeded ||
                 (Array.isArray(v.profile.revisions) && v.profile.revisions.length) ||
+                (Array.isArray(v.profile.selfTitleLog) && v.profile.selfTitleLog.length) ||
                 (Array.isArray(v.profile.loreStages) && v.profile.loreStages.length)
             ));
             const hasRelations = Boolean(v?.relations && typeof v.relations === 'object' && Object.keys(v.relations).length > 0);

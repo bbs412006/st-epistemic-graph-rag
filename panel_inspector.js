@@ -91,12 +91,14 @@ export async function writeRelation(from, to, patch, stamp) {
 
 export function inspectNpcAddressForms(npcId, floor = null) {
     if (!npcId || !graph?.npcs?.has(npcId)) {
-        return { selfTitle: '', outgoing: [], incoming: [] };
+        return { selfTitle: '', selfTitleVariants: [], selfTitleUsage: null, outgoing: [], incoming: [] };
     }
     if (typeof listAddressFormsForNpc === 'function') {
         const res = listAddressFormsForNpc(graph, npcId, floor);
         return {
             selfTitle: String(res?.selfTitle || ''),
+            selfTitleVariants: Array.isArray(res?.selfTitleVariants) ? res.selfTitleVariants : [],
+            selfTitleUsage: res?.selfTitleUsage || null,
             outgoing: Array.isArray(res?.outgoing) ? res.outgoing : [],
             incoming: Array.isArray(res?.incoming) ? res.incoming : []
         };
@@ -106,6 +108,8 @@ export function inspectNpcAddressForms(npcId, floor = null) {
         ? (typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(npcId) : graph.npcs.get(npcId)?.profile)
         : (typeof graph.getNpcProfileAtFloor === 'function' ? graph.getNpcProfileAtFloor(npcId, cutoff) : graph.getNpcProfile?.(npcId));
     const selfTitle = String(prof?.selfTitle || '').trim();
+    const selfTitleVariants = Array.isArray(prof?.selfTitleVariants) ? prof.selfTitleVariants.filter(v => v && v !== selfTitle) : [];
+    const selfTitleUsage = prof?.selfTitleUsage || null;
     const activePersonaId = cutoff == null
         ? graph.activePersonaId
         : (typeof graph.personaIdAtFloor === 'function' ? graph.personaIdAtFloor(cutoff) : graph.activePersonaId);
@@ -113,7 +117,7 @@ export function inspectNpcAddressForms(npcId, floor = null) {
         || (Boolean(graph.npcs.get(id)?.isProtagonist) && Boolean(activePersonaId) && id !== activePersonaId);
     const labelOf = id => graph.npcs.get(id)?.name || id;
     const edgesOf = id => cutoff == null
-        ? (graph.npcs.get(id)?.relations || {})
+        ? (typeof graph.getNpcRelationsAtFloor === 'function' ? graph.getNpcRelationsAtFloor(id, Infinity) : (graph.npcs.get(id)?.relations || {}))
         : (typeof graph.getNpcRelationsAtFloor === 'function' ? graph.getNpcRelationsAtFloor(id, cutoff) : (graph.npcs.get(id)?.relations || {}));
 
     const outgoing = [];
@@ -124,6 +128,8 @@ export function inspectNpcAddressForms(npcId, floor = null) {
             target,
             targetLabel: labelOf(target),
             addressAs,
+            addressVariants: Array.isArray(rel?.addressVariants) ? rel.addressVariants.filter(v => v && v !== addressAs) : [],
+            ...(rel?.addressUsage ? { addressUsage: rel.addressUsage } : {}),
             kind: rel.kind || '',
             stance: rel.stance || '',
             updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
@@ -139,12 +145,14 @@ export function inspectNpcAddressForms(npcId, floor = null) {
             from: fromId,
             fromLabel: labelOf(fromId),
             addressAs,
+            addressVariants: Array.isArray(rel?.addressVariants) ? rel.addressVariants.filter(v => v && v !== addressAs) : [],
+            ...(rel?.addressUsage ? { addressUsage: rel.addressUsage } : {}),
             kind: rel.kind || '',
             stance: rel.stance || '',
             updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
         });
     }
-    return { selfTitle, outgoing, incoming };
+    return { selfTitle, selfTitleVariants, selfTitleUsage, outgoing, incoming };
 }
 
 export function buildInspectorState(legacyVectorCount) {

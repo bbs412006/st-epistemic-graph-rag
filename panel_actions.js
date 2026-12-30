@@ -930,6 +930,73 @@ export const wandActions = {
     async deleteNpcRelation(fromNpc, targetName, stamp = null) {
         return writeRelation(fromNpc,targetName,null,stamp);
     },
+    async promoteAddressVariant({ kind = '', npcId = '', from = '', target = '', term = '', stamp = null } = {}) {
+        const ctx = getContext(), chatId = ctx?.chatId;
+        const cleanTerm = String(term || '').trim();
+        if (!cleanTerm || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        bindCurrentPersona(ctx);
+        const expected = stamp ?? relationStamp(ctx);
+        return enqueueGraphWrite(chatId, async () => {
+            const live = getContext();
+            bindCurrentPersona(live);
+            if (archiveState.backfillJob || expected !== relationStamp(live)) return false;
+            const floor = Math.max(0, (live.chat?.length || 0) - 1);
+            const label = id => graph.npcs.get(id)?.name || id;
+            if (kind === 'selfTitle') {
+                if (!npcId || !graph.npcs.has(npcId)) return false;
+                const res = graph.updateNpcProfile(npcId, { selfTitle: cleanTerm }, {
+                    floor, source: 'manual', recordRevision: true, promote: true, allowAbilities: false
+                });
+                if (!res?.changed) return false;
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'profile',
+                    title: `称呼设定 · ${label(npcId)}`,
+                    summary: `已将「${cleanTerm}」设为最近常用自称`
+                });
+                uiHooks.updateStatus();
+                return true;
+            }
+            if (kind === 'relation') {
+                if (!from || !target || !graph.npcs.has(from)) return false;
+                const res = graph.updateNpcRelation(from, target, { addressAs: cleanTerm }, {
+                    floor, source: 'manual', recordRevision: true, promote: true
+                });
+                if (!res?.changed) return false;
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'relation',
+                    title: `称呼设定 · ${label(from)} → ${label(res.target || target)}`,
+                    summary: `已将「${cleanTerm}」设为最近常用称呼`
+                });
+                uiHooks.updateStatus();
+                return true;
+            }
+            return false;
+        });
+    },
+    async removeAddressVariant({ kind = '', npcId = '', from = '', target = '', term = '', stamp = null } = {}) {
+        const ctx = getContext(), chatId = ctx?.chatId;
+        const cleanTerm = String(term || '').trim();
+        if (!cleanTerm || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) return false;
+        bindCurrentPersona(ctx);
+        const expected = stamp ?? relationStamp(ctx);
+        return enqueueGraphWrite(chatId, async () => {
+            const live = getContext();
+            bindCurrentPersona(live);
+            if (archiveState.backfillJob || expected !== relationStamp(live)) return false;
+            let ok = false;
+            if (kind === 'selfTitle' && npcId) {
+                ok = Boolean(graph.removeSelfTitleVariant?.(npcId, cleanTerm)?.changed);
+            } else if (kind === 'relation' && from && target) {
+                ok = Boolean(graph.removeAddressVariant?.(from, target, cleanTerm)?.changed);
+            }
+            if (!ok) return false;
+            await persistCurrentGraph(chatId);
+            uiHooks.updateStatus();
+            return true;
+        });
+    },
     commitmentStamp() { return relationStamp(getContext()); },
     listCommitments(opts = {}) {
         return typeof graph.listCommitments === 'function' ? graph.listCommitments(opts) : [];

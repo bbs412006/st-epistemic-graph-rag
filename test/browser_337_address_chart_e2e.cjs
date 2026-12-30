@@ -243,7 +243,7 @@ async function runViewport(browser, width, theme) {
         assert.match(linkageText, /互称演变/, `${tag}: linkage card must render 互称演变`);
         assert.match(linkageText, /沈王爷.*阿星.*星兄/, `${tag}: 互称演变 trail must show 沈王爷 -> 阿星 -> 星兄`);
 
-        // Edge <title> / aria-label & addressAs-only SVG callout on 沈星 -> 苏晚 (`称晚儿`)
+        // Edge <title> / aria-label preserve 称「晚儿」, while inline straight-line label prioritizes relation kind without addressAs
         const arcShenSu = graphBox.locator('.egm-rc-arc[data-from="沈星"][data-to="苏晚"]');
         await arcShenSu.waitFor({ state: 'visible' });
         const arcLabel = await arcShenSu.getAttribute('aria-label');
@@ -251,12 +251,15 @@ async function runViewport(browser, width, theme) {
         assert.match(arcLabel || '', /称「晚儿」/, `${tag}: edge aria-label must include 称「晚儿」`);
         assert.match(arcTitle || '', /称「晚儿」/, `${tag}: edge <title> must include 称「晚儿」`);
 
-        // Select 苏晚 node to light up 沈星 -> 苏晚 and verify addressAs-only SVG callout `称晚儿`
+        // 沈星 -> 林舟 has kind 心腹 + addressAs 阿舟: straight line displays 心腹 (relation kind only, never addressAs)
+        const arcShenLin = graphBox.locator('.egm-rc-arc[data-from="沈星"][data-to="林舟"]');
+        assert.equal(await arcShenLin.locator('.egm-rc-callout').textContent(), '心腹', `${tag}: straight-line label must prioritize relation kind without addressAs`);
+
+        // Select 苏晚 node: addressAs-only neutral edge does not put addressAs on the line itself, while side panel shows 称「晚儿」
         await graphBox.locator('.egm-rc-node[data-id="苏晚"]').click();
         await page.waitForTimeout(80);
-        const calloutShenSu = arcShenSu.locator('.egm-rc-callout');
-        await calloutShenSu.waitFor({ state: 'visible' });
-        assert.equal(await calloutShenSu.textContent(), '称晚儿', `${tag}: addressAs-only edge must display 称晚儿 SVG callout`);
+        assert.equal(await arcShenSu.locator('.egm-rc-callout').count(), 0, `${tag}: addressAs-only neutral edge must not render addressAs on the straight line`);
+        assert.equal(await graphBox.locator('.egm-rc-record[data-from="沈星"][data-to="苏晚"] .egm-rc-addr').textContent(), '称「晚儿」', `${tag}: inspector card still displays 称「晚儿」`);
         await checkNoOverflow(page, `${tag}/relation-chart-live`);
 
         // Focus 沈星 again, then open history bar & move asOf floor slider to floor 1 -> replays earlier selfTitle 自称「本王」!
@@ -303,6 +306,61 @@ async function runViewport(browser, width, theme) {
         assert.ok(searchText.includes('沈星'), `${tag}: data explorer search by selfTitle 朕 must match 沈星`);
         assert.ok(!searchText.includes('药堂医女'), `${tag}: data explorer search by 朕 must filter out 苏晚`);
         await checkNoOverflow(page, `${tag}/data-tab-actors`);
+
+        // 5.5. Recent habitual + occasional variants UI: 本小王 selfTitle variant & 沈姑娘 incoming variant
+        await page.evaluate(() => {
+            const { g, ui } = window.story;
+            const protagId = g.activePersonaId;
+            // Record casual variant usage at later floor (manual 朕 & 星兄 remain primary; 本小王 & 沈姑娘 become 偶用)
+            g.recordSelfTitleUsage('沈星', '本小王', { floor: 5, source: 'story' });
+            g.recordAddressUsage(protagId, '沈星', '沈姑娘', { floor: 5, source: 'story' });
+            g.recordAddressUsage('沈星', protagId, '林公子', { floor: 5, source: 'story' });
+            ui.updateStatus?.();
+        });
+        await panel.locator('.egm-tab[data-tab="memories"]').click();
+        await page.waitForTimeout(80);
+        await panel.locator('[data-action="selectNpc"][data-npc-id="沈星"]').click();
+        await page.waitForTimeout(80);
+
+        const selfVarBtn = addressBox.locator('[data-action="promoteAddressVariant"][data-kind="selfTitle"][data-term="本小王"]');
+        await selfVarBtn.waitFor({ state: 'visible' });
+        assert.equal((await selfVarBtn.textContent()).trim(), '偶用「本小王」', `${tag}: selfTitle occasional variant pill must render`);
+        const inVarBtn = addressBox.locator('[data-action="promoteAddressVariant"][data-kind="relation"][data-term="沈姑娘"]');
+        await inVarBtn.waitFor({ state: 'visible' });
+        assert.equal((await inVarBtn.textContent()).trim(), '偶用「沈姑娘」', `${tag}: incoming occasional variant pill must render`);
+        await checkNoOverflow(page, `${tag}/profile-variants`);
+
+        // Promote 本小王 -> becomes primary, 朕 becomes 偶用「朕」; then remove 偶用「朕」
+        await selfVarBtn.click();
+        await page.waitForTimeout(90);
+        assert.match((await addressBox.locator('.egm-address-self-badge').textContent()) || '', /自称「本小王」/, `${tag}: promoting variant must update primary to 本小王`);
+        const oldSelfVarDel = addressBox.locator('[data-action="removeAddressVariant"][data-kind="selfTitle"][data-term="朕"]');
+        await oldSelfVarDel.waitFor({ state: 'visible' });
+        await oldSelfVarDel.click();
+        await page.waitForTimeout(90);
+        assert.equal(await addressBox.locator('[data-action="promoteAddressVariant"][data-kind="selfTitle"][data-term="朕"]').count(), 0, `${tag}: removing occasional variant must clear pill`);
+
+        // Relation Chart shows 偶用「沈姑娘」 & 偶用「林公子」
+        await addressBox.locator('[data-action="openRoleChart"][data-focus-id="沈星"]').click();
+        await graphBox.waitFor({ state: 'visible' });
+        await page.waitForTimeout(90);
+        const recLinShenVar = graphBox.locator('.egm-rc-record[data-from="林舟"][data-to="沈星"] .egm-rc-variant-tag');
+        await recLinShenVar.waitFor({ state: 'visible' });
+        assert.equal((await recLinShenVar.textContent()).trim(), '偶用「沈姑娘」', `${tag}: relation chart record must show incoming occasional variant`);
+        const arcLinShenTitle = await graphBox.locator('.egm-rc-arc[data-from="林舟"][data-to="沈星"] title').textContent();
+        assert.match(arcLinShenTitle || '', /偶用「沈姑娘」/, `${tag}: relation chart SVG title must include occasional variant`);
+        await checkNoOverflow(page, `${tag}/relation-chart-variants`);
+
+        // Data Explorer searches and renders occasional variants
+        await panel.locator('.egm-tab[data-tab="data"]').click();
+        await page.waitForTimeout(80);
+        await panel.locator('[data-action="setDataSection"][data-data-section="actors"]').first().click();
+        await page.waitForTimeout(60);
+        await panel.locator('[data-data="search"]').fill('沈姑娘');
+        await page.waitForTimeout(60);
+        const varDataText = await dataBody.innerText();
+        assert.ok(varDataText.includes('林舟') && varDataText.includes('沈姑娘'), `${tag}: data explorer search by occasional variant 沈姑娘 must match`);
+        await checkNoOverflow(page, `${tag}/data-tab-variants`);
 
         // 6. Zero XSS & zero console/page errors
         assert.equal(await page.evaluate(() => window.__xssTriggered), 0, `${tag}: XSS triggered`);

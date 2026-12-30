@@ -1121,8 +1121,9 @@ function roleRelationsHtml(inspector, from, relations, locked) {
         if (Number.isInteger(r.updatedAtMsg)) metaParts.push(`第 ${r.updatedAtMsg} 楼`);
         const polText = r.polarity && r.polarity !== 'neutral' && typeof relationPolarityLabel === 'function'
             ? relationPolarityLabel(r.polarity) : '';
+        const addrVars = Array.isArray(r.addressVariants) ? r.addressVariants.filter(v => v && v !== r.addressAs) : [];
         return `<div class="egm-rel-row"${r.polarity ? ` data-polarity="${escapeHtml(r.polarity)}"` : ''}>
-        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.addressAs ? ` · <span class="egm-badge egm-rc-addr">称「${escapeHtml(r.addressAs)}」</span>` : ''}${r.kind ? ` · <span class="egm-badge">${escapeHtml(r.kind)}</span>` : ''}${polText ? ` · <span class="egm-badge egm-rel-pol">${escapeHtml(polText)}</span>` : ''}${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
+        <span><strong>${label(from)} → ${r.targetLabel ? escapeHtml(r.targetLabel) : label(r.target)}</strong>${r.addressAs ? ` · <span class="egm-badge egm-rc-addr" title="最近常用称呼">称「${escapeHtml(r.addressAs)}」${addrVars.length ? `<small>（偶用：${escapeHtml(addrVars.join('、'))}）</small>` : ''}</span>` : ''}${r.kind ? ` · <span class="egm-badge">${escapeHtml(r.kind)}</span>` : ''}${polText ? ` · <span class="egm-badge egm-rel-pol">${escapeHtml(polText)}</span>` : ''}${r.stance ? ` · <span class="egm-badge">${escapeHtml(r.stance)}</span>` : ''}
             ${r.trust ? ` · 信任 ${escapeHtml(r.trust)}` : ''}${r.note ? `<span class="egm-rel-note">${escapeHtml(r.note)}</span>` : ''}
             ${metaParts.length ? `<small>${escapeHtml(metaParts.join(' · '))}</small>` : ''}</span>
         <button type="button" class="menu_button egm-btn-sm" data-action="editRelation" data-from="${escapeHtml(from)}" data-target="${escapeHtml(r.target)}" ${locked ? 'disabled' : ''}>编辑</button>
@@ -3384,6 +3385,11 @@ function renderProfileShowcase(card, editor) {
     const selfTitleVal = String(selfTitleSlot?.value || '').trim();
     const selfTitleBadge = selfTitleVal ? originBadge(selfTitleSlot, 'selfTitle', 'selfTitle', selfTitleVal) : '';
     const addrForms = editor.addressForms || null;
+    const rawSelfVariants = Array.isArray(addrForms?.selfTitleVariants)
+        ? addrForms.selfTitleVariants
+        : (Array.isArray(selfTitleSlot?.variants) ? selfTitleSlot.variants : (Array.isArray(prof.selfTitleVariants) ? prof.selfTitleVariants : []));
+    const selfTitleVariants = rawSelfVariants.map(v => String(v || '').trim()).filter(v => v && v !== selfTitleVal);
+    const selfTitleCount = Number(addrForms?.selfTitleUsage?.primaryCount || selfTitleSlot?.usage?.primaryCount || 0);
     const outgoingAddrs = Array.isArray(addrForms?.outgoing)
         ? addrForms.outgoing.filter(r => r?.target && String(r?.addressAs || '').trim())
         : [];
@@ -3426,12 +3432,23 @@ function renderProfileShowcase(card, editor) {
 
     const lockedAttr = editor.relationsLocked ? ' disabled' : '';
     const focusNpcId = editor.npcId || '';
+    const renderVariantPills = (variants, attrs, labelPrefix) => (Array.isArray(variants) ? variants : [])
+        .map(v => String(v || '').trim())
+        .filter(Boolean)
+        .map(v => `<span class="egm-address-variant-pill">
+            <button type="button" class="egm-address-variant-promote" data-action="promoteAddressVariant" ${attrs} data-term="${escapeHtml(v)}" title="将「${escapeHtml(v)}」设为最近常用${escapeHtml(labelPrefix)}"${lockedAttr}>偶用「${escapeHtml(v)}」</button>
+            <button type="button" class="egm-address-variant-del" data-action="removeAddressVariant" ${attrs} data-term="${escapeHtml(v)}" aria-label="移除偶用「${escapeHtml(v)}」" title="移除偶用「${escapeHtml(v)}」"${lockedAttr}>×</button>
+          </span>`)
+        .join('');
     const addressRows = [];
     if (selfTitleVal) {
+        const selfFreq = selfTitleCount >= 2 ? `<span class="egm-address-freq" title="近期使用次数">常用·${selfTitleCount}次</span>` : (selfTitleVariants.length ? '<span class="egm-address-freq" title="按近期频次自动判定">最近常用</span>' : '');
+        const selfVarHtml = renderVariantPills(selfTitleVariants, `data-kind="selfTitle" data-npc-id="${escapeHtml(focusNpcId)}"`, '自称');
         addressRows.push(`<div class="egm-address-row is-self">
           <span class="egm-sheet-key">自称</span>
           <div class="egm-address-chips">
-            <span class="egm-address-self-badge">自称「${escapeHtml(selfTitleVal)}」</span>
+            <span class="egm-address-self-badge" title="最近常用自我称谓">自称「${escapeHtml(selfTitleVal)}」${selfFreq}</span>
+            ${selfVarHtml}
             ${selfTitleBadge}
           </div>
         </div>`);
@@ -3442,8 +3459,12 @@ function renderProfileShowcase(card, editor) {
           <div class="egm-address-chips">${incomingAddrs.map(r => {
             const fromLabel = String(r.fromLabel || r.from || '').trim();
             const addr = String(r.addressAs || '').trim();
-            const tip = `点击编辑「${fromLabel}」对当前角色的称呼与单向关系`;
-            return `<button type="button" class="egm-address-chip is-incoming" data-action="editRelation" data-from="${escapeHtml(r.from)}" data-target="${escapeHtml(focusNpcId)}" title="${escapeHtml(tip)}"${lockedAttr}>${escapeHtml(fromLabel)} 称「${escapeHtml(addr)}」</button>`;
+            const vars = Array.isArray(r.addressVariants) ? r.addressVariants.filter(v => v && v !== addr) : [];
+            const cnt = Number(r.addressUsage?.primaryCount || 0);
+            const tip = `点击编辑「${fromLabel}」对当前角色的称呼与单向关系${cnt >= 2 ? `（最近常用 · ${cnt}次）` : ''}`;
+            const varHtml = renderVariantPills(vars, `data-kind="relation" data-from="${escapeHtml(r.from)}" data-target="${escapeHtml(focusNpcId)}"`, '称呼');
+            const chip = `<button type="button" class="egm-address-chip is-incoming" data-action="editRelation" data-from="${escapeHtml(r.from)}" data-target="${escapeHtml(focusNpcId)}" title="${escapeHtml(tip)}"${lockedAttr}>${escapeHtml(fromLabel)} 称「${escapeHtml(addr)}」</button>`;
+            return varHtml ? `<span class="egm-address-pair">${chip}${varHtml}</span>` : chip;
         }).join('')}</div>
         </div>`);
     }
@@ -3453,8 +3474,12 @@ function renderProfileShowcase(card, editor) {
           <div class="egm-address-chips">${outgoingAddrs.map(r => {
             const targetLabel = String(r.targetLabel || r.target || '').trim();
             const addr = String(r.addressAs || '').trim();
-            const tip = `点击编辑当前角色对「${targetLabel}」的称呼与单向关系`;
-            return `<button type="button" class="egm-address-chip is-outgoing" data-action="editRelation" data-from="${escapeHtml(focusNpcId)}" data-target="${escapeHtml(r.target)}" title="${escapeHtml(tip)}"${lockedAttr}>称 ${escapeHtml(targetLabel)}「${escapeHtml(addr)}」</button>`;
+            const vars = Array.isArray(r.addressVariants) ? r.addressVariants.filter(v => v && v !== addr) : [];
+            const cnt = Number(r.addressUsage?.primaryCount || 0);
+            const tip = `点击编辑当前角色对「${targetLabel}」的称呼与单向关系${cnt >= 2 ? `（最近常用 · ${cnt}次）` : ''}`;
+            const varHtml = renderVariantPills(vars, `data-kind="relation" data-from="${escapeHtml(focusNpcId)}" data-target="${escapeHtml(r.target)}"`, '称呼');
+            const chip = `<button type="button" class="egm-address-chip is-outgoing" data-action="editRelation" data-from="${escapeHtml(focusNpcId)}" data-target="${escapeHtml(r.target)}" title="${escapeHtml(tip)}"${lockedAttr}>称 ${escapeHtml(targetLabel)}「${escapeHtml(addr)}」</button>`;
+            return varHtml ? `<span class="egm-address-pair">${chip}${varHtml}</span>` : chip;
         }).join('')}</div>
         </div>`);
     }
@@ -5291,6 +5316,31 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         }
         return ACTION_HANDLED;
     }
+    if (action === 'promoteAddressVariant' || action === 'removeAddressVariant') {
+        const { kind, npcId, from, target, term } = button.dataset;
+        if (!term || button.disabled) return ACTION_HANDLED;
+        const chatId = roleChat;
+        const fn = action === 'promoteAddressVariant' ? actions.promoteAddressVariant : actions.removeAddressVariant;
+        if (typeof fn !== 'function') return ACTION_HANDLED;
+        button.disabled = true;
+        try {
+            const saved = await fn({ kind, npcId, from, target, term });
+            if (chatId !== roleChat) return ACTION_HANDLED;
+            if (!saved) {
+                setNotice(action === 'promoteAddressVariant' ? '未能切换为常用称呼，请稍后重试。' : '未能移除该偶用变体。', 'warn');
+                return ACTION_HANDLED;
+            }
+            roleDetails.clear();
+            const nextState = actions.getState();
+            renderWorkbench(nextState);
+            setNotice(action === 'promoteAddressVariant' ? `已将「${term}」设为最近常用。` : `已移除偶用变体「${term}」。`, 'ok');
+        } catch (err) {
+            setNotice(`操作失败: ${err?.message || err}`, 'error');
+        } finally {
+            button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
     if (action === 'saveNpcRelation' || action === 'deleteNpcRelation') {
         await submitRelation(action === 'deleteNpcRelation');
         return ACTION_HANDLED;
@@ -6934,6 +6984,7 @@ const PANEL_ACTION_GROUPS = [
         'toggleAddNpc', 'toggleAddFact', 'toggleProfileEdit', 'cancelProfileEdit', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
         'toggleRevealLoreStage', 'setNpcLoreStage',
         'selectPersona', 'editRelation', 'addRelation', 'saveNpcRelation', 'deleteNpcRelation',
+        'promoteAddressVariant', 'removeAddressVariant',
         'cancelRelation', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
         'resolveCommitment', 'consolidateNpcChapters', 'deleteNpcChapter', 'addManualFact',
         'memoryPage', 'editFact', 'cancelEditFact', 'collapseEditFact', 'saveEditFact',
@@ -8223,7 +8274,7 @@ function renderDataAllSection(snap, q) {
 function renderDataActorsSection(snap, q) {
     const a = snap.actors || {};
     const selfTitleOf = n => String(n?.selfTitle || n?.profilePairs?.find(p => p.key === 'selfTitle')?.value || '').trim();
-    const npcs = (a.npcs || []).filter(n => dataMatchQuery(q, n.name, n.id, selfTitleOf(n), n.aliases, n.abilities, n.profilePairs.map(p => p.value), n.relations.map(r => `${r.targetName} ${r.kind} ${r.addressAs}`)));
+    const npcs = (a.npcs || []).filter(n => dataMatchQuery(q, n.name, n.id, selfTitleOf(n), n.selfTitleVariants, n.aliases, n.abilities, n.profilePairs.map(p => p.value), n.relations.map(r => `${r.targetName} ${r.kind} ${r.addressAs} ${(r.addressVariants || []).join(' ')}`)));
     const personaHtml = a.personas?.length ? `<section class="egm-settings-card egm-data-section">
       <div class="egm-data-sec-head">
         <h4>${egIcon('star')}主角身份记录（${a.personas.length}）</h4>
@@ -8237,13 +8288,14 @@ function renderDataActorsSection(snap, q) {
 
     const npcCards = npcs.length ? `<div class="egm-data-card-grid">${npcs.map(n => {
         const selfTitle = selfTitleOf(n);
+        const selfVars = Array.isArray(n.selfTitleVariants) ? n.selfTitleVariants.filter(v => v && v !== selfTitle) : [];
         const visiblePairs = (n.profilePairs || []).filter(p => p.key !== 'selfTitle');
         return `
       <article class="egm-data-item-card">
         <div class="egm-data-item-head">
           <div class="egm-data-item-title">
             <strong>${escapeHtml(n.name)}</strong>
-            ${selfTitle ? `<span class="egm-ta-pill egm-data-self-title">自称「${escapeHtml(selfTitle)}」</span>` : ''}
+            ${selfTitle ? `<span class="egm-ta-pill egm-data-self-title">自称「${escapeHtml(selfTitle)}」${selfVars.length ? `（偶用「${escapeHtml(selfVars.join('」「'))}」）` : ''}</span>` : ''}
             ${n.isProtagonist ? '<span class="egm-ta-pill is-accent">主角</span>' : ''}
             ${n.archived ? '<span class="egm-ta-pill">已归档</span>' : '<span class="egm-ta-pill is-ok">活跃</span>'}
           </div>
@@ -8259,7 +8311,10 @@ function renderDataActorsSection(snap, q) {
         ${n.aliases.length ? `<div class="egm-data-kv"><span>别名</span><div>${escapeHtml(n.aliases.join('、'))}</div></div>` : ''}
         ${n.abilities.length ? `<div class="egm-data-kv"><span>能力</span><div>${escapeHtml(n.abilities.join('、'))}</div></div>` : ''}
         ${visiblePairs.length ? `<div class="egm-data-kv-grid">${visiblePairs.slice(0, 8).map(p => `<div class="egm-data-kv-chip"><span>${escapeHtml(p.label)}</span><strong>${escapeHtml(p.value)}</strong></div>`).join('')}</div>` : ''}
-        ${n.relations.length ? `<div class="egm-data-rel-list">${n.relations.slice(0, 6).map(r => `<span class="egm-ta-pill">${escapeHtml(`→ ${r.targetName}`)}${r.addressAs ? ` 称「${escapeHtml(r.addressAs)}」` : ''}${r.kind ? ` · ${escapeHtml(r.kind)}` : ''}${r.stance ? `(${escapeHtml(r.stance)})` : ''}</span>`).join('')}</div>` : ''}
+        ${n.relations.length ? `<div class="egm-data-rel-list">${n.relations.slice(0, 6).map(r => {
+            const rv = Array.isArray(r.addressVariants) ? r.addressVariants.filter(v => v && v !== r.addressAs) : [];
+            return `<span class="egm-ta-pill">${escapeHtml(`→ ${r.targetName}`)}${r.addressAs ? ` 称「${escapeHtml(r.addressAs)}」${rv.length ? `（偶用「${escapeHtml(rv.join('」「'))}」）` : ''}` : ''}${r.kind ? ` · ${escapeHtml(r.kind)}` : ''}${r.stance ? `(${escapeHtml(r.stance)})` : ''}</span>`;
+        }).join('')}</div>` : ''}
       </article>`;
     }).join('')}</div>` : '<div class="egm-empty">暂无匹配的角色档案记录。</div>';
 

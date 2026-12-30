@@ -3,6 +3,7 @@
 import { effectiveProfileProjection } from './character_sheet.js';
 import { identityLinks, isDisguise } from './character_identity.js';
 import { atLabelBoundary, containsLabel } from './recall_paths.js';
+import { formatAddressWithVariants } from './address_usage.js';
 
 const direct = type => type === 'ACTOR' || type === 'WITNESS';
 const reunion = /好久不见|久别|重逢|再次相见|多年未见|上(?:一)?次(?:见面|碰面|分别|相见|告别)|临别时|分别(?:时|那天)|再会时/u;
@@ -77,12 +78,15 @@ export function profileForSpeaker(graph, npc, floor) {
         }
         return text;
     };
-    const { selfTitle, appearance, outfit } = effectiveProfileProjection(graph, npc, floor);
+    const { selfTitle, selfTitleVariants, appearance, outfit } = effectiveProfileProjection(graph, npc, floor);
     const safeTitle = safeLook(selfTitle);
+    const safeVariants = Array.isArray(selfTitleVariants)
+        ? selfTitleVariants.map(safeLook).filter(v => v && v !== safeTitle)
+        : [];
     const look = safeLook(appearance);
     const worn = safeLook(outfit);
     const parts = [];
-    if (safeTitle) parts.push(`自称「${safeTitle}」`);
+    if (safeTitle) parts.push(`自称${formatAddressWithVariants(safeTitle, safeVariants)}`);
     if (look && worn && look !== worn) {
         parts.push('固有外貌：' + look, '当前穿戴：' + worn);
     } else if (look) {

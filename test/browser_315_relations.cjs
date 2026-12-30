@@ -81,13 +81,42 @@ async function verify(browser, width) {
         await root.locator('[data-action="showRelations"]').click();
         await graphBox.locator('.egm-rc-record[data-from="洛玉衡"][data-to="萧既白"]').waitFor({ state: 'visible' });
 
-        // Verify kind badge, polarity attribute, 4-char callout, and pair linkage card
+        // Verify kind badge, polarity attribute, straight line, kind-first inline label, surname seals, and pair linkage card
         const recLuoXiao = graphBox.locator('.egm-rc-record[data-from="洛玉衡"][data-to="萧既白"]');
         assert.equal(await recLuoXiao.getAttribute('data-polarity'), 'tense');
         assert.equal(await recLuoXiao.locator('.egm-rc-kind').textContent(), '旧主');
         const arcLuoXiao = graphBox.locator('.egm-rc-arc[data-from="洛玉衡"][data-to="萧既白"]');
         assert.equal(await arcLuoXiao.getAttribute('data-polarity'), 'tense');
-        assert.equal(await arcLuoXiao.locator('.egm-rc-callout').textContent(), '口硬心软');
+        assert.match(await arcLuoXiao.locator('.egm-rc-wire').getAttribute('d') || '', /^M-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?L-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/, 'edge wire must be a pure straight line');
+        assert.equal(await arcLuoXiao.locator('.egm-rc-callout').textContent(), '旧主', 'inline line label prioritizes kind');
+        assert.equal(await graphBox.locator('.egm-rc-node[data-id="萧既白"] .egm-rc-surname').textContent(), '萧');
+        assert.equal(await graphBox.locator('.egm-rc-node[data-id="洛玉衡"] .egm-rc-surname').textContent(), '洛');
+        assert.equal(await graphBox.locator('.egm-rc-node[data-id="血玲珑"] .egm-rc-surname').textContent(), '血');
+
+        // Verify collapsible 9-polarity legend (collapsed by default) + polarity filter
+        const legendPanel = graphBox.locator('.egm-rc-legend-panel');
+        assert.equal(await legendPanel.isHidden(), true, 'polarity legend must be collapsed by default');
+        await graphBox.locator('[data-rc="legend"]').click();
+        await legendPanel.waitFor({ state: 'visible' });
+        assert.equal(await legendPanel.locator('[data-rc="polarity-filter"]').count(), 9, 'all 9 polarity chips render when expanded');
+        await legendPanel.locator('[data-rc="polarity-filter"][data-polarity="hostile"]').click();
+        assert.equal(await graphBox.locator('.egm-rc-arc[data-from="血玲珑"][data-to="洛玉衡"]').evaluate(el => el.classList.contains('is-pol-match')), true);
+        assert.equal(await arcLuoXiao.evaluate(el => el.classList.contains('is-pol-dim')), true);
+        // Collapse legend while filter stays active -> active badge stays visible & clearable
+        await graphBox.locator('[data-rc="legend"]').click();
+        assert.equal(await legendPanel.isHidden(), true);
+        await graphBox.locator('.egm-rc-active-pol').waitFor({ state: 'visible' });
+        await graphBox.locator('.egm-rc-active-pol [data-rc="polarity-clear"]').click();
+        assert.equal(await arcLuoXiao.evaluate(el => el.classList.contains('is-pol-dim')), false);
+
+        // Verify zoom controls (+ / readout / reset) transform the SVG viewport cleanly
+        assert.equal((await graphBox.locator('[data-rc="zoom-reset"]').textContent()).trim(), '100%');
+        await graphBox.locator('[data-rc="zoom-in"]').click();
+        assert.equal((await graphBox.locator('[data-rc="zoom-reset"]').textContent()).trim(), '122%');
+        assert.match(await graphBox.locator('.egm-rc-viewport').getAttribute('transform') || '', /scale\(1\.22/);
+        await graphBox.locator('[data-rc="zoom-fit"]').click();
+        assert.equal((await graphBox.locator('[data-rc="zoom-reset"]').textContent()).trim(), '100%');
+        assert.equal(await graphBox.locator('.egm-rc-viewport').getAttribute('transform'), null);
 
         const linkage = graphBox.locator('.egm-rc-linkage');
         await linkage.waitFor({ state: 'visible' });
@@ -142,7 +171,7 @@ async function verify(browser, width) {
         assert.equal(await recXiaoLuo.locator('.egm-rc-kind').textContent(), '故人·暗恋');
         assert.equal(await recXiaoLuo.locator('.egm-rc-pol').textContent(), '爱慕亲密');
         assert.match(await recXiaoLuo.innerText(), /暗自回护/);
-        assert.equal(await graphBox.locator('.egm-rc-arc[data-from="萧既白"][data-to="洛玉衡"] .egm-rc-callout').textContent(), '暗自回护');
+        assert.equal(await graphBox.locator('.egm-rc-arc[data-from="萧既白"][data-to="洛玉衡"] .egm-rc-callout').textContent(), '故人·暗恋');
 
         // Also check lorebook source label on 血玲珑 -> 洛玉衡
         await graphBox.locator('.egm-rc-node[data-id="血玲珑"]').click();

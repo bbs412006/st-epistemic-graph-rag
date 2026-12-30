@@ -1,16 +1,20 @@
 /**
  * Read-only projection of the active chat's directed relationships.
  * The host owns edits and history. This module holds only the selection,
- * layout and filter state for the lifetime of the chart's container.
+ * layout, viewport zoom/pan, and filter state for the lifetime of the container.
  */
 import { icon } from './ui_art.js';
-import { marks, glyph, medal, backdrop } from './relation_art.js';
-import { captionY, layout, pageSize, route } from './relation_geometry.js';
-import { inferRelationPolarity, relationPolarityLabel } from './relation_history.js';
+import { marks, medal, backdrop, backdropDefs, extractSurname } from './relation_art.js';
+import { CHART_VIEWBOX, FULL_VIEWBOX, SOLO_VIEWBOX, captionY, layout, pageSize, route, sealRadius } from './relation_geometry.js';
+import { RELATION_POLARITIES, inferRelationPolarity, relationPolarityLabel } from './relation_history.js';
 
 const charts = new WeakMap();
 let chartId = 0;
 const SVG = 'http://www.w3.org/2000/svg';
+const MIN_ZOOM = 0.55;
+const MAX_ZOOM = 2.8;
+const PAN_DRAG_PX = 4;
+
 const esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const button = (action, content, label, attrs = '') =>
@@ -27,11 +31,15 @@ function model(data) {
         const id = String(person.id ?? '');
         if (id && (person.kind !== 'persona' || id === dataCenter)) {
             const selfTitle = typeof person.selfTitle === 'string' ? person.selfTitle.trim() : '';
+            const selfTitleVariants = Array.isArray(person.selfTitleVariants)
+                ? person.selfTitleVariants.map(v => String(v || '').trim()).filter(v => v && v !== selfTitle)
+                : [];
             people.set(id, {
                 id,
                 name: String(person.name || id),
                 pending: person.kind === 'unresolved',
-                ...(selfTitle ? { selfTitle } : {})
+                ...(selfTitle ? { selfTitle } : {}),
+                ...(selfTitleVariants.length ? { selfTitleVariants } : {})
             });
         }
     }
@@ -115,18 +123,27 @@ function model(data) {
 }
 
 // Keep the full spelling in the accessible title, lookup and inspector.
-// Only the short caption below a medallion has a fixed width.
+// Only the short caption below a seal has a fixed width.
 const segments = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
 function shortName(name, max=4) {
     let value='', previous='', width=0;
     for (const part of segments ? segments.segment(name) : name) {
         const ch=part.segment ?? part;
-        width += /^[a-z0-9 .'-]$/i.test(ch) ? .62 : 1;
+        width += /^[a-z0-9 .·'/-]$/i.test(ch) ? .62 : 1;
         if (width>max) return previous+'…';
         previous=value;
         value+=ch;
     }
     return value;
+}
+
+function measureLabelWidth(text) {
+    let units = 0;
+    for (const part of segments ? segments.segment(text) : text) {
+        const ch = part.segment ?? part;
+        units += /^[a-z0-9 .·'/-]$/i.test(ch) ? 0.62 : 1;
+    }
+    return Math.max(40, Math.round(units * 13 + 16));
 }
 
 // Resolve shared prefixes once per graph so names stay stable across pages.
@@ -163,69 +180,87 @@ function chartCaptions(group, name) {
     return captions;
 }
 
+// Inline text on straight lines prioritizes relationship kind (never addressAs),
+// falling back to stance and then non-neutral polarity short label.
+function edgeInlineLabel(r, polarity) {
+    if (!r) return '';
+    const kind = String(r.kind || '').trim();
+    if (kind) return shortName(kind, 5);
+    const stance = String(r.stance || '').trim();
+    if (stance) return shortName(stance, 5);
+    if (polarity && polarity !== 'neutral') return relationPolarityLabel(polarity, { short: true });
+    return '';
+}
+
 function node(uid, m, id, point, mark, selected, indirect) {
-    const center = id===m.center, r=center?23:16.5, y=captionY(point,center);
-    const name=m.name(id), label=esc(name+(indirect?'，间接关系':''));
-    const caption=m.captions.get(id);
-    return `<g class="egm-rc-node${center?' is-center':''}${selected?' is-lit':''}${indirect?' is-indirect':''}"
+    const center = id === m.center;
+    const r = sealRadius(center);
+    const size = r * 2;
+    const rx = center ? 9 : 7.5;
+    const y = captionY(point, center);
+    const name = m.name(id);
+    const label = esc(name + (indirect ? '，间接关系' : ''));
+    const caption = m.captions.get(id);
+    const surname = extractSurname(name);
+    const compound = Array.from(surname).length > 1;
+    return `<g class="egm-rc-node${center ? ' is-center' : ''}${selected ? ' is-lit' : ''}${indirect ? ' is-indirect' : ''}"
             data-star="${mark}" data-rc="person" ${personAttrs(id)} role="button" aria-pressed="${selected}" aria-label="${label}" tabindex="0">
         <title>${label}</title>
-        <circle r="${r+7}" fill="transparent"/><rect x="-25" y="${y-15}" width="50" height="20" fill="transparent"/>
+        <rect class="egm-rc-hit-seal" x="${-r - 6}" y="${-r - 6}" width="${size + 12}" height="${size + 12}" rx="${rx + 3}" fill="transparent"/>
+        <rect class="egm-rc-hit-cap" x="-38" y="${y - 12}" width="76" height="24" fill="transparent"/>
         <g class="egm-rc-plate" pointer-events="none">
-            <circle class="egm-rc-aura" r="${r*2.45}" fill="url(#${uid}-wash${mark})"/>
-            <circle r="${r}" class="egm-rc-disc"/>
-            <circle r="${r}" class="egm-rc-rim" fill="currentColor" stroke="currentColor"/>
-            <g class="egm-rc-rotor">
-                <circle r="${r+4}" fill="none" stroke="currentColor" stroke-width=".8" stroke-dasharray="17 7 4 9 30 15 3 8 1 6" opacity=".72"/>
-                <circle cx="${r+4}" r="1.6" fill="currentColor"/><circle cx="-${r+4}" r="1.25" fill="currentColor"/>
-            </g>
-            <g transform="scale(${center?1.29:.94}) translate(-12 -12)">${glyph(mark)}</g>
+            <circle class="egm-rc-aura" r="${r * 2.15}" fill="url(#${uid}-wash${mark})"/>
+            <rect class="egm-rc-seal-outer" x="${-r - 4}" y="${-r - 4}" width="${size + 8}" height="${size + 8}" rx="${rx + 3}"/>
+            <rect class="egm-rc-disc" x="${-r}" y="${-r}" width="${size}" height="${size}" rx="${rx}"/>
+            <rect class="egm-rc-rim" x="${-r}" y="${-r}" width="${size}" height="${size}" rx="${rx}"/>
+            <rect class="egm-rc-seal-inner" x="${-r + 3.5}" y="${-r + 3.5}" width="${size - 7}" height="${size - 7}" rx="${Math.max(3.5, rx - 3)}"/>
+            <text class="egm-rc-surname${compound ? ' is-compound' : ''}" y="1">${esc(surname)}</text>
         </g>
-        <text class="egm-rc-name${caption.length>3?' is-long':''}" y="${y}">${esc(caption)}</text>
+        <text class="egm-rc-name${caption.length > 3 ? ' is-long' : ''}" y="${y}">${esc(caption)}</text>
     </g>`;
 }
 
-function arc(a, b, coords, mark, label, polarity = 'neutral') {
-    const { d, end, angle } = coords;
+function arc(gradId, a, b, coords, mark, label, polarity = 'neutral', inlineText = '') {
+    const { d, start, end, title, angle } = coords;
+    const tag = inlineText && title
+        ? (() => {
+            const w = measureLabelWidth(inlineText);
+            return `<g class="egm-rc-tag" transform="translate(${title[0]},${title[1]})">
+                <rect class="egm-rc-tag-bg" x="${-w / 2}" y="-10.5" width="${w}" height="21" rx="4"/>
+                <rect class="egm-rc-tag-bar" x="${-w / 2}" y="-10.5" width="3" height="21" rx="1.5"/>
+                <text class="egm-rc-callout" x="1.5" y="0.5">${esc(inlineText)}</text>
+            </g>`;
+        })()
+        : '';
     return `<g class="egm-rc-arc" data-star="${mark}" data-polarity="${esc(polarity)}" data-rc="edge" ${pairAttrs(a,b)} role="button" tabindex="0" aria-label="${esc(label)}">
         <title>${esc(label)}</title>
-        <path class="egm-rc-hit" d="${d}" stroke="transparent" stroke-width="14" fill="none"/>
-        <path class="egm-rc-wire" d="${d}" pathLength="1"/>
-        <path class="egm-rc-tip" transform="translate(${end}) rotate(${angle})" d="M-6.3 -3.3 0 0 -6.3 3.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+        <defs>
+            <linearGradient id="${esc(gradId)}" gradientUnits="userSpaceOnUse" x1="${start[0]}" y1="${start[1]}" x2="${end[0]}" y2="${end[1]}">
+                <stop offset="0%" stop-color="currentColor" stop-opacity=".38"/>
+                <stop offset="58%" stop-color="currentColor" stop-opacity=".9"/>
+                <stop offset="100%" stop-color="currentColor" stop-opacity="1"/>
+            </linearGradient>
+        </defs>
+        <path class="egm-rc-hit" d="${d}" stroke="transparent" stroke-width="15" fill="none"/>
+        <path class="egm-rc-wire" d="${d}" pathLength="1" stroke="url(#${esc(gradId)})"/>
+        <path class="egm-rc-tip" transform="translate(${end[0]},${end[1]}) rotate(${angle})" d="M2 0L-7.8 -4L-5.3 0L-7.8 4Z"/>
+        ${tag}
     </g>`;
 }
 
-// Prefer stance on canvas callouts; when stance is absent, fall back to
-// interpersonal addressAs (prefixed with 称 when <=3 chars) so address-only
-// links still surface on the constellation plot.
-function edgeCalloutLabel(r) {
-    if (!r) return '';
-    if (r.stance) return r.stance;
-    if (r.addressAs) {
-        const addr = String(r.addressAs).trim();
-        const chars = Array.from(addr);
-        if (chars.length >= 1 && chars.length <= 3) return `称${addr}`;
-        if (chars.length === 4) return addr;
-        if (chars.length > 4) return `${chars.slice(0, 3).join('')}…`;
-    }
-    return r.kind || '';
-}
-
-// The arrow is always visible. Animate a separate, short glint only on
-// selected directions and leave the original hit path and focus intact.
-function highlight(el, coords, stance, outgoing) {
-    const { d, title }=coords;
-    const layers=[[5,.105,.14],[2.4,.072,.5],[1.6,.028,1]];
-    const len = stance ? Array.from(stance).length : 0;
-    const boxW = len <= 2 ? 36 : len === 3 ? 48 : 60;
-    const text=stance && title && len>=1 && len<=4 ? `<g transform="translate(${title})">
-        <rect x="${-boxW/2}" y="-9" width="${boxW}" height="18" rx="5.5"/>
-        <text class="egm-rc-callout" y="4.15">${esc(stance)}</text></g>`:'';
-    const light=el.ownerDocument.createElementNS(SVG,'g');
-    light.setAttribute('class','egm-rc-highlight');
-    light.style.setProperty('--egm-start-time',outgoing?'-.58s':'-1.9s');
-    light.innerHTML=layers.map(([w,l,o],i)=>`<path class="egm-rc-glide" d="${d}" pathLength="1" stroke-width="${w}" stroke="${i===2?'var(--rc-gleam)':'currentColor'}" opacity="${o}" stroke-dasharray="${l} 1.2"/>`).join('')+text;
-    el.append(light);
+// Animate a subtle aurora light pulse along focused straight edges only.
+function highlight(el, coords, outgoing) {
+    const { d } = coords;
+    const layers = [[4.5, .105, .16], [2.4, .068, .52], [1.5, .026, .95]];
+    const light = el.ownerDocument.createElementNS(SVG, 'g');
+    light.setAttribute('class', 'egm-rc-highlight');
+    light.style.setProperty('--egm-start-time', outgoing ? '-.58s' : '-1.9s');
+    light.innerHTML = layers.map(([w, l, o], i) =>
+        `<path class="egm-rc-glide" d="${d}" pathLength="1" stroke-width="${w}" stroke="${i === 2 ? 'var(--rc-gleam)' : 'currentColor'}" opacity="${o}" stroke-dasharray="${l} 1.2"/>`
+    ).join('');
+    const tag = el.querySelector('.egm-rc-tag');
+    if (tag) el.insertBefore(light, tag);
+    else el.append(light);
 }
 
 function record(m, a, b, editable, mark) {
@@ -240,12 +275,15 @@ function record(m, a, b, editable, mark) {
     const polText=pol && pol!=='neutral' ? relationPolarityLabel(pol) : '';
     const polBadge=polText ? `<span class="egm-rc-pol" data-polarity="${esc(pol)}">${esc(polText)}</span>` : '';
     const kindBadge=r?.kind ? `<span class="egm-rc-kind" data-polarity="${esc(pol)}">${esc(r.kind)}</span>` : '';
-    const addrBadge=r?.addressAs ? `<span class="egm-rc-addr">称「${esc(r.addressAs)}」</span>` : '';
+    const addrBadge=r?.addressAs ? `<span class="egm-rc-addr" title="最近常用称呼">称「${esc(r.addressAs)}」</span>` : '';
+    const addrVarBadges=Array.isArray(r?.addressVariants) && r.addressVariants.length
+        ? r.addressVariants.map(v => `<span class="egm-rc-variant-tag" title="近期偶用称呼">偶用「${esc(v)}」</span>`).join('')
+        : '';
     const state=r
         ? (r.stance || (!r.kind && !r.addressAs) ? `<span class="egm-rc-stance">${esc(r.stance||'未填态度')}</span>` : '')
         : '<small>暂无记录</small>';
     return `<div class="egm-rc-record" data-star="${mark}"${pol ? ` data-polarity="${esc(pol)}"` : ''} ${pairAttrs(a,b)}>
-      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${polBadge}${addrBadge}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
+      <div class="egm-rc-row">${medal(mark)}${caption}${kindBadge}${polBadge}${addrBadge}${addrVarBadges}${state}<small class="egm-rc-floor">${esc(floor)}</small>${edit}</div>
       ${r?`<p>${r.trust?`<span>信任${esc(r.trust)}</span>`:''}${esc(r.note || '')}</p>`:''}
     </div>`;
 }
@@ -304,6 +342,19 @@ function findResults(m, query, offset) {
         ${offset+20<total ? button('next-results','下一页','下一页'):''}`;
 }
 
+function legendChipsHtml() {
+    return RELATION_POLARITIES.map(pol => {
+        const short = relationPolarityLabel(pol, { short: true });
+        const full = relationPolarityLabel(pol);
+        return button(
+            'polarity-filter',
+            `<span class="egm-rc-pol-dot" aria-hidden="true"></span><span>${esc(short)}</span>`,
+            `筛选「${full}」关系连线`,
+            `class="egm-rc-legend-chip" data-polarity="${esc(pol)}" aria-pressed="false"`
+        );
+    }).join('');
+}
+
 const shell = uid => `
     <div class="egm-rc-bar">
         <div class="egm-rc-summary">${icon('constellation')}<span class="egm-rc-count"></span></div>
@@ -323,10 +374,30 @@ const shell = uid => `
     <div class="egm-rc-grid">
         <div class="egm-rc-network">
             <div class="egm-rc-plot">
-                <svg viewBox="0 0 360 300" role="group" aria-label="单向关系图。箭头从持有看法的人指向对方。">
-                    ${backdrop(uid)}
-                    <g class="egm-rc-wires"></g><g class="egm-rc-nodes"></g>
+                <svg viewBox="${FULL_VIEWBOX}" role="group" aria-label="单向关系图。箭头从持有看法的人指向对方。">
+                    ${backdropDefs(uid)}
+                    <g class="egm-rc-viewport">
+                        ${backdrop(uid)}
+                        <g class="egm-rc-wires"></g>
+                        <g class="egm-rc-nodes"></g>
+                    </g>
                 </svg>
+            </div>
+            <div class="egm-rc-canvas-bar">
+                <div class="egm-rc-legend-head">
+                    ${button('legend', `<span class="egm-rc-swatch-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>图例</span>${icon('down')}`, '展开或收起关系色彩图例', 'class="egm-rc-legend-toggle" aria-expanded="false"')}
+                    <span class="egm-rc-active-pol" hidden></span>
+                </div>
+                <div class="egm-rc-zoom" role="group" aria-label="关系图缩放控制">
+                    ${button('zoom-out', '−', '缩小关系图', 'class="egm-rc-zoom-btn"')}
+                    ${button('zoom-reset', '100%', '重置为 100% 缩放', 'class="egm-rc-zoom-readout"')}
+                    ${button('zoom-in', '+', '放大关系图', 'class="egm-rc-zoom-btn"')}
+                    ${button('zoom-fit', '回中', '居中并复位画布', 'class="egm-rc-zoom-fit"')}
+                </div>
+            </div>
+            <div class="egm-rc-legend-panel" hidden>
+                ${legendChipsHtml()}
+                ${button('polarity-clear', '全部', '清除关系色彩筛选', 'class="egm-rc-legend-clear" hidden')}
             </div>
             <div class="egm-rc-pager"></div>
             <div class="egm-rc-islands"></div>
@@ -345,8 +416,16 @@ class Chart {
         this.nodes=new Map();
         this.edges=new Map();
         this.moreOpen=false;
+        this.legendOpen=false;
+        this.polarityFilter=null;
+        this.edgeSeq=0;
+        this.zoom={ x: 0, y: 0, k: 1 };
+        this.suppressClick=false;
         this.el.innerHTML=shell(this.uid);
         root.replaceChildren(this.el);
+        this.svg=this.q('plot').querySelector('svg');
+        this.viewport=this.q('viewport');
+        this.bindViewportInteractions();
         // Suspend the sky when the tab is hidden or the plot has scrolled
         // out of the popup. No per-frame JS loop and no offscreen glow work.
         const Observer=this.doc.defaultView?.IntersectionObserver;
@@ -386,10 +465,153 @@ class Chart {
         this.page=0;
         this.selection=[];
         this.searchOffset=0;
+        this.applyZoom();
     }
     q(cls) {return this.el.querySelector('.egm-rc-'+cls)}
     control(action) {return this.el.querySelector(`[data-rc="${action}"]`)}
+    clientToSvg(clientX, clientY) {
+        const rect = this.svg.getBoundingClientRect();
+        const vb = this.svg.viewBox?.baseVal;
+        const vbX = vb?.x || 0;
+        const vbY = vb?.y || 0;
+        const vbW = vb?.width || CHART_VIEWBOX.width;
+        const vbH = vb?.height || CHART_VIEWBOX.height;
+        const scale = Math.min(rect.width / vbW, rect.height / vbH) || 1;
+        const offsetX = (rect.width - vbW * scale) / 2;
+        const offsetY = (rect.height - vbH * scale) / 2;
+        return {
+            x: vbX + (clientX - rect.left - offsetX) / scale,
+            y: vbY + (clientY - rect.top - offsetY) / scale
+        };
+    }
+    applyZoom() {
+        const { x, y, k } = this.zoom;
+        const isDefault = Math.abs(k - 1) < 0.005 && Math.abs(x) < 0.5 && Math.abs(y) < 0.5;
+        if (isDefault) {
+            this.viewport.removeAttribute('transform');
+        } else {
+            this.viewport.setAttribute('transform', `translate(${x.toFixed(2)},${y.toFixed(2)}) scale(${k.toFixed(4)})`);
+        }
+        this.q('plot').classList.toggle('is-zoomed', !isDefault);
+        const readout = this.control('zoom-reset');
+        if (readout) readout.textContent = `${Math.round(k * 100)}%`;
+        const zOut = this.control('zoom-out');
+        const zIn = this.control('zoom-in');
+        const zFit = this.control('zoom-fit');
+        if (zOut) zOut.disabled = k <= MIN_ZOOM + 0.01;
+        if (zIn) zIn.disabled = k >= MAX_ZOOM - 0.01;
+        if (zFit) zFit.disabled = isDefault;
+    }
+    zoomAt(factor, cx = CHART_VIEWBOX.cx, cy = CHART_VIEWBOX.cy) {
+        const nextK = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom.k * factor));
+        const ratio = nextK / this.zoom.k;
+        this.zoom.x = cx - (cx - this.zoom.x) * ratio;
+        this.zoom.y = cy - (cy - this.zoom.y) * ratio;
+        this.zoom.k = nextK;
+        this.applyZoom();
+    }
+    resetZoom() {
+        this.zoom.x = 0;
+        this.zoom.y = 0;
+        this.zoom.k = 1;
+        this.applyZoom();
+    }
+    bindViewportInteractions() {
+        const win = this.doc.defaultView;
+        const pointers = new Map();
+        let panOrigin = null;
+        let pinchState = null;
+        let dragged = false;
+
+        this.onWheel = (e) => {
+            e.preventDefault();
+            const pt = this.clientToSvg(e.clientX, e.clientY);
+            const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+            this.zoomAt(factor, pt.x, pt.y);
+        };
+        this.onPointerDown = (e) => {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            dragged = false;
+            if (pointers.size === 1) {
+                const pt = this.clientToSvg(e.clientX, e.clientY);
+                panOrigin = {
+                    clientX: e.clientX,
+                    clientY: e.clientY,
+                    svgX: pt.x,
+                    svgY: pt.y,
+                    vx: this.zoom.x,
+                    vy: this.zoom.y
+                };
+            } else if (pointers.size === 2) {
+                panOrigin = null;
+                dragged = true;
+                const pts = [...pointers.values()];
+                const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+                const mid = this.clientToSvg((pts[0].x + pts[1].x) / 2, (pts[0].y + pts[1].y) / 2);
+                pinchState = { dist, startK: this.zoom.k, startX: this.zoom.x, startY: this.zoom.y, mid };
+            }
+        };
+        this.onPointerMove = (e) => {
+            if (!pointers.has(e.pointerId)) return;
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (pointers.size === 1 && panOrigin) {
+                if (!dragged) {
+                    const movePx = Math.hypot(e.clientX - panOrigin.clientX, e.clientY - panOrigin.clientY);
+                    if (movePx <= PAN_DRAG_PX) return;
+                    dragged = true;
+                    this.svg.classList.add('is-panning');
+                }
+                const pt = this.clientToSvg(e.clientX, e.clientY);
+                this.zoom.x = panOrigin.vx + (pt.x - panOrigin.svgX);
+                this.zoom.y = panOrigin.vy + (pt.y - panOrigin.svgY);
+                this.applyZoom();
+            } else if (pointers.size === 2 && pinchState) {
+                const pts = [...pointers.values()];
+                const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+                const nextK = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, pinchState.startK * (dist / pinchState.dist)));
+                const ratio = nextK / pinchState.startK;
+                this.zoom.k = nextK;
+                this.zoom.x = pinchState.mid.x - (pinchState.mid.x - pinchState.startX) * ratio;
+                this.zoom.y = pinchState.mid.y - (pinchState.mid.y - pinchState.startY) * ratio;
+                this.applyZoom();
+            }
+        };
+        this.onPointerUp = (e) => {
+            if (!pointers.has(e.pointerId)) return;
+            pointers.delete(e.pointerId);
+            if (pointers.size < 2) pinchState = null;
+            if (pointers.size === 0) {
+                if (dragged) {
+                    this.suppressClick = true;
+                    setTimeout(() => { this.suppressClick = false; }, 60);
+                }
+                panOrigin = null;
+                dragged = false;
+                this.svg.classList.remove('is-panning');
+            }
+        };
+        this.onDblClick = (e) => {
+            if (e.target.closest?.('[data-rc]')) return;
+            e.preventDefault();
+            this.resetZoom();
+        };
+
+        this.svg.addEventListener('wheel', this.onWheel, { passive: false });
+        this.svg.addEventListener('pointerdown', this.onPointerDown);
+        this.svg.addEventListener('dblclick', this.onDblClick);
+        win?.addEventListener('pointermove', this.onPointerMove);
+        win?.addEventListener('pointerup', this.onPointerUp);
+        win?.addEventListener('pointercancel', this.onPointerUp);
+    }
     destroy() {
+        const win = this.doc.defaultView;
+        this.svg?.removeEventListener('wheel', this.onWheel);
+        this.svg?.removeEventListener('pointerdown', this.onPointerDown);
+        this.svg?.removeEventListener('dblclick', this.onDblClick);
+        win?.removeEventListener('pointermove', this.onPointerMove);
+        win?.removeEventListener('pointerup', this.onPointerUp);
+        win?.removeEventListener('pointercancel', this.onPointerUp);
         this.observer?.disconnect();
         this.doc.removeEventListener('visibilitychange',this.visibility);
         this.motion?.removeEventListener?.('change',this.onMotion);
@@ -407,6 +629,50 @@ class Chart {
             for (const anim of this.el.getAnimations?.({subtree:true}) || []) {
                 if (anim.effect?.getTiming?.().iterations!==Infinity) anim.finish();
             }
+        }
+    }
+    updateLegendUI() {
+        const panel = this.q('legend-panel');
+        const toggle = this.control('legend');
+        const activeWrap = this.q('active-pol');
+        const clearBtn = this.control('polarity-clear');
+        if (panel) panel.hidden = !this.legendOpen;
+        if (toggle) toggle.setAttribute('aria-expanded', String(this.legendOpen));
+        for (const chip of this.el.querySelectorAll('[data-rc="polarity-filter"]')) {
+            const active = this.polarityFilter === chip.dataset.polarity;
+            chip.setAttribute('aria-pressed', String(active));
+        }
+        if (clearBtn) clearBtn.hidden = !this.polarityFilter;
+        if (activeWrap) {
+            if (this.polarityFilter) {
+                const label = relationPolarityLabel(this.polarityFilter, { short: true });
+                activeWrap.hidden = false;
+                activeWrap.dataset.polarity = this.polarityFilter;
+                activeWrap.innerHTML = `<span class="egm-rc-pol-dot" aria-hidden="true"></span><span>${esc(label)}</span>${button('polarity-clear', '×', '清除关系色彩筛选', 'class="egm-rc-active-clear"')}`;
+            } else {
+                activeWrap.hidden = true;
+                activeWrap.removeAttribute('data-polarity');
+                activeWrap.innerHTML = '';
+            }
+        }
+        this.applyPolarityFilter();
+    }
+    applyPolarityFilter() {
+        const pol = this.polarityFilter;
+        const plot = this.q('plot');
+        plot.classList.toggle('has-pol-filter', Boolean(pol));
+        const activeNodes = new Set();
+        for (const edge of this.edges.values()) {
+            const match = !pol || edge.pol === pol;
+            edge.el.classList.toggle('is-pol-match', Boolean(pol) && match);
+            edge.el.classList.toggle('is-pol-dim', Boolean(pol) && !match);
+            if (pol && match) {
+                activeNodes.add(edge.el.dataset.from);
+                activeNodes.add(edge.el.dataset.to);
+            }
+        }
+        for (const [id, nodeEl] of this.nodes) {
+            nodeEl.classList.toggle('is-pol-dim', Boolean(pol) && !activeNodes.has(id));
         }
     }
     update(data, actions) {
@@ -460,12 +726,29 @@ class Chart {
         this.q('results').scrollTop=0;
     }
     command(e) {
+        if (this.suppressClick && e.target.closest?.('.egm-rc-plot')) {
+            this.suppressClick = false;
+            return;
+        }
         const item=e.target.closest?.('[data-rc]');
         if (!item || !this.el.contains(item)) return;
-        const {rc,id,from,to}=item.dataset;
+        const {rc,id,from,to,polarity}=item.dataset;
         const m=this.m;
         const box=this.q('filter');
         switch (rc) {
+            case 'zoom-in': return this.zoomAt(1.22);
+            case 'zoom-out': return this.zoomAt(1 / 1.22);
+            case 'zoom-reset':
+            case 'zoom-fit': return this.resetZoom();
+            case 'legend':
+                this.legendOpen = !this.legendOpen;
+                return this.updateLegendUI();
+            case 'polarity-filter':
+                this.polarityFilter = this.polarityFilter === polarity ? null : (polarity || null);
+                return this.updateLegendUI();
+            case 'polarity-clear':
+                this.polarityFilter = null;
+                return this.updateLegendUI();
             case 'motion': return this.setMotion(!this.moving);
             case 'history':
                 this.q('history').hidden=!this.q('history').hidden;
@@ -550,8 +833,11 @@ class Chart {
         const [a=m.center,b]=this.selection;
         const name=esc(m.name(a)), unlocked=this.asOf===null;
         const personA=m.people.get(a);
+        const selfTitleVarBadges=Array.isArray(personA?.selfTitleVariants) && personA.selfTitleVariants.length
+            ? personA.selfTitleVariants.map(v => `<span class="egm-rc-variant-tag" title="${esc(m.name(a))}的近期偶用自称">偶用「${esc(v)}」</span>`).join('')
+            : '';
         const selfTitleBadge=personA?.selfTitle
-            ? `<span class="egm-rc-self-title" title="${esc(m.name(a))}的自我称谓">自称「${esc(personA.selfTitle)}」</span>`
+            ? `<span class="egm-rc-self-title" title="${esc(m.name(a))}的最近常用自称${personA.selfTitleVariants?.length ? `（偶用：${esc(personA.selfTitleVariants.join('、'))}）` : ''}">自称「${esc(personA.selfTitle)}」</span>${selfTitleVarBadges}`
             : '';
         const known=!personA.pending && !(a===m.dataCenter && a==='玩家');
         const profile=unlocked && known && this.actions.onProfile
@@ -601,7 +887,10 @@ class Chart {
                     const addrSection = info.addressHistory?.length
                         ? `<div class="egm-rc-mem-group"><div class="egm-rc-mem-label">互称演变</div>${info.addressHistory.map(row => {
                             const trail = row.steps.map(st => `${Number.isInteger(st.floor) ? `#${st.floor} ` : ''}称「${esc(st.addressAs)}」`).join(' → ');
-                            return `<div class="egm-rc-mem-item"><span class="egm-rc-mem-id">${esc(row.fromName)}→${esc(row.toName)}</span>${trail}</div>`;
+                            const varPart = Array.isArray(row.variants) && row.variants.length
+                                ? ` · 偶用「${row.variants.map(v => esc(v)).join('」「')}」`
+                                : '';
+                            return `<div class="egm-rc-mem-item"><span class="egm-rc-mem-id">${esc(row.fromName)}→${esc(row.toName)}</span>${trail || (row.primary ? `常用「${esc(row.primary)}」` : '')}${varPart}</div>`;
                         }).join('')}</div>`
                         : '';
                     const keySection = info.keyFacts?.length
@@ -724,10 +1013,11 @@ class Chart {
         }
         const plot=this.q('plot'), solo=positions.size===1;
         if (solo!==this.solo) {
-            plot.firstElementChild.setAttribute('viewBox',solo?'0 87 360 130':'0 0 360 300');
+            this.svg.setAttribute('viewBox', solo ? SOLO_VIEWBOX : FULL_VIEWBOX);
             this.solo=solo;
+            this.resetZoom();
         }
-        this.q('plot').classList.toggle('is-muted',!this.selection.every(id=>m.linked.has(id)));
+        plot.classList.toggle('is-muted',!this.selection.every(id=>m.linked.has(id)));
         this.renderMap(positions,visible);
         this.positions=positions;
         if (this.islandModel!==m) {
@@ -742,6 +1032,7 @@ class Chart {
                 if (person.getAttribute('aria-pressed')!==active) person.setAttribute('aria-pressed',active);
             }
         }
+        this.updateLegendUI();
         this.showDetails();
         this.migrate(before);
     }
@@ -756,7 +1047,7 @@ class Chart {
             const previous=this.positions.get(id);
             let el=this.nodes.get(id);
             if (!el || el.dataset.label!==m.name(id) || el.dataset.caption!==m.captions.get(id) ||
-                el.classList.contains('is-indirect')!==indirect) {
+                el.classList.contains('is-indirect')!==indirect || el.classList.contains('is-center')!==(id===m.center)) {
                 el?.remove();
                 fragment.innerHTML=node(this.uid,m,id,point,this.marks.get(id),active,indirect);
                 el=fragment.firstElementChild;
@@ -774,9 +1065,10 @@ class Chart {
                 el.setAttribute('aria-pressed',String(active));
             }
             if (point!==previous || !el.hasAttribute('transform')) {
-                el.setAttribute('transform',`translate(${point.join(' ')})`);
-                el.querySelector('.egm-rc-name').setAttribute('y',captionY(point,id===m.center));
-                el.querySelector('rect').setAttribute('y',captionY(point,id===m.center)-15);
+                const capY = captionY(point, id === m.center);
+                el.setAttribute('transform', `translate(${point.join(' ')})`);
+                el.querySelector('.egm-rc-name')?.setAttribute('y', capY);
+                el.querySelector('.egm-rc-hit-cap')?.setAttribute('y', capY - 12);
             }
             newNodes.set(id,el);
         }
@@ -791,30 +1083,34 @@ class Chart {
                 ? previous.coords : route(a,b,both,positions);
             const lit=selected.includes(a) && selected.includes(b);
             const edgeObj=m.edge(a,b);
-            const callout=edgeCalloutLabel(edgeObj);
             const pol=edgePolarity(edgeObj);
-            const addrPart=edgeObj.addressAs ? `称「${edgeObj.addressAs}」` : '';
+            const inlineText=edgeInlineLabel(edgeObj, pol);
+            const addrVarText=Array.isArray(edgeObj.addressVariants) && edgeObj.addressVariants.length
+                ? `（偶用「${edgeObj.addressVariants.join('」「')}」）`
+                : '';
+            const addrPart=edgeObj.addressAs ? `称「${edgeObj.addressAs}」${addrVarText}` : '';
             const desc=[addrPart, edgeObj.kind, edgeObj.stance].filter((v,i,arr)=>v && arr.indexOf(v)===i).join(' · ');
             const label=m.name(a)+' 对 '+m.name(b)+(desc?' · '+desc:'');
             let el=previous?.el;
-            if (!previous || previous.coords!==coords || previous.label!==label || previous.pol!==pol) {
+            if (!previous || previous.coords!==coords || previous.label!==label || previous.pol!==pol || previous.inlineText!==inlineText) {
                 el?.remove();
-                fragment.innerHTML=arc(a,b,coords,this.marks.get(a),label,pol);
+                const gradId = `${this.uid}-eg-${++this.edgeSeq}`;
+                fragment.innerHTML=arc(gradId,a,b,coords,this.marks.get(a),label,pol,inlineText);
                 el=fragment.firstElementChild;
                 wires.append(el);
             }
             const wasLit=el.classList.contains('is-lit');
-            if (lit!==wasLit || (lit && previous && previous.callout!==callout)) {
+            if (lit!==wasLit || (lit && !el.querySelector('.egm-rc-highlight'))) {
                 el.classList.toggle('is-lit',lit);
                 el.querySelector('.egm-rc-highlight')?.remove();
-                if (lit) highlight(el,coords,callout,selected[0]===a);
+                if (lit) highlight(el,coords,selected[0]===a);
             }
             if (lit) foreground.push(el);
-            newEdges.set(key,{el,coords,both,label,pol,callout});
+            newEdges.set(key,{el,coords,both,label,pol,inlineText});
         }
         for (const [key,edge] of this.edges) if (!newEdges.has(key)) edge.el.remove();
-        // Keep labels above crossing paths without moving an active
-        // keyboard target or restarting its running animation.
+        // Keep focused edges and tags above crossing paths without moving an
+        // active keyboard target or restarting its running animation.
         for (const el of foreground) {
             const next=el.nextElementSibling;
             if (!next || (foreground.includes(next) && !next.nextElementSibling)) continue;

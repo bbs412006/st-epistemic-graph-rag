@@ -342,17 +342,23 @@ test('Phase 3 · relation addressAs extraction, stabilization, manual lock, prom
     g.rollbackFloor(20);
     assert.equal(g.getNpcRelationsAtFloor('沈星', 20)['陆离']?.addressAs, '陆公子');
 
-    // Manual edit locks addressAs against automatic story overwrite
+    // Manual edit acts as high-weight baseline: single casual vocative stays variant, while explicit rename evolves naturally
     g.updateNpcRelation('沈星', '陆离', { addressAs: '小陆' }, { floor: 25, source: 'manual', recordRevision: true });
     assert.equal(g.getNpcRelationsAtFloor('沈星', 25)['陆离']?.addressAs, '小陆');
-    const overwritten = applyVerifiedAddressForms(g, '沈星改口称陆离为“离哥”。', 28, ['沈星', '陆离']);
-    assert.equal(overwritten, 0, 'manual addressAs must NEVER be overwritten by story extraction');
-    assert.equal(g.getNpcRelationsAtFloor('沈星', 28)['陆离']?.addressAs, '小陆');
+    const casualOverwritten = applyVerifiedAddressForms(g, '沈星看着陆离：“陆公子，走吧。”', 26, ['沈星', '陆离']);
+    assert.equal(casualOverwritten, 0, 'single casual vocative must not overwrite manual addressAs');
+    assert.equal(g.getNpcRelationsAtFloor('沈星', 26)['陆离']?.addressAs, '小陆');
+    assert.ok(g.getNpcRelationsAtFloor('沈星', 26)['陆离']?.addressVariants?.includes('陆公子'), 'casual vocative recorded as occasional variant');
+    const explicitEvolved = applyVerifiedAddressForms(g, '沈星改口称陆离为“离哥”。', 28, ['沈星', '陆离']);
+    assert.equal(explicitEvolved, 1, 'explicit rename on a later floor naturally evolves past manual baseline');
+    assert.equal(g.getNpcRelationsAtFloor('沈星', 28)['陆离']?.addressAs, '离哥');
 
-    // Serialization round-trip preserves addressAs
+    // Serialization round-trip preserves addressAs and addressLog
     const restored = new LongTermEpistemicGraph();
     restored.deserialize(g.serialize());
-    assert.equal(restored.getNpcRelationsAtFloor('沈星', 28)['陆离']?.addressAs, '小陆');
+    assert.equal(restored.getNpcRelationsAtFloor('沈星', 28)['陆离']?.addressAs, '离哥');
+    assert.equal(restored.getNpcRelationsAtFloor('沈星', 26)['陆离']?.addressAs, '小陆');
+    assert.ok(restored.getNpcRelationsAtFloor('沈星', 26)['陆离']?.addressVariants?.includes('陆公子'));
 
     // NPC merge migrates addressAs cleanly
     restored.registerNpc('阿离旧名');

@@ -98,6 +98,8 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
                     ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
                     ...(Array.isArray(snap.npcMetaOps) && snap.npcMetaOps.length ? { npcMetaOps: snap.npcMetaOps } : {}),
                     ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
+                    ...(Array.isArray(snap.selfTitleLogOps) && snap.selfTitleLogOps.length ? { selfTitleLogOps: snap.selfTitleLogOps } : {}),
+                    ...(Array.isArray(snap.addressLogOps) && snap.addressLogOps.length ? { addressLogOps: snap.addressLogOps } : {}),
                     ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders}),
                     ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length ? { commitmentsCreated: snap.commitmentsCreated } : {}),
                     ...(Array.isArray(snap.commitmentsResolved) && snap.commitmentsResolved.length ? { commitmentsResolved: snap.commitmentsResolved } : {})
@@ -368,6 +370,12 @@ export function deserialize(graph, data) {
                     : {}),
                 ...(Array.isArray(snap.relationOps) && snap.relationOps.length
                     ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, ...(op?.next && { next: { ...op.next } }) }]) }
+                    : {}),
+                ...(Array.isArray(snap.selfTitleLogOps) && snap.selfTitleLogOps.length
+                    ? { selfTitleLogOps: snap.selfTitleLogOps.map(([nid, entries]) => [nid, Array.isArray(entries) ? entries.map(e => ({ ...e })) : []]) }
+                    : {}),
+                ...(Array.isArray(snap.addressLogOps) && snap.addressLogOps.length
+                    ? { addressLogOps: snap.addressLogOps.map(([owner, target, entries]) => [owner, target, Array.isArray(entries) ? entries.map(e => ({ ...e })) : []]) }
                     : {}),
                 ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders.map(r=>({...r}))}),
                 ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length

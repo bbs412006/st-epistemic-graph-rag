@@ -423,6 +423,8 @@ function resolveAddressActor(graph, rawLabel, floor, rosterIds) {
  * 1) 显式改口/称呼叙述（如「沈星改口称陆离为“阿昭”」），单次高置信入账；
  * 2) 明确归属说话人与听者的直接引语句首呼语（如「沈星看着陆离：“陆公子，请留步。”」）。
  */
+export const EXPLICIT_RENAME_CUE_RE = /(?:改口|从此|此后|从那天起|从今日起|从今往后|改称|改以|改为|换称|唤作)/u;
+
 export function extractVerifiedAddressForms(prose, graph, floor, presentNpcs = []) {
     if (!prose || typeof prose !== 'string' || !graph?.npcs?.size) return [];
     const rosterSet = new Set();
@@ -449,13 +451,15 @@ export function extractVerifiedAddressForms(prose, graph, floor, presentNpcs = [
         seen.add(k);
         const stems = buildTargetStems(graph, to);
         const matchesTargetStem = matchesTargetAddressStem(addressAs, stems);
+        const cleanEv = String(evidence || '').trim().slice(0, 240);
         out.push({
             from,
             to,
             addressAs,
             explicit,
+            rename: Boolean(explicit && EXPLICIT_RENAME_CUE_RE.test(cleanEv)),
             matchesTargetStem,
-            evidence: String(evidence || '').trim().slice(0, 240)
+            evidence: cleanEv
         });
     };
 
@@ -526,10 +530,10 @@ export function extractVerifiedAddressForms(prose, graph, floor, presentNpcs = [
 }
 
 /**
- * 将提取到的有据互称写入单向关系历史：
- * - 人工修改过的 addressAs 受保护，绝不被剧情自动覆盖；
- * - 显式改口叙述或首次出现且命中目标词干的呼语立即入账；
- * - 覆盖已有稳定互称的非显式呼语需跨 2 楼累计出现 ≥ 2 次才切换，防偶发戏称抖动。
+ * 将提取到的有据互称写入单向关系使用记录与「最近常用」主称呼：
+ * - 人工修改作为当前最高权重基准（同楼/早楼不被剧情覆盖；后续单次偶发记为偶用变体，显式改口或跨多楼持续改称可自然演进）；
+ * - 显式改口叙述或已有称呼时的有据呼语直接记入 addressLog，由「最近常用」加权防抖决定主称呼与偶用变体；
+ * - 首次无目标词干的泛呼语需跨 2 楼累计出现 ≥ 2 次才入账，防偶发戏称误记。
  */
 export function isManualAddressLocked(graph, fromId, toId, floor = Infinity) {
     if (!graph || !fromId || !toId) return false;
@@ -554,36 +558,35 @@ export function applyVerifiedAddressForms(graph, prose, floor, presentNpcs = [],
     let applied = 0;
 
     for (const item of forms) {
-        if (isManualAddressLocked(graph, item.from, item.to, floor)) continue;
-
         const current = graph.getNpcRelationsAtFloor?.(item.from, floor, false)?.[item.to];
         const currentAddr = String(current?.addressAs || '').trim();
-        if (currentAddr === item.addressAs) continue;
 
-        let shouldWrite = Boolean(item.explicit);
-        if (!shouldWrite) {
-            if (!currentAddr && item.matchesTargetStem) {
-                shouldWrite = true;
-            } else {
-                const candKey = `${item.from}\x00${item.to}\x00${item.addressAs}`;
-                const floors = graph._addressCandidates.get(candKey) || new Set();
-                floors.add(floor);
-                graph._addressCandidates.set(candKey, floors);
-                if (floors.size >= 2) {
-                    shouldWrite = true;
-                    graph._addressCandidates.delete(candKey);
-                }
-            }
+        // First-time non-explicit generic vocative without target stem still stages across >= 2 distinct floors.
+        if (!currentAddr && !item.explicit && !item.matchesTargetStem) {
+            const candKey = `${item.from}\x00${item.to}\x00${item.addressAs}`;
+            const floors = graph._addressCandidates.get(candKey) || new Set();
+            floors.add(floor);
+            graph._addressCandidates.set(candKey, floors);
+            if (floors.size < 2) continue;
+            graph._addressCandidates.delete(candKey);
         }
-        if (!shouldWrite) continue;
 
-        const res = graph.updateNpcRelation?.(item.from, item.to, { addressAs: item.addressAs }, {
-            floor,
-            source: 'story',
-            evidence: item.evidence,
-            ...(originEvent ? { originEvent } : {})
-        });
-        if (res?.changed) applied++;
+        const res = typeof graph.recordAddressUsage === 'function'
+            ? graph.recordAddressUsage(item.from, item.to, item.addressAs, {
+                floor,
+                source: 'story',
+                explicit: Boolean(item.explicit),
+                rename: Boolean(item.rename),
+                evidence: item.evidence,
+                ...(originEvent ? { originEvent } : {})
+            })
+            : graph.updateNpcRelation?.(item.from, item.to, { addressAs: item.addressAs }, {
+                floor,
+                source: 'story',
+                evidence: item.evidence,
+                ...(originEvent ? { originEvent } : {})
+            });
+        if (res?.primaryChanged || (!res?.usage && res?.changed)) applied++;
     }
     return applied;
 }
@@ -592,6 +595,8 @@ const SELF_TITLE_INVALID_RE = /[<>\r\n。！？；;?!，,、：:]/u;
 const SELF_TITLE_TRIVIAL_RE = /^(?:我|咱|咱们|我们|俺们|本人|自己|自身|主角|玩家|角色|她|他|它|你|您|你们|他们|她们|对方|某人|别人|无|暂无|未知|不详|普通|一般|默认|第一人称|null|undefined|none|i|me|myself)$/iu;
 
 const CURATED_MULTI_SELF_TITLES = [
+    '本小王', '本王爷', '本世子', '本郡主', '本皇子', '本公主', '本太子', '本太后', '本太师',
+    '本仙君', '本仙子', '本神君', '本魔尊', '本剑尊', '本宗师', '本师尊', '本掌教', '本道尊',
     '小女子', '本公子', '本小姐', '本少爷', '本大爷', '本姑娘', '本大王', '本宗主', '本掌门', '本教主',
     '本座', '本尊', '在下', '鄙人', '贫道', '贫僧', '贫尼',
     '老夫', '老朽', '老身', '老汉', '老衲', '老道', '老奴', '老臣',
@@ -601,6 +606,7 @@ const CURATED_MULTI_SELF_TITLES = [
 ].sort((a, b) => b.length - a.length);
 
 const CURATED_SELF_TITLE_SET = new Set([...CURATED_MULTI_SELF_TITLES, '朕', '孤', '臣']);
+const NON_SELF_BEN_RE = /^本(?:来|身|人|地|事|质|领|分|钱|心|意|能|性|色|源|末|金|息|月|周|日|次|轮|届|年|季|案|职|校|院|城|镇|村|国|朝|族|家|门|派|帮|书|文|页|段|句|帖|楼|品|厂|店|行|馆|局|处|所|室|部|队|组|班|船|车|机|该|应|就|是|不|无|没|非|欲|想|拟|待|以为|打算|可以|应该|需要)/u;
 const SELF_TITLE_NARRATION_REJECT_RE = /开玩笑|戏称|嘲讽|讥讽|反讽|挖苦|假装|佯装|演戏|装作|学着|模仿|扮演|冒充|假扮|如果|假如|倘若|要是|或许|也许|未必|不再|拒绝|不曾|从未|并非|不是|否认|听说|据说|据传|传言|传闻|转述|以为|猜测|梦见|想象|从前|曾经|原本|以前|[?？]/u;
 const SELF_TITLE_CLAUSE_PREFIX_RE = /^(?:(?:但|可|可是|不过|然而|只是|其实|倒|反而|所以|因此|既然|因为|若|哪怕|就算|如今|现在|今日|今夜|此前|先前|方才|刚才|此刻|眼下|对此|至于|实不相瞒|说来|恕|请恕|还望|还请|望|愿|哼|呵|嗯|唉|哎|哦|罢了|算了|行|好)[，,]?\s*)?/u;
 const SELF_TITLE_PRE_POSSESSIVE_RE = /(?:的|这|那|个|位|名|些|众|诸|群|你|他|她|其|门下|亲传|内门|外门|大|朝|权|奸|忠|功|重|近|君|称|收|派|杀|骂|斥|做|当|算|一介|作为|身为|像个|真是个|什么|哪个|哪位)$/u;
@@ -644,7 +650,7 @@ function isIndexInsideQuotes(textStr, idx) {
     return doubleCurly > 0 || corner > 0 || doubleCorner > 0 || straightDouble;
 }
 
-function matchDialogueSelfTitle(rawSpeech) {
+function matchDialogueSelfTitle(rawSpeech, existingSelfTitle = '') {
     if (typeof rawSpeech !== 'string' || !rawSpeech.trim()) return '';
     // Strip nested inner quotes so quoting someone else's self-title never attributes to the current speaker.
     const speech = rawSpeech
@@ -652,6 +658,7 @@ function matchDialogueSelfTitle(rawSpeech) {
         .trim();
     if (!speech) return '';
     const clauses = speech.split(/[，,。！？!?;；：:……—\r\n]+/u).map(c => c.trim()).filter(Boolean);
+    const hasBenBase = typeof existingSelfTitle === 'string' && existingSelfTitle.startsWith('本');
     for (const clause of clauses) {
         if (/学着|模仿|假装|开玩笑|戏称|口口声声|自称|说自己/u.test(clause)) continue;
         const stripped = clause.replace(SELF_TITLE_CLAUSE_PREFIX_RE, '').trim();
@@ -672,6 +679,17 @@ function matchDialogueSelfTitle(rawSpeech) {
             return term;
         }
 
+        // 1.5. Sibling 本+1~3字 self-title variant when character already uses a 本X self-title (e.g. 本王 -> 本小王/本亲王)
+        if (hasBenBase) {
+            const benMatch = stripped.match(/^(本[\p{Script=Han}]{1,3})(?=(?:要|会|不|没|已|正|倒|自|乃|为|是|意|心|知|闻|赐|准|许|令|命|且|岂|绝|定|必|尚|亦|曾|早|今|向来|从不|并不|不想|不会|不能|觉得|以为|让|叫|给|把|将|对|向|与|和|来|去|在|也|还|都|就|才|却|便|可|愿|只|宁|的|这|那|今日|今天|今夜|刚|方才|亲自|亲口|说话|办事|$))/u);
+            if (benMatch) {
+                const cand = benMatch[1];
+                if (!NON_SELF_BEN_RE.test(cand) && !SELF_TITLE_OCCUPATION_END_RE.test(cand) && !isGenericTitleAlias(cand) && !isDisguise(cand)) {
+                    return cand;
+                }
+            }
+        }
+
         // 2. Check single-char curated self-titles strictly at clause start
         if (stripped.startsWith('朕') && !stripped.startsWith('朕兆')) return '朕';
         if (stripped.startsWith('孤') && !SELF_TITLE_GU_COMPOUND_RE.test(stripped.slice(1)) && SELF_TITLE_GU_FOLLOW_RE.test(stripped.slice(1))) {
@@ -688,6 +706,7 @@ function isValidExplicitSelfTitleCandidate(candidate, graph) {
     if (!candidate) return false;
     if (CURATED_SELF_TITLE_SET.has(candidate)) return true;
     if (candidate.length > 6 || SELF_TITLE_OCCUPATION_END_RE.test(candidate)) return false;
+    if (NON_SELF_BEN_RE.test(candidate)) return false;
     if (isGenericTitleAlias(candidate) || isDisguise(candidate)) return false;
     if (graph?.npcs instanceof Map) {
         for (const [id, npc] of graph.npcs) {
@@ -699,7 +718,7 @@ function isValidExplicitSelfTitleCandidate(candidate, graph) {
 }
 
 /**
- * 纯本地零成本提取角色的显式特色自称（如本座/在下/妾身/老夫/本王/朕）：
+ * 纯本地零成本提取角色的显式特色自称（如本座/在下/妾身/老夫/本王/本小王/朕）：
  * 1) 显式叙述（如「沈星平素自称「本座」」「沈星以「老夫」自称」），单次高置信入账；
  * 2) 明确归属说话人的本人台词内自称，过滤第三人转述、嵌套引语、假设与反讽。
  */
@@ -746,11 +765,13 @@ export function extractVerifiedSelfTitle(prose, graph, floor, presentNpcs = []) 
         const k = `${npcId}\x00${selfTitle}`;
         if (seen.has(k)) return;
         seen.add(k);
+        const cleanEv = String(evidence || '').trim().slice(0, 240);
         out.push({
             npcId,
             selfTitle,
             explicit,
-            evidence: String(evidence || '').trim().slice(0, 240)
+            rename: Boolean(explicit && EXPLICIT_RENAME_CUE_RE.test(cleanEv)),
+            evidence: cleanEv
         });
     };
 
@@ -797,7 +818,8 @@ export function extractVerifiedSelfTitle(prose, graph, floor, presentNpcs = []) 
             if (SELF_TITLE_NARRATION_REJECT_RE.test(prefix)) continue;
             const npcId = resolveSpeaker(sm[1]);
             if (!npcId) continue;
-            const found = matchDialogueSelfTitle(sm[2]);
+            const existingTitle = String(graph.getNpcProfileAtFloor?.(npcId, floor)?.selfTitle || '').trim();
+            const found = matchDialogueSelfTitle(sm[2], existingTitle);
             if (!found) continue;
             pushItem(npcId, found, false, sent);
         }
@@ -807,10 +829,10 @@ export function extractVerifiedSelfTitle(prose, graph, floor, presentNpcs = []) 
 }
 
 /**
- * 将已核验的特色自称写回 profile.selfTitle：
- * - 人工修改过的 selfTitle 受保护，绝不被剧情自动覆盖；
- * - 显式叙述（X自称「Y」）立即写入；
- * - 台词观察到的自称需跨 >= 2 楼累计出现（通过 graph._selfTitleCandidates）才写入，防偶发戏称/模仿抖动；
+ * 将已核验的特色自称写回 profile.selfTitleLog 与「最近常用」profile.selfTitle：
+ * - 人工修改作为当前最高权重基准（同楼/早楼不被剧情覆盖；后续单次偶发记为偶用变体，显式改口或跨多楼持续改称可自然演进）；
+ * - 显式叙述（X自称「Y」）或已有自称时的本人台词直接记入使用记录，由「最近常用」加权防抖决定主自称与偶用变体；
+ * - 尚无自称时，台词观察到的自称需跨 >= 2 楼累计出现（通过 graph._selfTitleCandidates）才写入，防偶发戏称/模仿抖动；
  * - 对 noNewFacts / metadataOnly 空白轮次可传 allowDialogue:false 仅允许显式叙述写入。
  */
 export function applyVerifiedSelfTitle(graph, prose, floor, presentNpcs = [], originEvent = null, { allowDialogue = true } = {}) {
@@ -825,52 +847,36 @@ export function applyVerifiedSelfTitle(graph, prose, floor, presentNpcs = [], or
         const npc = graph.npcs?.get(item.npcId);
         if (!npc || graph.isNpcArchived?.(item.npcId) || graph.findExcludedNpc?.(item.npcId)) continue;
 
-        // Protect manual selfTitle edits against automated overwrite
-        const prof = npc.profile;
-        let manualSelfTitleLocked = false;
-        if (prof && !prof.allowUpdates?.includes('selfTitle')) {
-            const revs = Array.isArray(prof.revisions) ? prof.revisions : [];
-            let foundRev = false;
-            for (let i = revs.length - 1; i >= 0; i--) {
-                const rev = revs[i];
-                if (!rev || rev.floor > floor) continue;
-                if ((rev.next && Object.hasOwn(rev.next, 'selfTitle')) || (rev.prev && Object.hasOwn(rev.prev, 'selfTitle'))) {
-                    manualSelfTitleLocked = rev.source === 'manual';
-                    foundRev = true;
-                    break;
-                }
-            }
-            if (!foundRev && prof.baselineSources?.selfTitle === 'manual') {
-                manualSelfTitleLocked = true;
-            }
-        }
-        if (manualSelfTitleLocked) continue;
-
         const currentTitle = String(graph.getNpcProfileAtFloor?.(item.npcId, floor)?.selfTitle || '').trim();
-        if (currentTitle === item.selfTitle) continue;
 
-        let shouldWrite = Boolean(item.explicit);
-        if (!shouldWrite) {
+        // First-time dialogue-observed self-title when NPC has no selfTitle yet still stages across >= 2 distinct floors.
+        if (!currentTitle && !item.explicit) {
             const candKey = `${item.npcId}\x00${item.selfTitle}`;
             const floors = graph._selfTitleCandidates.get(candKey) || new Set();
             floors.add(floor);
             graph._selfTitleCandidates.set(candKey, floors);
-            if (floors.size >= 2) {
-                shouldWrite = true;
-                graph._selfTitleCandidates.delete(candKey);
-            }
+            if (floors.size < 2) continue;
+            graph._selfTitleCandidates.delete(candKey);
         }
-        if (!shouldWrite) continue;
 
-        const res = graph.updateNpcProfile?.(item.npcId, { selfTitle: item.selfTitle }, {
-            floor,
-            source: 'story',
-            recordRevision: true,
-            allowAbilities: false,
-            ...(originEvent ? { originEvent } : {}),
-            ...(item.evidence ? { proofs: { selfTitle: { quote: item.evidence } } } : {})
-        });
-        if (res?.changed) applied++;
+        const res = typeof graph.recordSelfTitleUsage === 'function'
+            ? graph.recordSelfTitleUsage(item.npcId, item.selfTitle, {
+                floor,
+                source: 'story',
+                explicit: Boolean(item.explicit),
+                rename: Boolean(item.rename),
+                ...(originEvent ? { originEvent } : {}),
+                ...(item.evidence ? { evidence: item.evidence } : {})
+            })
+            : graph.updateNpcProfile?.(item.npcId, { selfTitle: item.selfTitle }, {
+                floor,
+                source: 'story',
+                recordRevision: true,
+                allowAbilities: false,
+                ...(originEvent ? { originEvent } : {}),
+                ...(item.evidence ? { proofs: { selfTitle: { quote: item.evidence } } } : {})
+            });
+        if (res?.primaryChanged || (!res?.usage && res?.changed)) applied++;
     }
     return applied;
 }

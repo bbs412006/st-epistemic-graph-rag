@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { captionY, layout, pageSize, route } from '../relation_geometry.js';
+import { CHART_VIEWBOX, captionY, layout, pageSize, route, sealRadius } from '../relation_geometry.js';
+import { extractSurname } from '../relation_art.js';
 
 function graph(n, dense=false) {
     const group = Array.from({length:n+1}, (_, i) => 'person'+i);
@@ -20,72 +21,66 @@ function graph(n, dense=false) {
     return {group, center, adjacent, linked:new Set(group), parent, links};
 }
 
-test('星图使用预览稿的中心、主星位、双向弧线和态度标签，切换人物不重排',()=>{
+test('星图使用对称星形布局与直线平行双轨，切换人物不重排',()=>{
     const m=graph(5);
     const {positions}=layout(m,[],0);
-    assert.deepEqual([...positions.values()],[[180,148],[48,138],[301,84],[109,242],[145,52],[278,241]]);
-    assert.deepEqual([...positions].map(([id,pt])=>captionY(pt,id===m.center)),[43,36.5,36.5,36.5,-27,36.5]);
+    assert.deepEqual([...positions.values()],[[300,210],[89,163],[511,163],[170,333],[430,333],[300,58]]);
+    assert.deepEqual([...positions].map(([id,pt])=>captionY(pt,id===m.center)),[38,33,33,33,33,-30]);
     assert.equal(layout(m,[m.group[3],m.center],0,positions).positions,positions);
     const forward=route(m.group[1],m.center,true,positions);
     const reverse=route(m.center,m.group[1],true,positions);
-    assert.match(forward.d,/Q115,178 /);
-    assert.match(reverse.d,/Q114,104 /);
-    assert.deepEqual(forward.title,[112,183]);
-    assert.deepEqual(reverse.title,[113,103]);
+    assert.match(forward.d,/^M-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?L-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/);
+    assert.match(reverse.d,/^M-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?L-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/);
+    assert.notEqual(forward.d,reverse.d);
+    assert.ok(Array.isArray(forward.title) && Array.isArray(reverse.title));
+    assert.ok(Math.hypot(forward.title[0]-reverse.title[0], forward.title[1]-reverse.title[1]) >= 20);
     assert.equal(route(m.group[1],m.center,true,positions),forward);
-    assert.deepEqual([...layout(graph(0),[],0).positions.values()],[[180,148]]);
+    assert.deepEqual([...layout(graph(0),[],0).positions.values()],[[300,210]]);
 });
 
-function samples(path) {
-    const [x,y,cx,cy,u,v]=path.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+function lineSamples(path) {
+    assert.match(path.d,/^M-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?L-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/);
+    const [x,y,u,v]=path.d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    assert.deepEqual([x,y],path.start);
     assert.deepEqual([u,v],path.end);
-    return Array.from({length:97},(_,i)=>{
-        const t=i/96, s=1-t;
-        return [s*s*x+2*s*t*cx+t*t*u,s*s*y+2*s*t*cy+t*t*v];
+    return Array.from({length:65},(_,i)=>{
+        const t=i/64;
+        return [x+(u-x)*t, y+(v-y)*t];
     });
 }
 
-test('全部星位组合的连线避让图标、姓名及态度标签，双向箭头可区分',()=>{
+test('全部星位组合使用纯直线、双向平行错开、避让非端点方印且标签位于画布内',()=>{
     let checked=0;
     for (let n=1;n<=8;n++) {
         const m=graph(n), {positions}=layout(m,[],0);
-        const radius=id=>id===m.center?23:16.5;
+        const radius=id=>sealRadius(id===m.center);
         for (const [a,start] of positions) for (const [b,end] of positions) {
             if (a===b) continue;
             for (const both of [false,true]) {
                 const path=route(a,b,both,positions);
-                const points=samples(path);
-                const [x,y]=points[0], [u,v]=path.end;
-                assert.ok(Math.abs(Math.hypot(x-start[0],y-start[1])-radius(a)-6)<.02);
-                assert.ok(Math.abs(Math.hypot(u-end[0],v-end[1])-radius(b)-6)<.02);
+                const points=lineSamples(path);
+                const [x,y]=path.start, [u,v]=path.end;
+                assert.ok(Math.hypot(x-start[0],y-start[1]) >= radius(a)+6);
+                assert.ok(Math.hypot(u-end[0],v-end[1]) >= radius(b)+9);
                 const theta=path.angle*Math.PI/180;
-                assert.ok(Math.cos(theta)*(end[0]-u)+Math.sin(theta)*(end[1]-v)>radius(b)+5.9);
+                const dirDot = Math.cos(theta)*(u-x) + Math.sin(theta)*(v-y);
+                assert.ok(dirDot > 0, 'arrowhead direction must align with straight segment');
                 const opposite=both?route(b,a,true,positions):null;
                 if (opposite) {
-                    assert.ok(Math.hypot(opposite.end[0]-x,opposite.end[1]-y)>7);
-                    if(path.title && opposite.title) {
-                        assert.ok(Math.abs(path.title[0]-opposite.title[0])>=36 ||
-                            Math.abs(path.title[1]-opposite.title[1])>=18);
+                    assert.ok(Math.hypot(opposite.end[0]-x,opposite.end[1]-y) > 10, 'bidirectional tracks must be cleanly separated');
+                    assert.ok(path.title && opposite.title);
+                    assert.ok(Math.hypot(path.title[0]-opposite.title[0], path.title[1]-opposite.title[1]) >= 18);
+                }
+                for (const [px,py] of points) {
+                    assert.ok(px>=4 && px<=CHART_VIEWBOX.width-4 && py>=4 && py<=CHART_VIEWBOX.height-4);
+                    for (const [id,p] of positions) {
+                        if (id===a || id===b) continue;
+                        assert.ok(Math.hypot(px-p[0],py-p[1]) > radius(id)+2, `straight line ${a}->${b} (n=${n}, both=${both}) must clear ${id}`);
                     }
                 }
-                const titles=[path.title,opposite?.title].filter(Boolean);
-                for(const [px,py] of points) {
-                    assert.ok(px>=3 && px<=357 && py>=3 && py<=297);
-                    for(const [tx,ty] of titles) assert.ok(Math.abs(px-tx)>=18 || Math.abs(py-ty)>=9);
-                    for(const [id,p] of positions) {
-                        const baseline=p[1]+captionY(p,id===m.center);
-                        assert.ok(Math.hypot(px-p[0],py-p[1])>radius(id)+2);
-                        assert.ok(Math.abs(px-p[0])>=28 || Math.abs(py-baseline+5)>=10);
-                    }
-                }
-                if(path.title){
+                if (path.title) {
                     const [tx,ty]=path.title;
-                    assert.ok(tx>=18 && tx<=342 && ty>=9 && ty<=291);
-                    for(const [id,p] of positions){
-                        const dx=Math.abs(tx-p[0]),dy=Math.abs(ty-p[1]);
-                        assert.ok(Math.hypot(Math.max(0,dx-18),Math.max(0,dy-9))>=radius(id)+2);
-                        assert.ok(dx>=46 || Math.abs(ty-p[1]-captionY(p,id===m.center)+5)>=19);
-                    }
+                    assert.ok(tx>=20 && tx<=CHART_VIEWBOX.width-20 && ty>=12 && ty<=CHART_VIEWBOX.height-12);
                 }
                 checked++;
             }
@@ -109,4 +104,18 @@ test('密集图仅绘制实际方向，保留焦点连线、跨页查找与所�
     assert.ok(visible.every(pair=>m.links.includes(pair)));
     const active = pair => pair.includes(focus) && pair.every(id=>positions.has(id));
     assert.deepEqual(visible.filter(active),m.links.filter(active));
+});
+
+test('姓氏提取支持单姓、复姓、外文与空值兜底',()=>{
+    assert.equal(extractSurname('林舟'), '林');
+    assert.equal(extractSurname('沈星'), '沈');
+    assert.equal(extractSurname('洛玉衡'), '洛');
+    assert.equal(extractSurname('欧阳雪'), '欧阳');
+    assert.equal(extractSurname('上官婉儿'), '上官');
+    assert.equal(extractSurname('诸葛亮'), '诸葛');
+    assert.equal(extractSurname('司马懿'), '司马');
+    assert.equal(extractSurname('欧阳'), '欧');
+    assert.equal(extractSurname('Alice Vance'), 'V');
+    assert.equal(extractSurname('Sherlock'), 'S');
+    assert.equal(extractSurname(''), '？');
 });

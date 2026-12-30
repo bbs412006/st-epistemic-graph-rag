@@ -1,14 +1,40 @@
-// Read-only geometry for the 360 × 300 relationship star chart. Slots are
-// assigned in registry/BFS order. No character name or ID selects artwork.
-const center = [180, 148];
-const stars = [center, [48,138], [301,84], [109,242], [145,52], [278,241]];
-const crowded = [center, [42,143], [306,65], [110,241], [140,52], [253,241],
-    [316,152], [50,57], [222,55]];
+// Read-only straight-line star geometry for the 600 × 420 relationship chart.
+// Slots sit on left-right symmetric non-antipodal star ellipses so straight
+// chords stay clear of non-endpoint seals and captions without curving.
+export const CHART_VIEWBOX = Object.freeze({ width: 600, height: 420, cx: 300, cy: 210 });
+export const SOLO_VIEWBOX = '0 120 600 180';
+export const FULL_VIEWBOX = '0 0 600 420';
+
+const center = [300, 210];
+// Symmetric 5-satellite star (<= 6 visible nodes): balanced prefix order
+// (left, right, bottom-left, bottom-right, top) so 2..6 nodes all look intentional.
+const stars = [
+    center,
+    [89, 163],
+    [511, 163],
+    [170, 333],
+    [430, 333],
+    [300, 58]
+];
+// Symmetric 8-satellite star (7..9 visible nodes): non-antipodal angles
+// guaranteeing every straight line clears every other seal cleanly.
+const crowded = [
+    center,
+    [106, 112],
+    [494, 112],
+    [66, 247],
+    [534, 247],
+    [166, 348],
+    [434, 348],
+    [238, 50],
+    [362, 50]
+];
 const maxNodes = crowded.length;
-const radius = point => point === center ? 23 : 16.5;
+const radius = point => point === center ? 22 : 18;
 const round = n => Math.round(n * 100) / 100;
 
-export const captionY = (point, isCenter) => isCenter ? 43 : point[1] < 78 ? -27 : 36.5;
+export const sealRadius = isCenter => isCenter ? 22 : 18;
+export const captionY = (point, isCenter) => isCenter ? 38 : point[1] < 85 ? -30 : 33;
 
 // Large graphs reserve two places for a pair chosen from search results.
 export const pageSize = m => m.group.length > maxNodes ? maxNodes - 3 : maxNodes - 1;
@@ -47,158 +73,149 @@ export function layout(m, selected, page, previous) {
     let positions = previous;
     if (previous?.size !== shown.size || ![...shown].every(id => previous.has(id))) {
         const slots = shown.size > stars.length ? crowded : stars;
-        positions = new Map([...shown].map((id,i) => [id,slots[i]]));
+        positions = new Map([...shown].map((id, i) => [id, slots[i]]));
     }
     let cached = pageCache.get(m);
     if (cached?.positions !== positions) {
-        const links = m.links.filter(([a,b]) => shown.has(a) && shown.has(b));
-        cached = {positions, links};
-        pageCache.set(m,cached);
+        const links = m.links.filter(([a, b]) => shown.has(a) && shown.has(b));
+        cached = { positions, links };
+        pageCache.set(m, cached);
     }
-    const {links} = cached;
+    const { links } = cached;
     const visible = links.length > 14 ? focusLinks(m, shown, links, selected[0]) : links;
     return { positions, visible, sparse: visible.length < links.length };
 }
 
-// Art-directed curves and stance labels for the five principal satellites.
-// Controls are keyed by slot indices, independent of the data in the chart.
-const anchors = {
-    10: [[115,178],[112,183]], 1: [[114,104],[113,103]],
-    20: [[221,95],[228,86]], 4: [[182,96],[198,95]],
-    14: [[91,78],[79,78]], 30: [[123,189],[114,204]],
-    35: [[199,263],[195,270]], 42: [[223,49],[229,41]]
-};
-
-function trim(p, c) {
-    const ratio = (radius(p)+6) / Math.hypot(c[0]-p[0], c[1]-p[1]);
-    return [round(p[0]+(c[0]-p[0])*ratio), round(p[1]+(c[1]-p[1])*ratio)];
-}
-
-function curve(from, to, control) {
-    return {start: trim(from,control), end: trim(to,control), control};
-}
-
-function sample({start,control,end}, t) {
-    const s=1-t;
-    return [s*s*start[0] + 2*t*s*control[0] + t*t*end[0], s*s*start[1] + 2*t*s*control[1] + t*t*end[1]];
-}
-
-// Leave room for the names as well as the medals. Include both endpoints:
-// a nearly vertical link must bend around its own label.
-function clear([x,y], nodes, w=0, h=0) {
-    if (x < 4+w || x > 356-w || y < 4+h || y > 296-h) return false;
+function pointClear([x, y], nodes, w = 28, h = 11) {
+    if (x < 6 + w || x > CHART_VIEWBOX.width - 6 - w || y < 6 + h || y > CHART_VIEWBOX.height - 6 - h) {
+        return false;
+    }
     for (const n of nodes) {
-        const dx=Math.abs(n[0]-x), dy=Math.abs(n[1]-y);
-        if (dx>=w+31) continue;
-        if (Math.abs(n[1]+captionY(n,n===center)-5-y) < h+12) return false;
-        const ox=Math.max(0,dx-w), oy=Math.max(0,dy-h);
-        if (ox*ox+oy*oy < (radius(n)+4)**2) return false;
+        const r = radius(n);
+        const dx = Math.abs(n[0] - x);
+        const dy = Math.abs(n[1] - y);
+        // Clear of seal square + breathing room
+        if (dx < r + w + 4 && dy < r + h + 4) return false;
+        // Clear of character caption
+        const capCenterY = n[1] + captionY(n, n === center);
+        if (dx < 30 + w && Math.abs(y - capCenterY) < 9 + h) return false;
     }
     return true;
 }
 
-function overlaps(path,[x,y]) {
-    for (let i=0; i<=32; i++) {
-        const [u,v]=sample(path,i/32);
-        if (Math.abs(u-x)<20 && Math.abs(v-y)<11) return true;
-    }
-    return false;
+function segmentMid(start, end, t) {
+    return [
+        round(start[0] + (end[0] - start[0]) * t),
+        round(start[1] + (end[1] - start[1]) * t)
+    ];
 }
 
-// Keep attitude tags off arrows and nameplates. A tight pair can fall back
-// to the two full stance labels in the detail card.
-function labelFor({start,control,end}, nodes, reverse) {
-    const path={start,control,end};
-    const [u,v]=end, [x,y]=start;
-    const side = Math.sign((u-x)*(control[1]-y) - (v-y)*(control[0]-x)) || 1;
-    for (const t of [.5,.33,.67,.18,.82]) {
-        const mid=sample(path,t);
-        const angle=Math.atan2((1-t)*(control[1]-y)+t*(v-control[1]),
-                               (1-t)*(control[0]-x)+t*(u-control[0]));
-        const nx=-Math.sin(angle)*side, ny=Math.cos(angle)*side;
-        const pad=18*Math.abs(nx)+9*Math.abs(ny)+3;
-        for (const d of [pad,-pad,pad+8,-pad-8]) {
-            const point=[round(mid[0]+nx*d),round(mid[1]+ny*d)];
-            if (!clear(point,nodes,18,9)) continue;
-            if (reverse?.title && Math.abs(point[0]-reverse.title[0])<38 && Math.abs(point[1]-reverse.title[1])<20) continue;
-            if (!overlaps(path,point) && !(reverse && overlaps(reverse,point))) return point;
-        }
-    }
-    return null;
-}
+function labelForSegment(seg, nodes, reverseSeg) {
+    const { start, end, nx, ny, both } = seg;
+    const fractions = both ? [0.36, 0.42, 0.30, 0.52, 0.62, 0.25] : [0.50, 0.42, 0.58, 0.34, 0.66];
+    const shifts = both ? [12, 16, 8, 20, 4, -8] : [0, 8, -8, 14, -14];
 
-// Keep two directions in the same relative order at both ends. Unlike a
-// fixed mirror this permits both arrows to pass on one side of an obstacle.
-function separated(p,q) {
-    const [x,y]=p.start,[u,v]=p.end,[i,j]=q.start,[k,l]=q.end;
-    return Math.hypot(x-i,y-j)>7 && Math.hypot(u-k,v-l)>7 &&
-        ((x-i)*(v-y)-(y-j)*(u-x))*((u-k)*(v-y)-(v-l)*(u-x))>0;
-}
-
-// Sample the endpoints and midpoint first to discard obstructed candidates
-// early. The 33 samples cover the entire segment including the arrow tip.
-const checks = [0,1,.5];
-for (let n=4;n<=32;n*=2) for (let i=1;i<n;i+=2) checks.push(i/n);
-
-function plan(nodes,i,j,both) {
-    const from=nodes[i], to=nodes[j];
-    const fixed=nodes.length<=stars.length && anchors[i*10+j];
-    const back=anchors[j*10+i];
-    if (fixed && (!both || back)) {
-        const p=curve(from,to,fixed[0]);
-        if (!overlaps(p,fixed[1])) p.title=fixed[1];
-        if (!both) return [p];
-        const q=curve(to,from,back[0]);
-        q.title=back[1];
-        return [p,q];
-    }
-    const dx=to[0]-from[0], dy=to[1]-from[1], len=Math.hypot(dx,dy);
-    const turns=both ? [len*.18,12,22] : [len*.09];
-    for (let bend=6;bend<=280;bend+=7) turns.push(bend);
-    const valid=[];
-    for (const magnitude of turns) {
-        for (const t of [.5,.27,.73,.14,.86,.04,.96]) {
-            if ((len*t)**2+magnitude**2 < (radius(from)+7)**2 ||
-                (len*(1-t))**2+magnitude**2 < (radius(to)+7)**2) continue;
-            for (const bend of [magnitude,-magnitude]) {
-                const c=[round(from[0]+dx*t-dy*bend/len), round(from[1]+dy*t+dx*bend/len)];
-                const p=curve(from,to,c);
-                if (!checks.every(t=>clear(sample(p,t),nodes))) continue;
-                if (!both) return [p];
-                const match=valid.find(q=>separated(p,q));
-                if (match) return [match,curve(to,from,c)];
-                valid.push(p);
+    for (const shift of shifts) {
+        for (const t of fractions) {
+            const base = segmentMid(start, end, t);
+            const pt = [round(base[0] + nx * shift), round(base[1] + ny * shift)];
+            if (!pointClear(pt, nodes, 32, 11)) continue;
+            if (reverseSeg?.title) {
+                if (Math.abs(pt[0] - reverseSeg.title[0]) < 78 && Math.abs(pt[1] - reverseSeg.title[1]) < 25) {
+                    continue;
+                }
             }
+            return pt;
         }
     }
-    throw Error('Invalid relationship chart slots');
+    // Second pass with slightly relaxed node padding while still enforcing
+    // strict mutual separation between reverse bidirectional tags.
+    for (const shift of [14, 18, 10, 22, -12]) {
+        for (const t of [0.34, 0.66, 0.28, 0.72, 0.44, 0.56]) {
+            const base = segmentMid(start, end, t);
+            const pt = [round(base[0] + nx * shift), round(base[1] + ny * shift)];
+            if (!pointClear(pt, nodes, 22, 9)) continue;
+            if (reverseSeg?.title) {
+                if (Math.abs(pt[0] - reverseSeg.title[0]) < 76 && Math.abs(pt[1] - reverseSeg.title[1]) < 24) {
+                    continue;
+                }
+            }
+            return pt;
+        }
+    }
+    // Graceful fallback directly on the staggered straight segment so inline
+    // relationship tags stay visible even in tight 9-node meshes.
+    const fallbackBase = segmentMid(start, end, both ? 0.34 : 0.50);
+    const shift = both ? 13 : 0;
+    return [
+        round(Math.max(40, Math.min(CHART_VIEWBOX.width - 40, fallbackBase[0] + nx * shift))),
+        round(Math.max(18, Math.min(CHART_VIEWBOX.height - 18, fallbackBase[1] + ny * shift)))
+    ];
 }
 
-function draw({start,control,end,title}) {
+function straightSegment(from, to, both) {
+    const dx = to[0] - from[0];
+    const dy = to[1] - from[1];
+    const len = Math.hypot(dx, dy) || 1;
+    const ux = dx / len;
+    const uy = dy / len;
+    // Right-hand normal separates A->B and B->A symmetrically into parallel tracks.
+    const nx = -uy;
+    const ny = ux;
+    const offset = both ? 6.5 : 0;
+    const startPad = radius(from) + 7;
+    const endPad = radius(to) + 10;
+
+    const start = [
+        round(from[0] + ux * startPad + nx * offset),
+        round(from[1] + uy * startPad + ny * offset)
+    ];
+    const end = [
+        round(to[0] - ux * endPad + nx * offset),
+        round(to[1] - uy * endPad + ny * offset)
+    ];
+    return { start, end, ux, uy, nx, ny, both };
+}
+
+function finalize(seg) {
+    const { start, end, title } = seg;
     return {
-        d:'M'+start+'Q'+control+' '+end, end, title,
-        angle:Math.atan2(end[1]-control[1],end[0]-control[0])*180/Math.PI,
+        d: `M${start[0]},${start[1]}L${end[0]},${end[1]}`,
+        start,
+        end,
+        title,
+        angle: round(Math.atan2(end[1] - start[1], end[0] - start[0]) * 180 / Math.PI)
     };
 }
 
 // The cache contains only anonymous SVG geometry, bounded by slot count.
 // Reciprocal pairs are solved together, independent of query order.
 const pathCache = new Map();
-export function route(a,b,both,positions) {
-    const n=positions.size;
-    const slots=n>stars.length ? crowded : stars;
-    const i=slots.indexOf(positions.get(a)), j=slots.indexOf(positions.get(b));
-    const reversed=both && i>j;
-    const from=reversed ? j : i, to=reversed ? i : j;
-    const key=n*1000+from*100+to*10+(both?1:0);
-    let paths=pathCache.get(key);
-    if (!paths) {
-        const nodes=slots.slice(0,n);
-        const [p,q]=plan(nodes,from,to,both);
-        p.title??=labelFor(p,nodes,q);
-        if (q) q.title??=labelFor(q,nodes,p);
-        paths=q ? [draw(p),draw(q)] : [draw(p)];
-        pathCache.set(key,paths);
+export function route(a, b, both, positions) {
+    const n = positions.size;
+    const slots = n > stars.length ? crowded : stars;
+    const i = slots.indexOf(positions.get(a));
+    const j = slots.indexOf(positions.get(b));
+    if (i < 0 || j < 0) {
+        const from = positions.get(a);
+        const to = positions.get(b);
+        const seg = straightSegment(from, to, both);
+        seg.title = labelForSegment(seg, [...positions.values()], null);
+        return finalize(seg);
     }
-    return paths[reversed?1:0];
+    const reversed = both && i > j;
+    const fromIdx = reversed ? j : i;
+    const toIdx = reversed ? i : j;
+    const key = n * 1000 + fromIdx * 100 + toIdx * 10 + (both ? 1 : 0);
+    let paths = pathCache.get(key);
+    if (!paths) {
+        const nodes = slots.slice(0, n);
+        const p = straightSegment(nodes[fromIdx], nodes[toIdx], both);
+        const q = both ? straightSegment(nodes[toIdx], nodes[fromIdx], true) : null;
+        p.title = labelForSegment(p, nodes, null);
+        if (q) q.title = labelForSegment(q, nodes, p);
+        paths = q ? [finalize(p), finalize(q)] : [finalize(p)];
+        pathCache.set(key, paths);
+    }
+    return paths[reversed ? 1 : 0];
 }

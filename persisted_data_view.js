@@ -134,7 +134,11 @@ function buildActorsSection(graph) {
             }
         }
         const profile = npc.profile || {};
-        const selfTitle = sanitizeSelfTitle(profile.selfTitle);
+        const projectedProfile = typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(id) : profile;
+        const selfTitle = sanitizeSelfTitle(projectedProfile?.selfTitle ?? profile.selfTitle);
+        const selfTitleVariants = Array.isArray(projectedProfile?.selfTitleVariants)
+            ? projectedProfile.selfTitleVariants.filter(v => v && v !== selfTitle)
+            : [];
         const profilePairs = [];
         for (const key of (Array.isArray(PROFILE_FIELDS) ? PROFILE_FIELDS : [])) {
             const v = key === 'selfTitle' ? selfTitle : profile[key];
@@ -147,9 +151,15 @@ function buildActorsSection(graph) {
                 });
             }
         }
+        const projectedRels = typeof graph.getNpcRelationsAtFloor === 'function'
+            ? (graph.getNpcRelationsAtFloor(id, Infinity) || {})
+            : (npc.relations || {});
         const relations = [];
-        for (const [target, rel] of Object.entries(npc.relations || {})) {
+        for (const [target, rel] of Object.entries(projectedRels)) {
             if (!rel || typeof rel !== 'object') continue;
+            const addrVariants = Array.isArray(rel.addressVariants)
+                ? rel.addressVariants.filter(v => v && v !== rel.addressAs)
+                : [];
             relations.push({
                 target,
                 targetName: graph.npcs?.get(target)?.name || target,
@@ -157,6 +167,7 @@ function buildActorsSection(graph) {
                 stance: rel.stance || '',
                 trust: rel.trust || '',
                 addressAs: rel.addressAs || '',
+                ...(addrVariants.length ? { addressVariants: addrVariants } : {}),
                 note: clip(rel.note || '', 120)
             });
         }
@@ -174,6 +185,7 @@ function buildActorsSection(graph) {
             archived: Boolean(npc.archived || archivedSet.has(id)),
             aliases: Array.isArray(npc.aliases) ? [...npc.aliases] : [],
             selfTitle,
+            ...(selfTitleVariants.length ? { selfTitleVariants } : {}),
             abilities: Array.isArray(npc.abilities) ? [...npc.abilities] : [],
             heldCount,
             forgottenCount,
@@ -196,12 +208,18 @@ function buildActorsSection(graph) {
             : (edgeMap instanceof Map ? edgeMap.size
                 : (actor.knowledge instanceof Map ? actor.knowledge.size
                     : (Array.isArray(actor.knowledge) ? actor.knowledge.length : 0)));
+        const pProf = typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(pid) : actor.profile;
+        const pSelfTitle = sanitizeSelfTitle(pProf?.selfTitle ?? actor.profile?.selfTitle);
+        const pSelfVariants = Array.isArray(pProf?.selfTitleVariants)
+            ? pProf.selfTitleVariants.filter(v => v && v !== pSelfTitle)
+            : [];
         personas.push({
             id: pid,
             name: actor.name || pid,
             active: pid === activePersonaId,
             aliases: Array.isArray(actor.aliases) ? [...actor.aliases] : [],
-            selfTitle: sanitizeSelfTitle(actor.profile?.selfTitle),
+            selfTitle: pSelfTitle,
+            ...(pSelfVariants.length ? { selfTitleVariants: pSelfVariants } : {}),
             knowledgeCount,
             relationCount: actor.relations ? Object.keys(actor.relations).length : 0
         });

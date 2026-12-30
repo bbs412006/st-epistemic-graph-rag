@@ -2,7 +2,15 @@
 import { createNullDict, hasOwn } from './graph_primitives.js';
 import { relationLabels, relationSentences, verifiedAttitude } from './relation_evidence.js';
 import { isPersonaReference } from './persona_identity.js';
-import { readRelation, rebaseRelation, relationAt, writeRelation, pruneRelationFactIds } from './relation_history.js';
+import {
+    readRelation,
+    rebaseRelation,
+    relationAt,
+    writeRelation,
+    pruneRelationFactIds,
+    recordRelationAddressUsage,
+    removeRelationAddressVariant
+} from './relation_history.js';
 
 
 export function resolveRelationTarget(graph, name, floor = null, { legacy = false } = {}) {
@@ -67,6 +75,69 @@ export function _writeRelation(graph, fromNpcId, targetName, patch, options) {
     return { changed, npcId: owner, owner, target, relation: readRelation(changed ? relation : existing) };
 }
 
+export function recordAddressUsage(graph, fromNpcId, targetName, term, options = {}) {
+    const raw = typeof targetName === 'string' ? targetName.trim() : '';
+    if (!raw || typeof term !== 'string' || !term.trim()) {
+        return { changed: false, primaryChanged: false, usage: null };
+    }
+    const manual = options.source === 'manual';
+    const floor = Number.isInteger(options.floor) ? options.floor : null;
+    const owner = graph._relationOwner(fromNpcId, manual ? null : floor, false);
+    const person = owner ? graph.npcs.get(owner) : null;
+    if (!owner || !person) return { changed: false, primaryChanged: false, usage: null };
+    const rels = person.relations;
+    const literal = manual && hasOwn(rels, raw);
+    const target = literal ? raw : graph.resolveRelationTarget(raw, manual ? null : floor);
+    if (!target || owner === target || graph.findExcludedNpc(target)) {
+        return { changed: false, primaryChanged: false, usage: null };
+    }
+    if (!manual && (graph.archivedNpcs.has(owner) || graph.archivedNpcs.has(target))) {
+        return { changed: false, primaryChanged: false, usage: null };
+    }
+    const existing = hasOwn(rels, target) ? rels[target] : null;
+    const liveOrigin = options.originEvent && graph.events?.has?.(options.originEvent) ? options.originEvent : '';
+    const projectBefore = existing
+        ? (rev => validRelationRevision(graph, owner, rev, floor) ? rev.next : null)
+        : null;
+    const res = recordRelationAddressUsage(existing, term, {
+        ...options,
+        originEvent: liveOrigin,
+        ...(projectBefore ? { projectBefore } : {})
+    });
+    if (res.changed) {
+        if (!rels || Object.getPrototypeOf(rels) !== null) {
+            person.relations = Object.assign(createNullDict(), rels);
+        }
+        if (res.relation) person.relations[target] = res.relation;
+        graph.graphVersion++;
+    }
+    return {
+        changed: res.changed,
+        primaryChanged: res.primaryChanged,
+        npcId: owner,
+        owner,
+        target,
+        usage: res.usage,
+        relation: res.relation
+    };
+}
+
+export function removeAddressVariant(graph, fromNpcId, targetName, term) {
+    const raw = typeof targetName === 'string' ? targetName.trim() : '';
+    if (!raw || typeof term !== 'string' || !term.trim()) return { changed: false };
+    const owner = graph._relationOwner(fromNpcId, null, false);
+    const person = owner ? graph.npcs.get(owner) : null;
+    if (!owner || !person?.relations) return { changed: false };
+    const target = hasOwn(person.relations, raw) ? raw : graph.resolveRelationTarget(raw, null);
+    if (!target || !hasOwn(person.relations, target)) return { changed: false };
+    const res = removeRelationAddressVariant(person.relations[target], term);
+    if (res.changed && res.relation) {
+        person.relations[target] = res.relation;
+        graph.graphVersion++;
+    }
+    return { changed: res.changed, owner, target, relation: res.relation };
+}
+
 // Read against the owner at the original floor. Later disclosures cannot
 // justify a change in the past. Revocation and invalidated sources also apply
 // to old relationships restored from a swipe snapshot or merged backup.
@@ -88,6 +159,23 @@ export function validRelationRevision(graph,ownerId,rev,maxFloor=Infinity) {
     if (rev.floor===maxFloor) return true;
     const live=graph._evidenceAt(ownerId,id,maxFloor);
     return !!live && !live.forgotten && live.confidence!==0;
+}
+
+function validUsageEntry(graph, ownerId, entry, maxFloor = Infinity) {
+    if (!entry || entry.floor > maxFloor) return false;
+    if (entry.source === 'manual' || entry.source === 'lorebook') return true;
+    if (entry.originEvent) {
+        const ev = graph.events.get(entry.originEvent);
+        if (!ev || ev.sourceDeleted || graph.isEventSourceDeleted(ev)) return false;
+    }
+    const id = entry.evidenceFactId;
+    if (id) {
+        const f = graph.facts.get(id);
+        if (!f || f.authorOriginalContent || f.evidenceIssue || f.sourceDeleted) return false;
+        const edge = graph._evidenceAt(ownerId, id, maxFloor);
+        if (!edge || edge.forgotten || edge.confidence === 0) return false;
+    }
+    return true;
 }
 
 // Pre-v3 generated suggestions had no per-field proof. Verify them only
@@ -122,7 +210,7 @@ export function getNpcRelationsAtFloor(graph, npcId, maxFloor = Infinity, forPro
             if (!forPrompt || rev.evidence || rev.source==='manual' || rev.source==='lorebook') return rev.next;
             legacy ??= legacyProjection(graph,id,readSource);
             return legacy(rev,target);
-        });
+        }, entry => validUsageEntry(graph, id, entry, maxFloor));
         if (state) out[target] = state;
     }
     return out;
@@ -144,6 +232,9 @@ export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, rea
                 return Boolean(edge && !edge.forgotten && edge.confidence !== 0);
             })
             : [];
+        const safeVariants = Array.isArray(row.addressVariants)
+            ? row.addressVariants.map(v => graph._safeRelationText(v)).filter(Boolean)
+            : [];
         const entry = {
             stance: graph._safeRelationText(row.stance),
             trust: graph._safeRelationText(row.trust),
@@ -152,6 +243,7 @@ export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, rea
             ...(row.kind && { kind: graph._safeRelationText(row.kind) }),
             ...(row.polarity && { polarity: row.polarity }),
             ...(row.addressAs && { addressAs: graph._safeRelationText(row.addressAs) }),
+            ...(safeVariants.length && { addressVariants: safeVariants }),
             ...(verifiedKeyIds.length && { keyFactIds: verifiedKeyIds })
         };
         out[display] = entry;
@@ -169,7 +261,9 @@ export function _safeRelationText(graph, raw) {
 export function _rebaseRelations(graph, keep, shiftAfter = Infinity) {
     for (const [, owner] of graph._relationOwners()) {
         for (const [target, rel] of Object.entries(owner?.relations || {})) {
-            const changed = !rel?.historyVersion || rel.revisions?.some(r => !keep(r) || r.floor > shiftAfter);
+            const changed = !rel?.historyVersion ||
+                rel.revisions?.some(r => !keep(r) || r.floor > shiftAfter) ||
+                rel.addressLog?.some(e => !keep(e) || e.floor > shiftAfter);
             if (!changed) continue;
             const rebased = rebaseRelation(rel, keep, shiftAfter);
             if (rebased) owner.relations[target] = rebased;

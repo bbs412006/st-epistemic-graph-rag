@@ -749,7 +749,17 @@ export function characterContinuityState(graph, id, maxFloor = Infinity) {
     };
 
     const identitySlot = makeSlot('identity', base.identity);
-    const selfTitleSlot = makeSlot('selfTitle', base.selfTitle);
+    const rawSelfTitleSlot = makeSlot('selfTitle', base.selfTitle);
+    const selfTitleVariants = Array.isArray(base.selfTitleVariants)
+        ? base.selfTitleVariants.filter(v => v && v !== rawSelfTitleSlot?.value)
+        : [];
+    const selfTitleSlot = rawSelfTitleSlot
+        ? {
+            ...rawSelfTitleSlot,
+            ...(selfTitleVariants.length ? { variants: selfTitleVariants } : {}),
+            ...(base.selfTitleUsage ? { usage: base.selfTitleUsage } : {})
+        }
+        : null;
     const affiliationSlot = makeSlot('affiliation', base.affiliation);
     let roleSlot = makeSlot('role', '');
     let officeSlot = makeSlot('office', '');
@@ -864,6 +874,7 @@ export function characterContinuityState(graph, id, maxFloor = Infinity) {
             stance: r.stance || '',
             trust: r.trust || '',
             addressAs: r.addressAs || '',
+            ...(Array.isArray(r.addressVariants) && r.addressVariants.length ? { addressVariants: [...r.addressVariants] } : {}),
             polarity: r.polarity || 'neutral',
             note: r.note || '',
             floor: Number.isInteger(r.updatedAtMsg) ? r.updatedAtMsg : null
@@ -910,6 +921,7 @@ export function effectiveProfileProjection(graph, id, maxFloor = Infinity) {
     return {
         identity: state.stable.identity?.value || '',
         selfTitle: state.stable.selfTitle?.value || '',
+        selfTitleVariants: Array.isArray(state.stable.selfTitle?.variants) ? [...state.stable.selfTitle.variants] : [],
         affiliation: state.stable.affiliation?.value || '',
         role: state.stable.role?.value || '',
         office: state.dynamic.office?.value || '',

@@ -8,7 +8,7 @@ import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { reviewTurn } from './turn_review.js';
 import { restorePlayerKnowledge } from './grant_review.js';
 import { stripEndPunct } from './text_norm.js';
-import { normalizeSelfTitle } from './relation_evidence.js';
+import { EXPLICIT_RENAME_CUE_RE, normalizeSelfTitle } from './relation_evidence.js';
 
 const text=v=>typeof v==='string'?v.trim():'';
 const rows=v=>Array.isArray(v)?v:[];
@@ -434,7 +434,13 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
                 const ownerDialogueHasSelf = /[“「『"]([^”」』"]*)[”」』"]/u.test(strippedInner) &&
                     new RegExp(`[“「『"][^”」』"]*${escapedSelf}[^”」』"]*[”」』"]`, 'u').test(strippedInner);
                 if (explicitSelfNarration || ownerDialogueHasSelf) {
-                    selfTitleEntries.push({ id, fields: { selfTitle: normSelf }, quote: span.matched, hidden: false });
+                    selfTitleEntries.push({
+                        id,
+                        term: normSelf,
+                        quote: span.matched,
+                        explicit: explicitSelfNarration,
+                        rename: explicitSelfNarration && EXPLICIT_RENAME_CUE_RE.test(span.matched)
+                    });
                 }
             }
         }
@@ -455,7 +461,6 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
             s.fields[key]=value;
         }
     }
-    if (selfTitleEntries.length) statements.push(...selfTitleEntries);
     const results=[];
     // Freeze scope once. Replaying evidence for a previously blank slot
     // must still record later changes and allow their independent removal.
@@ -509,6 +514,29 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
         }
         const out=graph.updateNpcProfile(id,fields,{floor,source:'story',originEvent,proofs,allowAbilities:false});
         if (out?.changed) results.push({npc:id,...fields});
+    }
+    for (const entry of selfTitleEntries) {
+        const { id, term, quote, explicit, rename } = entry;
+        if (baselines && !baselines.has(id)) {
+            if (initialProfiles) continue;
+            baselines.set(id, graph.getNpcProfile(id));
+        }
+        const baseline = baselines?.get(id);
+        if ((baseline && (baseline.selfTitle || (baseline.manualFloors?.selfTitle ?? -Infinity) >= floor)) ||
+            hidden.test(term) ||
+            restricted.some(t => t.includes(term) || (t.length >= 2 && term.includes(t)))) {
+            continue;
+        }
+        if (!graph.npcs.has(id)) {
+            const ensured = graph.ensureNpc(id, id, [], { origin: 'auto' });
+            if (ensured && (onSeedNpc || onNewNpc)) (onSeedNpc || onNewNpc)(ensured);
+        } else if (onSeedNpc) {
+            onSeedNpc(id);
+        }
+        const out = typeof graph.recordSelfTitleUsage === 'function'
+            ? graph.recordSelfTitleUsage(id, term, { floor, source: 'story', explicit, rename, originEvent, evidence: quote })
+            : graph.updateNpcProfile(id, { selfTitle: term }, { floor, source: 'story', originEvent, proofs: { selfTitle: { quote } }, allowAbilities: false });
+        if (out?.primaryChanged || (!out?.usage && out?.changed)) results.push({ npc: id, selfTitle: out.primary || term });
     }
     return results;
 }

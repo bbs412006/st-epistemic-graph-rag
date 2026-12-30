@@ -2,7 +2,8 @@ import { refreshSkills } from './ability_history.js';
 // Role registration, alias ownership, merges and exclusions.
 import {noteAlias, protectAlias, provenCount, mergeAliasProofs, mergeObservations} from './alias_sources.js';
 import {isDisguise} from './character_identity.js';
-import { GROUP_TERMS, MAX_REJECTED_ALIASES, PROFILE_FIELDS, cloneNpcProfile, createNullDict, emptyNpcProfile, hasOwn, isGenericTitleAlias, sanitizeProfileText } from './graph_primitives.js';
+import { GROUP_TERMS, MAX_REJECTED_ALIASES, PROFILE_FIELDS, cloneNpcProfile, createNullDict, emptyNpcProfile, hasOwn, isGenericTitleAlias, sanitizeProfileText, sanitizeSelfTitle } from './graph_primitives.js';
+import { mergeUsageLogs } from './address_usage.js';
 import { getReadIndex } from './graph_read_index.js';
 import { mergeRelationHistory } from './relation_history.js';
 import { remapCommitmentBranch, remapCommitmentPeople } from './commitment_history.js';
@@ -437,6 +438,8 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
             dstProf.revisions = [...dstProf.revisions, ...srcNpc.profile.revisions.map(r => ({ ...r, prev: { ...(r.prev || {}) } }))]
                 .sort((a, b) => a.floor - b.floor);
         }
+        const mergedSelfTitleLog = mergeUsageLogs(dstProf.selfTitleLog, srcNpc.profile.selfTitleLog, sanitizeSelfTitle);
+        if (mergedSelfTitleLog.length) dstProf.selfTitleLog = mergedSelfTitleLog;
         if (Number.isInteger(srcNpc.profile.updatedAtMsg)) {
             dstProf.updatedAtMsg = Number.isInteger(dstProf.updatedAtMsg)
                 ? Math.max(dstProf.updatedAtMsg, srcNpc.profile.updatedAtMsg)

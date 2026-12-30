@@ -1,5 +1,5 @@
-// Fixed line art for the constellation. Each chart owns one SVG backdrop.
-// Never substitute chat names or style values into the illustration.
+// Fixed line art for the relation star chart and compact inspector emblems.
+// Never substitute chat names or style values into the static illustration.
 const emblems = {
     u:'<path d="M2 15.5h20l-3 4H5z" fill="currentColor" fill-opacity=".24"/><path d="M12.5 2.4L5 13h7.5zM15 5.4l4.7 7.6H15zM3 21.8q3-1.7 6 0 3-1.7 6 0 3-1.7 6 0"/>',
     s:'<path d="M11.3 2.5c.7 6.8 1.7 8.1 8.2 9-6.5.9-7.5 2.2-8.2 9.2-.9-7-2-8.3-8.5-9.2 6.5-.9 7.6-2.2 8.5-9z" fill="currentColor" fill-opacity=".2"/><path d="M19 2v5M16.5 4.5h5M19.8 17.4v3.7M18 19.2h3.6"/>',
@@ -17,45 +17,84 @@ export const glyph = mark => `<g fill="none" stroke="currentColor" stroke-width=
 const medals = new Map(marks.map(k=>[k,`<span class="egm-rc-medal" data-star="${k}" aria-hidden="true"><svg viewBox="0 0 24 24">${glyph(k)}</svg></span>`]));
 export const medal = k => medals.get(k) || '';
 
-let artwork;
-function buildSky() {
-    let seed = 1872;
-    const roll = () => ((seed=Math.imul(16807,seed)>>>0)%100000)/100000;
-    // Group pinpoints and compass graduations into paths rather than mounting
-    // several hundred individual SVG objects on the phone.
-    const stars = ['', '', '', ''], ticks = ['', '', ''];
-    for (let i=0;i<198;i++) {
-        const x = Math.floor(roll()*360), y = Math.floor(roll()*300);
-        const r = (.23+roll()*.6).toFixed(2);
-        stars[Math.floor(roll()*4)] += `M${x} ${y}h${r}`;
+const COMPOUND_SURNAMES = new Set([
+    '欧阳','上官','诸葛','司马','慕容','皇甫','东方','南宫','西门','独孤',
+    '公孙','令狐','轩辕','夏侯','宇文','长孙','尉迟','端木','司徒','司空',
+    '太史','申屠','百里','北冥','闻人','赫连','澹台','钟离','拓跋','呼延',
+    '公羊','仲孙','叔孙','宗政','濮阳','淳于','单于','太叔','鲜于','闾丘',
+    '司寇','南门','东郭','西郭','北郭','梁丘','左丘','羊舌','微生','第五'
+]);
+
+const graphemeSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter() : null;
+
+export function extractSurname(name) {
+    const clean = String(name ?? '').trim();
+    if (!clean) return '？';
+    // Strip leading honorific brackets if any
+    const stripped = clean.replace(/^[【\[（(《「『]+/, '').trim() || clean;
+    const chars = graphemeSegmenter
+        ? Array.from(graphemeSegmenter.segment(stripped), s => s.segment)
+        : Array.from(stripped);
+    if (!chars.length) return '？';
+    // Chinese compound surname when full name has >= 3 characters (e.g. 欧阳雪 -> 欧阳)
+    if (chars.length >= 3) {
+        const two = chars[0] + chars[1];
+        if (COMPOUND_SURNAMES.has(two)) return two;
     }
-    for (let i=0;i<144;i++) {
-        const angle = i*2.5;
-        if ((angle>48&&angle<77)||(angle>126&&angle<151)||(angle>195&&angle<234)||(angle>253&&angle<292)||(angle>325&&angle<351)) continue;
-        const level = i%12===0 ? 2 : i%3===0 ? 1 : 0;
-        const point = r => [(r*Math.sin(angle*Math.PI/180)).toFixed(2),(-r*Math.cos(angle*Math.PI/180)).toFixed(2)];
-        ticks[level] += `M${point(139)}L${point(139-[1.2,3,6][level])}`;
+    // Latin / Western names: prefer surname initial when space-separated, else first letter
+    if (/^[A-Za-z]/.test(stripped)) {
+        const words = stripped.split(/[\s·•_-]+/).filter(Boolean);
+        const token = words.length > 1 ? words[words.length - 1] : words[0];
+        return token[0].toUpperCase();
     }
-    const glints = [[21,49,.77],[109,23,.72],[277,19,.53],[335,132,.78],[69,218,.89],[205,260,.76],[248,181,.7],[158,221,.57],[323,212,.75],[27,274,.55],[207,69,.57],[239,33,.52],[87,46,.44],[45,90,.53],[136,125,.55],[305,282,.57]];
-    const spark = 'M0 -4Q.45 -.6 3.4 0Q.45 .55 0 4Q-.45 .55 -3.4 0Q-.45 -.55 0 -4';
-    return `<defs>
-        <radialGradient id="_sky_glint"><stop stop-color="currentColor" stop-opacity=".23"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>
-        ${marks.map(k=>`<radialGradient id="_sky_wash${k}" data-star="${k}"><stop stop-color="currentColor" stop-opacity=".54"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>`).join('')}
-      </defs>
-      <g aria-hidden="true" pointer-events="none" class="egm-rc-stars">
-        <g stroke="currentColor" stroke-linecap="round">${stars.map((d,i)=>`<path opacity="${.12+.13*i}" stroke-width=".83" d="${d}"/>`).join('')}</g>
-        <g fill="currentColor">${glints.map(([x,y,r],i)=>`<g transform="translate(${x} ${y}) scale(${r})" class="egm-rc-glint" style="animation-delay:-${i*.61}s"><circle r="6" fill="url(#_sky_glint)"/><path d="${spark}"/></g>`).join('')}</g>
-        <g fill="none" transform="translate(180 148)" stroke="currentColor" class="egm-rc-orbits">
-          <circle r="68" opacity=".13" stroke-width=".65"/><circle r="88" stroke-width=".7" opacity=".23" stroke-dasharray="1.25 4.6"/>
-          <circle r="128" stroke-width=".7" opacity=".17"/><circle r="135" stroke-width=".52" stroke-dasharray="66 7 72 56 48 80" opacity=".3"/>
-          ${ticks.map((d,i)=>`<path d="${d}" stroke-width=".74" opacity="${i===2?.56:.3}"/>`).join('')}
-          <path d="M-181 -4Q-36 -45 181 16M-166 85Q-68 -76 99 -151" stroke-width=".6" opacity=".09"/>
-          <g class="egm-rc-drift"><circle r="1.7" cy="-88" fill="currentColor" stroke="none"/><circle r="3.7" cy="-88" opacity=".28" stroke-width=".54"/></g>
+    return chars[0];
+}
+
+let compassDefs;
+let compassRings;
+
+function buildCompass() {
+    const ticks = [];
+    for (let i = 0; i < 48; i++) {
+        const rad = (i * 7.5) * Math.PI / 180;
+        const major = i % 6 === 0;
+        const rx1 = 222, ry1 = 152;
+        const rx2 = major ? 214 : 218, ry2 = major ? 146 : 149;
+        const x1 = (300 + rx1 * Math.cos(rad)).toFixed(1);
+        const y1 = (210 + ry1 * Math.sin(rad)).toFixed(1);
+        const x2 = (300 + rx2 * Math.cos(rad)).toFixed(1);
+        const y2 = (210 + ry2 * Math.sin(rad)).toFixed(1);
+        ticks.push(`M${x1} ${y1}L${x2} ${y2}`);
+    }
+    compassDefs = `<defs>
+        <radialGradient id="_sky_glow" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="currentColor" stop-opacity=".16"/>
+          <stop offset="70%" stop-color="currentColor" stop-opacity=".04"/>
+          <stop offset="100%" stop-color="currentColor" stop-opacity="0"/>
+        </radialGradient>
+        ${marks.map(k=>`<radialGradient id="_sky_wash${k}" data-star="${k}"><stop stop-color="currentColor" stop-opacity=".34"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>`).join('')}
+      </defs>`;
+    compassRings = `<g aria-hidden="true" pointer-events="none" class="egm-rc-stars">
+        <ellipse cx="300" cy="210" rx="255" ry="185" fill="url(#_sky_glow)" class="egm-rc-compass-glow"/>
+        <g fill="none" stroke="currentColor" class="egm-rc-orbits">
+          <circle cx="300" cy="210" r="42" stroke-width=".9" opacity=".24"/>
+          <circle cx="300" cy="210" r="47" stroke-width=".65" stroke-dasharray="2 6" opacity=".18"/>
+          <ellipse cx="300" cy="210" rx="222" ry="152" stroke-width="1" opacity=".24"/>
+          <ellipse cx="300" cy="210" rx="230" ry="160" stroke-width=".75" stroke-dasharray="2.5 7.5" opacity=".2"/>
+          <path d="${ticks.join('')}" stroke-width=".8" opacity=".26"/>
+          <g class="egm-rc-drift" transform-origin="300 210">
+            <circle cx="300" cy="168" r="2.1" fill="currentColor" stroke="none" opacity=".62"/>
+          </g>
         </g>
       </g>`;
 }
 
+export function backdropDefs(uid) {
+    if (!compassDefs) buildCompass();
+    return compassDefs.replaceAll('_sky_', uid + '-');
+}
+
 export function backdrop(uid) {
-    artwork ??= buildSky();
-    return artwork.replaceAll('_sky_', uid+'-');
+    if (!compassRings) buildCompass();
+    return compassRings.replaceAll('_sky_', uid + '-');
 }

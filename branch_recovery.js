@@ -5,7 +5,8 @@ import { addEvidence, cloneEvidence, removeEvidence, shiftEvidence } from './kno
 import { feedbackSnapshot, removeFeedback, restoreFeedback, shiftAliasesAfterFloorDeletion } from './recall_feedback.js';
 import { rollbackAutoLeakCorrectionsAtFloor, shiftAutoLeakCorrectionsAfterDelete, truncateAutoLeakCorrectionsFromFloor } from './leak_review.js';
 import { rollbackCompactedAtFloor, shiftCompactedAfterDelete, truncateCompactedFromFloor } from './memory_tiers.js';
-import { hasOwn } from './graph_primitives.js';
+import { emptyNpcProfile, hasOwn, sanitizeSelfTitle } from './graph_primitives.js';
+import { mergeUsageLogs } from './address_usage.js';
 import { readRelation } from './relation_history.js';
 import { copyBeliefs, updateAllBeliefs } from './perspective_beliefs.js';
 import { receiptSnapshot } from './recall_counts.js';
@@ -327,7 +328,16 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     const snapProfileOps = [];
     const snapNpcMetaOps = [];
     const snapRelationOps = [];
+    const snapSelfTitleLogOps = [];
+    const snapAddressLogOps = [];
     for (const [npcId, npc] of graph.npcs) {
+        const stLogAtFloor = Array.isArray(npc?.profile?.selfTitleLog)
+            ? npc.profile.selfTitleLog.filter(e => e && e.floor === floorIndex && e.source !== 'lorebook')
+            : [];
+        if (stLogAtFloor.length) {
+            snapSelfTitleLogOps.push([npcId, stLogAtFloor.map(e => ({ ...e }))]);
+            snapNpcIds.add(npcId);
+        }
         const revs = npc?.profile?.revisions?.filter(r => r.floor === floorIndex);
         if (revs?.length) snapNpcIds.add(npcId);
         // Preserve each source on a mixed story/lore/manual floor.
@@ -375,6 +385,12 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     for (const [owner, person] of graph._relationOwners()) {
         for (const [target, rel] of Object.entries(person?.relations || {})) {
             const history = rel?.historyVersion === 2 ? rel : readRelation(rel);
+            const addrAtFloor = Array.isArray(history?.addressLog)
+                ? history.addressLog.filter(e => e && e.floor === floorIndex && e.source !== 'lorebook')
+                : [];
+            if (addrAtFloor.length) {
+                snapAddressLogOps.push([owner, target, addrAtFloor.map(e => ({ ...e }))]);
+            }
             for (const rev of history?.revisions || []) {
                 if (rev.floor !== floorIndex || rev.source === 'lorebook') continue;
                 // A later relation state never belongs to an older swipe.
@@ -402,6 +418,8 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
         ...(snapNpcMetaOps.length ? { npcMetaOps: snapNpcMetaOps } : {}),
         ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
+        ...(snapSelfTitleLogOps.length ? { selfTitleLogOps: snapSelfTitleLogOps } : {}),
+        ...(snapAddressLogOps.length ? { addressLogOps: snapAddressLogOps } : {}),
         ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
         ...snapshotCommitments(graph.commitments,floorIndex)
     });
@@ -497,6 +515,15 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
             });
         }
     }
+    if (Array.isArray(targetSnap.selfTitleLogOps) && targetSnap.selfTitleLogOps.length) {
+        for (const [nid, entries] of targetSnap.selfTitleLogOps) {
+            const npc = graph.npcs.get(nid);
+            if (!npc || !Array.isArray(entries) || !entries.length) continue;
+            if (!npc.profile || typeof npc.profile !== 'object') npc.profile = emptyNpcProfile();
+            const merged = mergeUsageLogs(npc.profile.selfTitleLog, entries, sanitizeSelfTitle);
+            if (merged.length) npc.profile.selfTitleLog = merged;
+        }
+    }
     if (Array.isArray(targetSnap.npcMetaOps) && targetSnap.npcMetaOps.length) {
         for (const [nid, meta] of targetSnap.npcMetaOps) {
             if (!nid || !Array.isArray(meta?.loreRelations) || !graph.npcs.has(nid)) continue;
@@ -517,6 +544,16 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
                 evidence: op.evidence, originEvent: op.originEvent,
                 restore: true, remove: op.remove === true
             });
+        }
+    }
+    if (Array.isArray(targetSnap.addressLogOps) && targetSnap.addressLogOps.length) {
+        for (const [owner, target, entries] of targetSnap.addressLogOps) {
+            const person = graph.npcs.get(owner) || graph.personas?.get?.(owner);
+            const rel = person?.relations?.[target];
+            if (!rel || !Array.isArray(entries) || !entries.length) continue;
+            const mergedLog = mergeUsageLogs(rel.addressLog, entries);
+            const normalized = readRelation({ ...rel, addressLog: mergedLog });
+            if (normalized) person.relations[target] = normalized;
         }
     }
     for (const c of targetSnap.commitmentsCreated || []) {

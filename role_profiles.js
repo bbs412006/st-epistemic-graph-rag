@@ -3,10 +3,64 @@ import { isDisguise } from './character_identity.js';
 import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
 import {updateAliasSources, protectAlias} from './alias_sources.js';
-import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, normalizeLoreStages, resolveProfileRevisionNext, sanitizeProfileField, sanitizeProfileText } from './graph_primitives.js';
+import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, normalizeLoreStages, resolveProfileRevisionNext, sanitizeProfileField, sanitizeProfileText, sanitizeSelfTitle } from './graph_primitives.js';
+import {
+    appendUsageEntry,
+    computeAddressUsage,
+    formatAddressWithVariants,
+    normalizeUsageLog,
+    rebaseUsageLog,
+    removeTermFromUsageLog
+} from './address_usage.js';
 import { sheetEvidence, injuryPart, effectiveProfileProjection } from './character_sheet.js';
 import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
+function seedLegacySelfTitleLog(prof) {
+    const existing = normalizeUsageLog(prof?.selfTitleLog, sanitizeSelfTitle);
+    const cur = sanitizeSelfTitle(prof?.selfTitle);
+    if (existing.length || !cur) return existing;
+    const lastRev = [...(prof?.revisions || [])].reverse().find(r => r && (hasOwn(r.next, 'selfTitle') || hasOwn(r.prev, 'selfTitle')));
+    const seedFloor = Number.isInteger(lastRev?.floor) ? lastRev.floor : (Number.isInteger(prof?.updatedAtMsg) ? prof.updatedAtMsg : -1);
+    const seedSource = lastRev?.source || prof?.baselineSources?.selfTitle || prof?.source || 'lorebook';
+    return appendUsageEntry([], {
+        term: cur,
+        floor: seedFloor,
+        source: seedSource
+    }, sanitizeSelfTitle).log;
+}
+
+function projectSelfTitleUsage(graph, prof, activeSelfTitle, maxFloor = Infinity) {
+    const cleanMain = sanitizeSelfTitle(activeSelfTitle);
+    if (!cleanMain) return { selfTitleVariants: [], selfTitleUsage: null };
+    const filterEntry = (entry) => {
+        if (!entry) return false;
+        if (entry.source === 'manual' || entry.source === 'lorebook') return true;
+        if (entry.originEvent && graph?.events) {
+            const ev = graph.events.get(entry.originEvent);
+            if (!ev || ev.sourceDeleted || graph.isEventSourceDeleted?.(ev)) return false;
+        }
+        return true;
+    };
+    const computed = computeAddressUsage(prof?.selfTitleLog, {
+        asOfFloor: maxFloor,
+        fallbackTerm: cleanMain,
+        fallbackFloor: Number.isInteger(prof?.updatedAtMsg) ? prof.updatedAtMsg : null,
+        fallbackSource: prof?.source || '',
+        filterEntry,
+        sanitizeTerm: sanitizeSelfTitle
+    });
+    const variants = (computed.variants || []).filter(v => v && v !== cleanMain);
+    const usage = Array.isArray(prof?.selfTitleLog) && prof.selfTitleLog.length
+        ? {
+            primary: cleanMain,
+            variants,
+            variantStats: (computed.variantStats || []).filter(s => s.term !== cleanMain),
+            totalUses: computed.totalUses,
+            primaryCount: computed.stats?.find(s => s.term === cleanMain)?.count || 1
+        }
+        : null;
+    return { selfTitleVariants: variants, selfTitleUsage: usage };
+}
 
 function projectLoreStagesAtFloor(prof, maxFloor = Infinity) {
     const raw = Array.isArray(prof?.loreStages) ? prof.loreStages : [];
@@ -45,6 +99,13 @@ function latestManualFloor(prof, key, maxFloor = Infinity) {
             best = best === null ? rev.floor : Math.max(best, rev.floor);
         }
     }
+    if (key === 'selfTitle' && Array.isArray(prof.selfTitleLog)) {
+        for (const e of prof.selfTitleLog) {
+            if (e.source === 'manual' && e.floor <= maxFloor && e.floor >= 0) {
+                best = best === null ? e.floor : Math.max(best, e.floor);
+            }
+        }
+    }
     return best;
 }
 
@@ -69,9 +130,13 @@ export function getNpcProfile(graph, npcId) {
     const npc = resolved ? graph.npcs.get(resolved) : null;
     const p = npc?.profile;
     const { loreStages, activeLoreStageId } = projectLoreStagesAtFloor(p, Infinity);
+    const fieldValues = Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileField(key,p?.[key])]));
+    const { selfTitleVariants, selfTitleUsage } = projectSelfTitleUsage(graph, p, fieldValues.selfTitle, Infinity);
     return {
         npcId: resolved || npcId || '',
-        ...Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileField(key,p?.[key])])),
+        ...fieldValues,
+        selfTitleVariants,
+        ...(selfTitleUsage ? { selfTitleUsage } : {}),
         loreSeeded: Boolean(p?.loreSeeded),
         loreStatus:p?.loreStatus || (p?.loreEntryHash ? 'ready':'waiting'),
         protectedFields: [],
@@ -130,13 +195,24 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
     const revs = Array.isArray(prof.revisions) ? prof.revisions : [];
     const { loreStages, activeLoreStageId } = projectLoreStagesAtFloor(prof, maxFloor);
     if (!revs.length || revs.every(r => r.floor <= maxFloor)) {
-        return { ...graph.getNpcProfile(resolved), loreStages, activeLoreStageId };
+        const base = graph.getNpcProfile(resolved);
+        const { selfTitleVariants, selfTitleUsage } = projectSelfTitleUsage(graph, prof, base.selfTitle, maxFloor);
+        return {
+            ...base,
+            selfTitleVariants,
+            ...(selfTitleUsage ? { selfTitleUsage } : { selfTitleUsage: undefined }),
+            loreStages,
+            activeLoreStageId
+        };
     }
     const surviving = revs.filter(r => r.floor <= maxFloor);
     const { values } = computeProfileStateFromRevisions(prof, surviving, { rebase: false });
+    const { selfTitleVariants, selfTitleUsage } = projectSelfTitleUsage(graph, prof, values.selfTitle, maxFloor);
     return {
         ...graph.getNpcProfile(resolved),
         ...values,
+        selfTitleVariants,
+        ...(selfTitleUsage ? { selfTitleUsage } : { selfTitleUsage: undefined }),
         loreStages,
         activeLoreStageId,
         protectedFields: [],
@@ -151,7 +227,7 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
 export function formatNpcProfileText(graph, npcId, { includePrivate = true, maxFloor = Infinity } = {}) {
     const p = effectiveProfileProjection(graph, npcId, maxFloor);
     const pub = [];
-    if (p.selfTitle) pub.push(`自称「${p.selfTitle}」`);
+    if (p.selfTitle) pub.push(`自称${formatAddressWithVariants(p.selfTitle, p.selfTitleVariants)}`);
     if (p.identity && p.identity !== p.role) pub.push('身份：' + p.identity);
     if (p.affiliation && ![p.identity, p.role, p.office].includes(p.affiliation)) pub.push('势力：' + p.affiliation);
     if (p.role && p.office && p.role !== p.office) {
@@ -202,6 +278,8 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         originEvent = null,
         onlyEmpty = false,
         underlay = false,
+        fromUsageSync = false,
+        promote = false,
         stageId = '',
         stageLabel = '',
         stageOrder = null,
@@ -236,6 +314,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
     const late = recordRevision && Number.isInteger(floor) && prof.revisions.some(r=>r.floor>floor);
     const earlier = late ? computeProfileStateFromRevisions(prof,prof.revisions.filter(r=>r.floor<=floor)).values : null;
     let changed = false;
+    let directSelfTitleSync = null;
     if (patch && typeof patch === 'object') {
         for (const key of PROFILE_FIELDS) {
             if (patch[key] === undefined) continue;
@@ -257,6 +336,9 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                 changed=true;
             }
             if (onlyEmpty && oldVal) continue;
+            if (key === 'selfTitle' && !fromUsageSync) {
+                directSelfTitleSync = { clear: isExplicitClear || (source === 'manual' && !nextVal), term: nextVal };
+            }
             // Reaffirming an existing book value in the story supplies
             // independent evidence even if the displayed value is equal.
             if (nextVal !== oldVal || (source==='manual' && options.projected?.includes(key)) || (source==='story' && originAtFloor==='lorebook' && nextVal) || isStageLore) {
@@ -269,6 +351,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                         if (origin === 'manual' && !prof.allowUpdates?.includes(key) &&
                             (!Number.isInteger(floor) || (manualFloor ?? -Infinity) >= floor)) {
                             preservedFields.push(key);
+                            if (key === 'selfTitle') directSelfTitleSync = null;
                             continue;
                         }
                     } else if (origin !== 'lorebook' && (origin || oldVal || last) &&
@@ -279,6 +362,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                             underlayFields[key] = nextVal;
                         } else {
                             preservedFields.push(key);
+                            if (key === 'selfTitle') directSelfTitleSync = null;
                         }
                         continue;
                     }
@@ -288,6 +372,29 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                 prof[key] = nextVal;
                 changed = true;
             }
+        }
+    }
+    if (directSelfTitleSync && !fromUsageSync) {
+        const effFloor = Number.isInteger(floor) && floor >= 0 ? floor : -1;
+        const baseLog = seedLegacySelfTitleLog(prof);
+        const prevSig = JSON.stringify(normalizeUsageLog(prof.selfTitleLog, sanitizeSelfTitle));
+        const entry = directSelfTitleSync.clear
+            ? { term: '', floor: effFloor, source, clear: true }
+            : {
+                term: directSelfTitleSync.term,
+                floor: effFloor,
+                source,
+                ...(source === 'lorebook'
+                    ? (isStageLore ? { rename: true } : {})
+                    : (source === 'manual' ? (promote ? { promote: true } : {}) : { rename: true })),
+                ...(originEvent ? { originEvent } : {}),
+                ...(options.proofs?.selfTitle?.quote ? { evidence: options.proofs.selfTitle.quote } : {})
+            };
+        const appended = appendUsageEntry(baseLog, entry, sanitizeSelfTitle);
+        if (JSON.stringify(appended.log) !== prevSig) {
+            if (appended.log.length) prof.selfTitleLog = appended.log;
+            else delete prof.selfTitleLog;
+            changed = true;
         }
     }
 
@@ -749,12 +856,126 @@ function rollbackStagesByCondition(prof, removedRevs, survivingRevs, matchesFloo
     if (dirty) recomputeActiveLoreStageId(prof);
 }
 
+export function recordSelfTitleUsage(graph, npcId, rawTerm, {
+    floor = null,
+    source = 'story',
+    explicit = false,
+    rename = false,
+    promote = false,
+    originEvent = null,
+    evidence = ''
+} = {}) {
+    const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
+    const npc = resolved ? graph.npcs.get(resolved) : null;
+    if (!resolved || !npc) return { changed: false, primaryChanged: false, primary: '', variants: [], usage: null };
+    if (source !== 'manual' && (graph.isNpcArchived?.(resolved) || graph.findExcludedNpc?.(resolved))) {
+        return { changed: false, primaryChanged: false, primary: '', variants: [], usage: null };
+    }
+    const cleanTerm = sanitizeSelfTitle(rawTerm);
+    const effFloor = Number.isInteger(floor) && floor >= 0 ? floor : (source === 'manual' ? -1 : null);
+    if (!cleanTerm || effFloor === null) {
+        return { changed: false, primaryChanged: false, primary: sanitizeSelfTitle(npc.profile?.selfTitle), variants: [], usage: null };
+    }
+    if (!npc.profile || typeof npc.profile !== 'object') npc.profile = emptyNpcProfile();
+    const prof = npc.profile;
+    if (source !== 'manual') {
+        const manFloor = latestManualFloor(prof, 'selfTitle');
+        if (manFloor !== null && effFloor <= manFloor) {
+            return { changed: false, primaryChanged: false, primary: sanitizeSelfTitle(prof.selfTitle), variants: [], usage: null };
+        }
+    }
+    const liveOrigin = originEvent && graph.events?.has?.(originEvent) ? originEvent : null;
+    const baseLog = seedLegacySelfTitleLog(prof);
+    const prevSig = JSON.stringify(normalizeUsageLog(prof.selfTitleLog, sanitizeSelfTitle));
+    const appended = appendUsageEntry(baseLog, {
+        term: cleanTerm,
+        floor: effFloor,
+        source,
+        ...(explicit && { explicit: true }),
+        ...(rename && { rename: true }),
+        ...(source === 'manual' && promote && { promote: true }),
+        ...(liveOrigin ? { originEvent: liveOrigin } : {}),
+        ...(evidence ? { evidence } : {})
+    }, sanitizeSelfTitle);
+    const nextLog = appended.log;
+    const logChanged = JSON.stringify(nextLog) !== prevSig;
+    const usage = computeAddressUsage(nextLog, {
+        asOfFloor: effFloor >= 0 ? effFloor : Infinity,
+        sanitizeTerm: sanitizeSelfTitle
+    });
+    const currentAtFloor = sanitizeSelfTitle(
+        effFloor >= 0 ? graph.getNpcProfileAtFloor?.(resolved, effFloor)?.selfTitle : prof.selfTitle
+    );
+
+    if (nextLog.length) prof.selfTitleLog = nextLog;
+    else delete prof.selfTitleLog;
+
+    if (usage.primary && usage.primary !== currentAtFloor) {
+        const res = updateNpcProfile(graph, resolved, { selfTitle: usage.primary }, {
+            floor: effFloor >= 0 ? effFloor : null,
+            source,
+            recordRevision: effFloor >= 0,
+            allowAbilities: false,
+            fromUsageSync: true,
+            promote,
+            originEvent: liveOrigin,
+            ...(evidence ? { proofs: { selfTitle: { quote: evidence } } } : {})
+        });
+        return {
+            changed: Boolean(res?.changed || logChanged),
+            primaryChanged: Boolean(res?.changed),
+            primary: usage.primary,
+            variants: usage.variants,
+            usage
+        };
+    }
+    if (logChanged) {
+        graph.graphVersion++;
+        return { changed: true, primaryChanged: false, primary: usage.primary || currentAtFloor, variants: usage.variants, usage };
+    }
+    return { changed: false, primaryChanged: false, primary: usage.primary || currentAtFloor, variants: usage.variants, usage };
+}
+
+export function removeSelfTitleVariant(graph, npcId, rawTerm) {
+    const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
+    const npc = resolved ? graph.npcs.get(resolved) : null;
+    const prof = npc?.profile;
+    if (!resolved || !prof || !Array.isArray(prof.selfTitleLog) || !prof.selfTitleLog.length) {
+        return { changed: false };
+    }
+    const cleanTerm = sanitizeSelfTitle(rawTerm) || String(rawTerm || '').trim();
+    if (!cleanTerm || cleanTerm.toLowerCase() === sanitizeSelfTitle(prof.selfTitle).toLowerCase()) {
+        return { changed: false };
+    }
+    const { changed, log } = removeTermFromUsageLog(prof.selfTitleLog, cleanTerm, sanitizeSelfTitle);
+    if (!changed) return { changed: false };
+    if (log.length) prof.selfTitleLog = log;
+    else delete prof.selfTitleLog;
+    graph.graphVersion++;
+    return { changed: true, npcId: resolved };
+}
+
+function rebaseSelfTitleLog(prof, keepFn, shiftAfter = Infinity) {
+    if (!prof || !Array.isArray(prof.selfTitleLog) || !prof.selfTitleLog.length) return false;
+    const prevSig = JSON.stringify(prof.selfTitleLog);
+    const next = rebaseUsageLog(prof.selfTitleLog, keepFn, shiftAfter, sanitizeSelfTitle);
+    if (JSON.stringify(next) === prevSig) return false;
+    if (next.length) prof.selfTitleLog = next;
+    else delete prof.selfTitleLog;
+    return true;
+}
+
 // A retired raw backfill can share its floor with a manual edit or a
 // second source. Remove only its attributed changes and replay later edits.
 export function retractProfileSources(graph, eventIds) {
     if (eventIds?.size) updateAliasSources(graph,(at,source)=>source && eventIds.has(source)?null:at);
     if (!eventIds?.size) return;
     graph._rebaseRelations(r=>!r.originEvent || !eventIds.has(r.originEvent));
+    for (const npc of graph.npcs.values()) {
+        if (rebaseSelfTitleLog(npc?.profile, e => !e.originEvent || !eventIds.has(e.originEvent))) {
+            graph.graphVersion++;
+        }
+    }
     retractRevisions(graph,(_id,rev)=>rev.originEvent && eventIds.has(rev.originEvent));
 }
 
@@ -806,6 +1027,7 @@ export function rollbackProfileAtFloor(graph, floorIndex) {
         const prof = npc?.profile;
         if (!prof) continue;
         if (prof.loreStageEvalFloor === floorIndex) delete prof.loreStageEvalFloor;
+        rebaseSelfTitleLog(prof, e => e.floor !== floorIndex || e.source === 'lorebook');
         if (!Array.isArray(prof.revisions) || !prof.revisions.length) {
             rollbackStagesByCondition(prof, [], [], f => f === floorIndex);
             continue;
@@ -845,6 +1067,7 @@ export function rollbackProfileFromFloor(graph, minFloor) {
         if (Number.isInteger(prof.loreStageEvalFloor) && prof.loreStageEvalFloor >= minFloor) {
             delete prof.loreStageEvalFloor;
         }
+        rebaseSelfTitleLog(prof, e => e.floor < minFloor || (minFloor > 0 && e.source === 'lorebook'));
         if (!Array.isArray(prof.revisions) || !prof.revisions.length) {
             rollbackStagesByCondition(prof, [], [], f => f >= minFloor);
             continue;
@@ -881,6 +1104,7 @@ export function shiftProfileRevisionsAfterDelete(graph, deletedIndex) {
     for (const npc of graph.npcs.values()) {
         const prof = npc?.profile;
         if (!prof) continue;
+        rebaseSelfTitleLog(prof, e => e.floor !== deletedIndex || e.source === 'lorebook', deletedIndex);
         if (Array.isArray(prof.revisions) && prof.revisions.length) {
             prof.revisions = prof.revisions
                 .filter(r => r.floor !== deletedIndex)

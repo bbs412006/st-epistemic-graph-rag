@@ -1,5 +1,6 @@
 import { isProfileHeading } from './profile_fields.js';
 import { abilityRevision } from './ability_history.js';
+import { normalizeUsageLog } from './address_usage.js';
 import { floorStamp } from './floor_source.js';
 import { atLabelBoundary } from './recall_paths.js';
 import { GRAPH_BLOCKS_RE, restoreTransAmLabels } from './transam_bridge.js';
@@ -201,6 +202,10 @@ export function cloneNpcProfile(raw) {
     }
     if (Number.isInteger(raw.loreStageEvalFloor) && raw.loreStageEvalFloor >= 0) {
         out.loreStageEvalFloor = raw.loreStageEvalFloor;
+    }
+    const normalizedSelfTitleLog = normalizeUsageLog(raw.selfTitleLog, sanitizeSelfTitle);
+    if (normalizedSelfTitleLog.length) {
+        out.selfTitleLog = normalizedSelfTitleLog;
     }
     out.updatedAtMsg = Number.isInteger(raw.updatedAtMsg) ? raw.updatedAtMsg : null;
     out.source = typeof raw.source === 'string' ? raw.source : '';

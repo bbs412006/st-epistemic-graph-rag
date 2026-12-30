@@ -20,7 +20,7 @@ import { includesQuote } from './quote_match.js';
 import { applyCommitmentChanges } from './commitment_extraction.js';
 import { reservedPersonaId } from './persona_identity.js';
 import { isDefectGrantReason } from './evidence_policy.js';
-import { cleanAddressForm, isManualAddressLocked, relationLabels } from './relation_evidence.js';
+import { cleanAddressForm, EXPLICIT_RENAME_CUE_RE, relationLabels } from './relation_evidence.js';
 
 // Check the original response before filling in omitted presence or merging
 // continuations. P29 explicitly asks for all four arrays on a quiet turn.
@@ -170,32 +170,15 @@ function _giApplySupplementalAndReport({
         if (!s || isFilteredCardTitle(s)) return '';
         return asPersona(s) || targetGraph.resolveNpcId(s, { contextNpcs: deltaContext });
     };
-    const guardManualAddrRows = rows => Array.isArray(rows) ? rows.map(row => {
-        if (!row || typeof row !== 'object' || !row.addressAs) return row;
-        const fromId = resolveRelParty(row.from ?? row.npc ?? row.npcId);
-        const toId = resolveRelParty(row.to ?? row.target);
-        if (fromId && toId && isManualAddressLocked(targetGraph, fromId, toId, messageId)) {
-            const { addressAs: _omit, ...rest } = row;
-            return rest;
-        }
-        return row;
-    }) : rows;
-    const rawRoleParts = options.roleParts || options.personaParts;
-    const guardedParts = Array.isArray(rawRoleParts) ? rawRoleParts.map(part =>
-        part?.payload?.relations ? { ...part, payload: { ...part.payload, relations: guardManualAddrRows(part.payload.relations) } } : part
-    ) : rawRoleParts;
-    const guardedPayload = Array.isArray(payload.relations)
-        ? { ...payload, relations: guardManualAddrRows(payload.relations) }
-        : payload;
     const roleOutcome = applyTurnRoles(targetGraph, messageId, {
-        payload: guardedPayload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
-        idMap, eventId, parts: guardedParts, audit,
+        payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
+        idMap, eventId, parts: options.roleParts || options.personaParts, audit,
         onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null,
         onSeedNpc: options.onSeedNpcs ? (id => options.onSeedNpcs([id], events.get(eventId))) : null
     });
     const { profileUpdatedCount, profileProse } = roleOutcome;
     let relationUpdatedCount = roleOutcome.relationUpdatedCount;
-    if (Array.isArray(guardedPayload.relations) && guardedPayload.relations.length) {
+    if (Array.isArray(payload.relations) && payload.relations.length) {
         const addrIronyRe = /开玩笑|戏称|嘲讽|讥讽|反讽|挖苦|假装|佯装|演戏|学着|模仿|如果|假如|倘若|不再|拒绝|别叫|不要叫|不准叫|禁止|从前|曾经|原本|以前/u;
         const protagonistId = targetGraph.personaIdAtFloor?.(messageId);
         const prevUserRow = rawChat?.[messageId - 1];
@@ -203,7 +186,7 @@ function _giApplySupplementalAndReport({
             ? stripPrivatePanels(rowData(prevUserRow).text || '')
             : '';
         const proseLines = String(profileProse || '').split(/(?<=[。！？!\n])/u).map(s => s.trim()).filter(Boolean);
-        for (const rel of guardedPayload.relations) {
+        for (const rel of payload.relations) {
             const addr = cleanAddressForm(rel?.addressAs || '');
             if (!addr) continue;
             const fromId = resolveRelParty(rel.from ?? rel.npc ?? rel.npcId);
@@ -211,12 +194,9 @@ function _giApplySupplementalAndReport({
             if (!fromId || !toId || fromId === toId || !targetGraph.npcs.has(fromId) || !targetGraph.npcs.has(toId)) continue;
             if (targetGraph.isNpcArchived?.(fromId) || targetGraph.isNpcArchived?.(toId) ||
                 targetGraph.findExcludedNpc?.(fromId) || targetGraph.findExcludedNpc?.(toId)) continue;
-            if (isManualAddressLocked(targetGraph, fromId, toId, messageId)) continue;
             const fromLabels = relationLabels(targetGraph, fromId);
             const toLabels = relationLabels(targetGraph, toId);
             if (fromLabels.includes(addr)) continue;
-            const curAddr = String(targetGraph.getNpcRelationsAtFloor?.(fromId, messageId, false)?.[toId]?.addressAs || '').trim();
-            if (curAddr === addr) continue;
 
             let evidenceLine = '';
             // Path A: Protagonist directly used addressAs in preceding user message
@@ -242,13 +222,23 @@ function _giApplySupplementalAndReport({
                 if (hit) evidenceLine = hit.slice(0, 240);
             }
             if (!evidenceLine) continue;
-            const upd = targetGraph.updateNpcRelation(fromId, toId, { addressAs: addr }, {
-                floor: messageId,
-                source: 'story',
-                evidence: evidenceLine,
-                originEvent: eventId
-            });
-            if (upd?.changed) relationUpdatedCount++;
+            const isRename = EXPLICIT_RENAME_CUE_RE.test(evidenceLine);
+            const upd = typeof targetGraph.recordAddressUsage === 'function'
+                ? targetGraph.recordAddressUsage(fromId, toId, addr, {
+                    floor: messageId,
+                    source: 'story',
+                    explicit: isRename,
+                    rename: isRename,
+                    evidence: evidenceLine,
+                    originEvent: eventId
+                })
+                : targetGraph.updateNpcRelation(fromId, toId, { addressAs: addr }, {
+                    floor: messageId,
+                    source: 'story',
+                    evidence: evidenceLine,
+                    originEvent: eventId
+                });
+            if (upd?.primaryChanged || (!upd?.usage && upd?.changed)) relationUpdatedCount++;
         }
     }
     const mainEvent = events.get(eventId);

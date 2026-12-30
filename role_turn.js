@@ -3,7 +3,7 @@
 import {explicitUserAttitude} from './persona_link.js';
 import {stripPrivatePanels} from './transam_bridge.js';
 import { floorStamp, rowData } from './floor_source.js';
-import {relationLabels, relationSentences, verifyRelationClaimDetailed} from './relation_evidence.js';
+import {EXPLICIT_RENAME_CUE_RE, relationLabels, relationSentences, verifyRelationClaimDetailed} from './relation_evidence.js';
 import {auditWrite} from './write_audit.js';
 
 const label=value=>typeof value==='string'?value.trim():'';
@@ -122,16 +122,42 @@ export function applyNpcRelations(graph, {
                     patch.keyFactIds = [fact.id];
                 }
             }
-            const result=graph._writeRelation(from,to,patch,{source:'story',floor,evidence,originEvent});
-            if (result.changed) {
-                changed=true;
-                wrotePatch = patch;
+            let addrToRecord = '';
+            if (patch.addressAs && typeof graph.recordAddressUsage === 'function') {
+                addrToRecord = patch.addressAs;
+                delete patch.addressAs;
+            }
+            if (Object.keys(patch).some(k => k !== 'evidenceFactId')) {
+                const result=graph._writeRelation(from,to,patch,{source:'story',floor,evidence,originEvent});
+                if (result.changed) {
+                    changed=true;
+                    wrotePatch = patch;
+                }
+            }
+            if (addrToRecord) {
+                const isRename = EXPLICIT_RENAME_CUE_RE.test(evidence || '');
+                const addrRes = graph.recordAddressUsage(from, to, addrToRecord, {
+                    floor,
+                    source: 'story',
+                    explicit: isRename,
+                    rename: isRename,
+                    evidence,
+                    originEvent,
+                    ...(patch.evidenceFactId ? { evidenceFactId: patch.evidenceFactId } : {})
+                });
+                if (addrRes?.primaryChanged) {
+                    changed = true;
+                    wrotePatch = wrotePatch || {
+                        addressAs: addrRes.usage?.primary || addrToRecord,
+                        ...(patch.evidenceFactId ? { evidenceFactId: patch.evidenceFactId } : {})
+                    };
+                }
             }
         }
         if (changed) {
             count++;
             if (audit && wrotePatch) {
-                const tag = [wrotePatch.kind, wrotePatch.stance, wrotePatch.trust].filter(Boolean).join('·') || '关系更新';
+                const tag = [wrotePatch.kind, wrotePatch.stance, wrotePatch.trust, wrotePatch.addressAs ? `称「${wrotePatch.addressAs}」` : ''].filter(Boolean).join('·') || '关系更新';
                 auditWrite(audit, graph, floor, { factId: wrotePatch.evidenceFactId || undefined, npcId: `${from}→${to}` },
                     '关系更新', '已写入', `${tag}`, false, { local: !wrotePatch.evidenceFactId });
             }

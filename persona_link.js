@@ -26,28 +26,34 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const centerId = floor == null ? graph.activePersonaId : graph.personaIdAtFloor(floor);
     const centerNpc = centerId ? graph.npcs.get(centerId) : null;
     const center = centerNpc ? centerNpc.id : '玩家';
-    const selfTitleOf = (id) => {
-        if (!id || !graph.npcs?.has(id)) return '';
+    const selfTitleInfoOf = (id) => {
+        if (!id || !graph.npcs?.has(id)) return { selfTitle: '', selfTitleVariants: [] };
         const prof = floor == null
             ? graph.getNpcProfile?.(id)
             : graph.getNpcProfileAtFloor?.(id, floor);
-        return typeof prof?.selfTitle === 'string' ? prof.selfTitle.trim() : '';
+        const selfTitle = typeof prof?.selfTitle === 'string' ? prof.selfTitle.trim() : '';
+        const selfTitleVariants = Array.isArray(prof?.selfTitleVariants)
+            ? prof.selfTitleVariants.filter(v => v && v !== selfTitle)
+            : [];
+        return { selfTitle, selfTitleVariants };
     };
-    const centerSelfTitle = centerNpc ? selfTitleOf(center) : '';
+    const centerSelf = centerNpc ? selfTitleInfoOf(center) : { selfTitle: '', selfTitleVariants: [] };
     const people = new Map([[center, {
         id: center,
         name: centerNpc ? (centerNpc.name || centerNpc.id) : '主角',
         kind: 'persona',
-        ...(centerSelfTitle && { selfTitle: centerSelfTitle })
+        ...(centerSelf.selfTitle && { selfTitle: centerSelf.selfTitle }),
+        ...(centerSelf.selfTitleVariants.length && { selfTitleVariants: centerSelf.selfTitleVariants })
     }]]);
     for (const [id,n] of graph.npcs) {
         if (id === center || n?.isProtagonist || graph.excludedNpcs.has(id) || graph.isNpcArchived?.(id)) continue;
-        const st = selfTitleOf(id);
+        const st = selfTitleInfoOf(id);
         people.set(id, {
             id,
             name: n.name || id,
             kind: 'npc',
-            ...(st && { selfTitle: st })
+            ...(st.selfTitle && { selfTitle: st.selfTitle }),
+            ...(st.selfTitleVariants.length && { selfTitleVariants: st.selfTitleVariants })
         });
     }
     const relations = [];
@@ -72,6 +78,8 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
                 ...(r.kind && { kind: r.kind }),
                 ...(polarity && { polarity }),
                 ...(r.addressAs && { addressAs: r.addressAs }),
+                ...(r.addressVariants?.length && { addressVariants: [...r.addressVariants] }),
+                ...(r.addressUsage && { addressUsage: r.addressUsage }),
                 ...(r.keyFactIds?.length && { keyFactIds: [...r.keyFactIds] }),
                 ...(activeRev?.source && { source: activeRev.source })
             });
@@ -86,10 +94,10 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
  * sourced directly from `profile.selfTitle` and `relations[target].addressAs`.
  */
 export function listAddressFormsForNpc(graph, npcId, floor = null) {
-    if (!graph || !npcId) return { selfTitle: '', outgoing: [], incoming: [] };
+    if (!graph || !npcId) return { selfTitle: '', selfTitleVariants: [], selfTitleUsage: null, outgoing: [], incoming: [] };
     const resolved = graph.npcs?.has(npcId) ? npcId : (graph.resolveNpcId?.(npcId) || '');
     if (!resolved || !graph.npcs?.has(resolved)) {
-        return { selfTitle: '', outgoing: [], incoming: [] };
+        return { selfTitle: '', selfTitleVariants: [], selfTitleUsage: null, outgoing: [], incoming: [] };
     }
     const hasFloor = floor != null && floor !== '' && Number.isFinite(Number(floor));
     const cutoff = hasFloor ? Math.max(0, Math.floor(Number(floor))) : Infinity;
@@ -97,6 +105,10 @@ export function listAddressFormsForNpc(graph, npcId, floor = null) {
         ? graph.getNpcProfileAtFloor?.(resolved, cutoff)
         : graph.getNpcProfile?.(resolved);
     const selfTitle = typeof prof?.selfTitle === 'string' ? prof.selfTitle.trim() : '';
+    const selfTitleVariants = Array.isArray(prof?.selfTitleVariants)
+        ? prof.selfTitleVariants.filter(v => v && v !== selfTitle)
+        : [];
+    const selfTitleUsage = prof?.selfTitleUsage || null;
     const activeProtagId = hasFloor
         ? (graph.personaIdAtFloor?.(cutoff) || graph.activePersonaId || null)
         : (graph.activePersonaId || null);
@@ -120,10 +132,15 @@ export function listAddressFormsForNpc(graph, npcId, floor = null) {
         const targetLabel = (targetNpc?.name && targetNpc.name.trim())
             ? targetNpc.name.trim()
             : (plainPersonaName(target) || target);
+        const addressVariants = Array.isArray(rel?.addressVariants)
+            ? rel.addressVariants.filter(v => v && v !== addressAs)
+            : [];
         outgoing.push({
             target,
             targetLabel,
             addressAs,
+            addressVariants,
+            ...(rel?.addressUsage ? { addressUsage: rel.addressUsage } : {}),
             kind: typeof rel.kind === 'string' ? rel.kind : '',
             stance: typeof rel.stance === 'string' ? rel.stance : '',
             updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
@@ -145,10 +162,15 @@ export function listAddressFormsForNpc(graph, npcId, floor = null) {
         const fromLabel = (fromNpc?.name && fromNpc.name.trim())
             ? fromNpc.name.trim()
             : (plainPersonaName(from) || from);
+        const addressVariants = Array.isArray(rel?.addressVariants)
+            ? rel.addressVariants.filter(v => v && v !== addressAs)
+            : [];
         incoming.push({
             from,
             fromLabel,
             addressAs,
+            addressVariants,
+            ...(rel?.addressUsage ? { addressUsage: rel.addressUsage } : {}),
             kind: typeof rel.kind === 'string' ? rel.kind : '',
             stance: typeof rel.stance === 'string' ? rel.stance : '',
             updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
@@ -156,7 +178,7 @@ export function listAddressFormsForNpc(graph, npcId, floor = null) {
     }
     incoming.sort((a, b) => ((b.updatedAtMsg ?? -1) - (a.updatedAtMsg ?? -1)) || a.fromLabel.localeCompare(b.fromLabel, 'zh'));
 
-    return { selfTitle, outgoing, incoming };
+    return { selfTitle, selfTitleVariants, selfTitleUsage, outgoing, incoming };
 }
 
 function activeKnowledgeSet(graph, npcId, cutoff) {
@@ -203,8 +225,18 @@ export function inspectRelationPair(graph, idA, idB, asOf = null) {
                 }
             }
         }
-        if (steps.length) {
-            addressHistory.push({ from, to, fromName, toName, steps });
+        const variants = Array.isArray(rel?.addressVariants) ? [...rel.addressVariants] : [];
+        if (steps.length || variants.length) {
+            addressHistory.push({
+                from,
+                to,
+                fromName,
+                toName,
+                steps,
+                ...(rel?.addressAs ? { primary: rel.addressAs } : {}),
+                ...(variants.length ? { variants } : {}),
+                ...(rel?.addressUsage ? { usage: rel.addressUsage } : {})
+            });
         }
     }
 
