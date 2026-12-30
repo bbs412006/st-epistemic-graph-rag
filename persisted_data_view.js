@@ -29,7 +29,7 @@ const BUILD_MODE_LABELS = {
 };
 
 const API_MODE_LABELS = {
-    inherit: '复用建图连接',
+    inherit: '复用主接口连接',
     tavern: '酒馆主模型',
     profile: '酒馆连接档',
     'openai-compatible': '自定义端点',

@@ -22,10 +22,10 @@ export function createRerankTurn({ chatId, epoch, floor = null, settings, contex
     if (settings.llmRerank !== true) return off('');
     if (background || archiveState.backfillJob) return off('后台任务进行中，跳过精排');
     const { kind, config, dedicated } = rerankProvider(settings);
-    if (!dedicated && inheritPaused(settings)) return off('共用的建图接口暂不可用，跳过精排');
+    if (!dedicated && inheritPaused(settings)) return off('复用的「建图与纪要主接口」暂不可用，跳过精排');
     const route = rerankRoute(settings);
     if (!route || (config?.mode || 'tavern') === 'tavern' || !controller || !promptState.rerankLruCache) {
-        return off('请先在「召回精排接口」配置精排模型，当前沿用本地排序');
+        return off('请先在「召回候选精排（可选）」或「建档、纪要与分析接口」配置精排模型，当前沿用本地排序');
     }
 
     const budget = normalizeRerankTimeoutMs(settings.llmRerankTimeoutMs);

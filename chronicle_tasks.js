@@ -12,7 +12,7 @@ import { turnEvidence, usesTransAmCalendar } from './turn_source.js';
 import { resolveCustomPrompt } from './prompt_registry.js';
 import { analysisProvider } from './judge_tasks.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
-import { beginLiveOp, recordMemoryOp, traceApiCall } from './diagnostics.js';
+import { beginLiveOp, traceApiCall, traceFlow } from './diagnostics.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { boundedTurnWait, createLinkedAbort } from './turn_lifecycle.js';
 import { currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
@@ -27,7 +27,7 @@ const CHRONICLE_SKIP_MESSAGES = {
     disabled: '哈罗记忆库当前未启用',
     chronicle_disabled: '每楼原生纪要功能当前未启用',
     paused: '后台任务已暂停',
-    tavern_only: '未配置独立副 API（记忆分析或建图接口），无法在后台单独生成纪要',
+    tavern_only: '未配置独立副 API（「建档、纪要与分析接口」或「建图与纪要主接口」），无法在后台单独生成纪要',
     incomplete_api: '纪要生成接口配置不完整（请先选择连接档或填写 Base URL 与模型名）',
     no_chat: '当前聊天的图谱尚未载入',
     already_running: '每楼纪要补齐任务正在运行中',
@@ -282,10 +282,13 @@ async function chronicleRunSingleFloor(chatId, floor, {
         customSystemPrefix: provider.config.customSystemPrefix || ''
     });
 
+    const opTitle = source === 'manual_regen'
+        ? `重跑每楼纪要 · 第 ${floor} 楼`
+        : `每楼纪要 · 第 ${floor} 楼`;
     const ownLiveOp = liveOp || beginLiveOp(cid, {
         opType: 'chronicle',
         floor,
-        title: `每楼纪要 · 第 ${floor} 楼`,
+        title: opTitle,
         summary: `正在生成 #${floor} 楼纪要（${modelLabel}）…`
     });
 
@@ -340,6 +343,14 @@ async function chronicleRunSingleFloor(chatId, floor, {
         if (!parsed.chronicle) {
             const reason = parsed.warning || 'parse_failed';
             chronicleState.lastError = `第 ${floor} 楼纪要解析失败（${reason}）`;
+            traceFlow('chronicleFailed', floor, {}, true);
+            if (!liveOp) {
+                ownLiveOp.finish({
+                    status: 'error',
+                    summary: chronicleState.lastError,
+                    stats: { floor, reason }
+                });
+            }
             return { ok: false, floor, reason, truncated: parsed.truncated, error: chronicleState.lastError };
         }
 
@@ -367,14 +378,23 @@ async function chronicleRunSingleFloor(chatId, floor, {
             chronicleState.lastError = '';
             const failKey = `${cid}\0${floor}\0${input.stamp}`;
             chronicleState.failures?.delete?.(failKey);
+            const chars = writeResult.chronicle?.totalChars || 0;
+            traceFlow('chronicleSaved', floor, { output: chars });
             try { uiHooks.updateStatus?.(); } catch { /* ignore */ }
             try { runtimeBus?.emit?.('ui:dirty', { slice: 'data' }); } catch { /* ignore */ }
             if (!liveOp) {
                 ownLiveOp.finish({
-                    summary: `已生成 #${floor} 楼纪要（${writeResult.chronicle?.totalChars || 0} 字）`,
-                    stats: { floor, chars: writeResult.chronicle?.totalChars || 0 }
+                    summary: `${source === 'manual_regen' ? '已重新生成' : '已生成'} #${floor} 楼纪要（${chars} 字）`,
+                    stats: { floor, chars, source }
                 });
             }
+        } else if (writeResult && !writeResult.ok && !writeResult.discarded && !liveOp) {
+            traceFlow('chronicleFailed', floor, {}, true);
+            ownLiveOp.finish({
+                status: 'error',
+                summary: writeResult.error || `第 ${floor} 楼纪要写入失败`,
+                stats: { floor, reason: writeResult.reason || 'write_failed' }
+            });
         }
         return writeResult;
     } catch (err) {
@@ -383,7 +403,8 @@ async function chronicleRunSingleFloor(chatId, floor, {
         if (!aborted) {
             chronicleState.lastError = msg;
             log(`第 ${floor} 楼纪要生成失败:`, msg);
-            if (!liveOp) ownLiveOp.finish({ summary: `生成失败：${msg}`, stats: { floor, error: msg } });
+            traceFlow('chronicleFailed', floor, {}, true);
+            if (!liveOp) ownLiveOp.finish({ status: 'error', summary: `生成失败：${msg}`, stats: { floor, error: msg } });
         }
         return {
             ok: false,
@@ -551,15 +572,6 @@ export function regenerateFloorChronicle(chatId = currentChatId(), floor, option
                 signal: ctrl.signal,
                 timeoutMs: options.timeoutMs
             });
-            if (res?.ok && !res.skipped) {
-                recordMemoryOp(cid, {
-                    opType: 'chronicle',
-                    floor: targetFloor,
-                    title: `重跑每楼纪要 · 第 ${targetFloor} 楼`,
-                    summary: `已重新生成 #${targetFloor} 楼纪要（${res.chronicle?.totalChars || 0} 字）`,
-                    stats: { floor: targetFloor, chars: res.chronicle?.totalChars || 0 }
-                });
-            }
             return res;
         } finally {
             if (chronicleState.controller === ctrl) chronicleState.controller = null;
@@ -721,12 +733,22 @@ export function backfillMissingChronicles(chatId = currentChatId(), {
             }
 
             if (aborted) {
-                liveOp.discard();
+                if (processed > 0 || failed > 0) {
+                    liveOp.finish({
+                        status: 'stopped',
+                        summary: `已中止：已生成 ${processed} 楼${failed > 0 ? `，失败 ${failed} 楼` : ''}`,
+                        stats: { total: targets.length, processed, skipped, failed }
+                    });
+                } else {
+                    liveOp.discard();
+                }
             } else {
                 const summaryText = failed > 0
                     ? `补齐完成：成功 ${processed} 楼，跳过 ${skipped} 楼，失败 ${failed} 楼`
                     : `补齐完成：成功生成 ${processed} 楼原生纪要（跳过已有 ${skipped} 楼）`;
+                traceFlow('chronicleBackfill', targets[0], { chronicles: processed }, failed > 0);
                 liveOp.finish({
+                    status: failed > 0 && processed === 0 ? 'error' : 'done',
                     summary: summaryText,
                     stats: { total: targets.length, processed, skipped, failed }
                 });

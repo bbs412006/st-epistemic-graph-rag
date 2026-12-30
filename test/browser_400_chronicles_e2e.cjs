@@ -662,6 +662,60 @@ async function runViewport(browser, width, theme) {
         await checkNoOverflow(page, `${tag}/chronicles-after-delete`);
 
         // =========================================================================
+        // 3.5. Logs Tab: Chronicle Recall Display, Filter, Jump, opTypeMeta & Sandbox
+        // =========================================================================
+        await panel.locator('.egm-tab[data-tab="logs"]').click();
+        await page.waitForTimeout(120);
+        const logsPanel = panel.locator('[data-tabpanel="logs"]');
+        await logsPanel.waitFor({ state: 'visible' });
+        await checkNoOverflow(page, `${tag}/logs-chronicle-initial`);
+
+        // Verify '纪要' filter button exists and counts chronicle logs
+        const chronLogFilterBtn = logsPanel.locator('[data-action="setLogFilter"][data-log-filter="chronicle"]');
+        assert.equal(await chronLogFilterBtn.count(), 1, `${tag}: Logs tab must have 纪要 filter button`);
+        await chronLogFilterBtn.click();
+        await page.waitForTimeout(90);
+
+        const logsListText = await logsPanel.locator('[data-state="logsList"]').innerText();
+        assert.ok(logsListText.includes('每楼纪要') || logsListText.includes('补齐纪要'), `${tag}: chronicle ops must display Chinese opTypeMeta labels`);
+        assert.ok(!/\bchronicle(?:_backfill|_edit|_delete)?\b/.test(logsListText), `${tag}: raw English opType identifiers must never leak into Logs UI`);
+
+        // Verify Floor 4 manual regen wrote exactly ONE op log (no duplicate)
+        const regenFloor4Logs = await logsPanel.locator('.egm-log-op').evaluateAll(nodes =>
+            nodes.filter(n => n.textContent.includes('重跑每楼纪要 · 第 4 楼')).length
+        );
+        assert.equal(regenFloor4Logs, 1, `${tag}: manual Floor 4 regen must create exactly 1 op log entry`);
+
+        // Verify recall card shows chronicle recall section & jump button
+        const firstChronicleSection = logsPanel.locator('.egm-log-chronicles').first();
+        assert.ok(await firstChronicleSection.count() >= 1, `${tag}: recall log must render 命中远期纪要 section`);
+        const chronSecText = await firstChronicleSection.innerText();
+        assert.ok(chronSecText.includes('命中远期纪要'), `${tag}: chronicle section heading must render`);
+        assert.ok(chronSecText.includes('#2') || chronSecText.includes('#0'), `${tag}: recalled chronicle floors must render`);
+
+        // Verify clicking 查看纪要 jumps directly to Chronicles tab on that floor
+        const jumpBtn = firstChronicleSection.locator('[data-action="jumpChronicleFromLog"][data-floor="2"]').first();
+        if (await jumpBtn.count() > 0) {
+            await jumpBtn.click();
+            await page.waitForTimeout(100);
+            assert.equal(await chronPanel.isVisible(), true, `${tag}: jumpChronicleFromLog must switch to Chronicles tab`);
+            assert.equal(await chronPanel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: Floor 2 chronicle card must be visible after jump`);
+            // Switch back to Logs tab to verify Recall Sandbox chronicle preview
+            await panel.locator('.egm-tab[data-tab="logs"]').click();
+            await page.waitForTimeout(90);
+        }
+
+        // Verify Recall Sandbox also simulates & displays recalled chronicles
+        const pgFold = logsPanel.locator('[data-fold="recallPlayground"]');
+        await pgFold.locator('> summary').click();
+        await pgFold.locator('[data-pg="query"]').fill('北港码头货单与船厂');
+        await pgFold.locator('[data-action="runPlayground"]').click();
+        await pgFold.locator('[data-pg="result"]').waitFor({ state: 'visible' });
+        const pgText = await pgFold.locator('[data-pg="result"]').innerText();
+        assert.ok(pgText.includes('纪要') && pgText.includes('楼'), `${tag}: Recall Sandbox must simulate and display recalled chronicles`);
+        await checkNoOverflow(page, `${tag}/logs-chronicle-sandbox`);
+
+        // =========================================================================
         // 4. Zero XSS & zero console/page errors
         // =========================================================================
         assert.equal(await page.evaluate(() => window.__xssTriggered), 0, `${tag}: XSS triggered`);

@@ -11,7 +11,7 @@ import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 import { relationPolarityLabel } from './relation_history.js';
 
-const PANEL_VERSION = '4.0.0';
+const PANEL_VERSION = '4.0.1';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -56,17 +56,29 @@ const ACTION_HANDLED = Symbol('handled');
 const ACTION_NEEDS_REFRESH = Symbol('needsRefresh');
 const apiKinds = ['summary', 'analysis', 'vector', 'rerank'];
 const apiExpandedState = { summary: false, analysis: false, vector: false, rerank: false };
+const apiTitles = {
+    summary: '建图与纪要主接口',
+    analysis: '建档、纪要与分析接口',
+    vector: '语义向量接口（可选）',
+    rerank: '召回候选精排（可选）'
+};
+const apiShortNames = {
+    summary: '建图与纪要主接口',
+    analysis: '建档、纪要与分析接口',
+    vector: '语义向量接口',
+    rerank: '召回候选精排接口'
+};
 const apiScopes = {
-    summary: '后台建图 · 回填 · 补缺',
-    analysis: '补档 · 结晶 · 评分 · 底稿脱敏',
-    vector: '向量化 · 语义召回',
-    rerank: '专业精排 / 独立 LLM 精排'
+    summary: '后台/混合建图 · 合体每楼纪要 · 开场白提取 · 旧楼补缺/回填 · 授权/关系复核 · 单人物补缺 · 副接口复用兜底',
+    analysis: '独立每楼纪要（单配优先：接力/补齐/重跑）· 世界书建档与阶段同步 · 回填补档 · 主观阶段结晶 · 召回 AI 评分 · 精排兜底',
+    vector: '新记忆/大事件/回填向量化 · 每轮语义召回（含 RRF 融合）· 旧记忆批量补向量 · 向量空间校验与测速',
+    rerank: '每轮正文前在场角色召回候选精排 · 支持专业 /v1/rerank 或独立 LLM · 需开启上方「副 API 精排」'
 };
 const apiScopeDetails = {
-    summary: '用于后台静默建图、局部补抽、失败重试、老存档回填、三红归档补缺与单人物补缺。',
-    analysis: '用于智能补缺时的角色补档、世界书建档与同步、角色阶段结晶、协同共存大总结的精细宏观底稿脱敏拆分、回复后的召回 AI 评分（未单配精排接口时兼任精排）。',
-    vector: '用于记忆和查询文本向量化、语义召回、旧记忆补齐向量及向量空间校验。默认关闭，纯本地即可正常运行。',
-    rerank: '用于正文生成前的召回候选精排，支持专业精排模型（/v1/rerank，通常 <1 秒）或独立快速 LLM；清空地址与模型并保存后恢复沿用记忆分析接口。'
+    summary: '核心提取与回填主通道。作用于：① 后台静默建图与混合兜底补抽（含开场白提取、局部补抽、失败重试）；② 「合体单次」模式同轮顺带生成每楼原生纪要；③ 历史旧楼智能补缺、世界书回填及知情授权/关系复核；④ 单人物智能与全量补缺；⑤ 下方「建档、纪要与分析接口」保持复用或未单配副模型时，兼任独立每楼纪要（接力/自动补齐/单楼重跑/批量补齐）与分析任务连接。',
+    analysis: '默认复用「建图与纪要主接口」的连接与模型，思考与输出上限可独立设置。作用于：① 独立每楼纪要（单配非复用副模型后优先接管：建图后接力、缺纪要自动静默补齐、单楼重跑与批量补齐）；② 角色世界书建档、分阶段同步与回填智能补档；③ 角色「结晶旧记忆」主观阶段压缩；④ 回复后自动与日志页手动召回 AI 评分；⑤ 开启「副 API 精排」且未单配下方精排接口时兼任精排。若沿用酒馆主模型，建档与结晶改由本地处理、评分仅限手动且无法后台生成独立纪要。',
+    vector: '可选语义增强，默认关闭（仅靠本地词法、实体与图谱召回即可正常运行）。开启后作用于：① 新建图事实、大事件折叠与回填记录的文本向量化；② 每轮正文生成前的查询向量化与语义召回补充（开启「RRF 排名融合」时参与倒数排名融合）；③ 旧记忆批量补齐向量、向量空间探针校验、旧向量认领与模拟召回测速。',
+    rerank: '可选排序增强，需在上方「长篇精准召回 → 高级召回选项」开启「精准模式 · 副 API 精排」后才会生效。作用于每轮正文生成前，对各在场角色的可见召回候选重新打分重排（超时自动回退本地排序）。支持专业精排模型（/v1/rerank，通常 <1 秒）或独立快速 LLM；清空地址与模型并保存后，恢复沿用「建档、纪要与分析接口」。'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
 
@@ -99,7 +111,7 @@ function apiBriefText(kind, config = {}, state = {}) {
         const {mode:source, model, profileId} = state.summaryApi || {};
         const label = source === 'profile' ? state.profiles?.find(p=>p.id===profileId)?.name || '酒馆连接档'
             : source === 'openai-compatible' ? model : '酒馆主模型';
-        return '复用建图连接 · ' + label + limit;
+        return '复用主接口 · ' + label + limit;
     }
     if (mode === 'disabled') return '';
     if (mode === 'tavern') return '复用酒馆当前主模型' + limit;
@@ -110,7 +122,7 @@ function apiBriefText(kind, config = {}, state = {}) {
     }
     const baseUrl = String(config?.baseUrl || '').trim();
     const model = String(config?.model || '').trim();
-    if (rerank && !baseUrl && !model) return '未配置（沿用记忆分析接口）';
+    if (rerank && !baseUrl && !model) return '未配置（沿用建档、纪要与分析接口）';
     if (isRerankApi) return model ? `专业精排 · ${model}` : '专业精排（待填模型）';
     const fmt = config?.apiFormat === 'google' ? 'Google 原生' : (config?.apiFormat === 'openai' ? 'OpenAI 兼容' : '自定义副 API');
     return model ? `${fmt} · ${model}${limit}` : `${fmt}（待填模型）`;
@@ -668,19 +680,19 @@ function apiFields(kind, title, config = {}, snap = {}) {
         </div>
       </div>
       <span class="egm-api-compact-brief" data-state="apiBrief">${escapeHtml(brief)}</span>
-      <div class="egm-api-scope">${apiScopes[kind]}</div>
+      <div class="egm-api-scope"><span class="egm-api-scope-label">作用于：</span>${apiScopes[kind]}</div>
       <div class="egm-api-body">
         <div class="egm-api-head">
           <div class="egm-actions egm-api-mode-row">
             <select class="text_pole egm-api-mode" data-field="mode" aria-label="${title}">
             ${rerank
                 ? `<option value="rerank-api" ${mode === 'rerank-api' ? 'selected' : ''}>专业精排模型（/v1/rerank，推荐）</option><option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义 LLM 精排（OpenAI / Google 原生）</option>`
-                : `${analysis ? `<option value="inherit" ${mode === 'inherit' ? 'selected' : ''}>复用建图连接（默认）</option>` : ''}${vector
+                : `${analysis ? `<option value="inherit" ${mode === 'inherit' ? 'selected' : ''}>复用主接口连接（默认）</option>` : ''}${vector
                     ? `<option value="disabled" ${mode === 'disabled' ? 'selected' : ''}>关闭（默认免配置）</option>`
                     : `<option value="tavern" ${mode === 'tavern' ? 'selected' : ''}>直接用当前酒馆模型（免配置）</option><option value="profile" ${mode === 'profile' ? 'selected' : ''}>使用酒馆已保存连接档</option>`}<option value="openai-compatible" ${mode === 'openai-compatible' ? 'selected' : ''}>自定义副 API（OpenAI / Google 原生）</option>`}
             </select>
             ${!vector ? helpDotHtml('', `${title} · 连接方式`, 'data-state="apiModeHelp"') : ''}
-            ${!vector ? `<button class="menu_button egm-btn-sm" type="button" data-action="importTransamSubApi" data-kind="${kind}" data-state="importTransamSubApi" ${transamSubApi && !isRerankApi ? '' : 'hidden'} title="读取三红控制台已保存的大总结副 API 地址、模型与密钥，填入后点击保存即可生效">读取三红副 API</button>` : ''}
+            ${!vector ? `<button class="menu_button egm-btn-sm" type="button" data-action="importTransamSubApi" data-kind="${kind}" data-state="importTransamSubApi" ${transamSubApi && !isRerankApi ? '' : 'hidden'} title="读取三红控制台已保存的副 API 地址、模型与密钥，填入后点击保存即可生效">读取三红副 API</button>` : ''}
           </div>
         </div>
 
@@ -737,7 +749,7 @@ function apiFields(kind, title, config = {}, snap = {}) {
         ${!vector ? `<div class="egm-api-llm-options" data-state="rerankLlmControls" ${isRerankApi ? 'hidden' : ''}>
           <div class="egm-thinking-options">
             <label class="egm-pref-row">
-              <span>${analysis ? '分析时关闭思考' : rerank ? '精排时关闭思考' : '建图时关闭思考'}</span>
+              <span>${analysis ? '分析与独立纪要关闭思考' : rerank ? '精排时关闭思考' : '建图与主接口关闭思考'}</span>
               <input type="checkbox" data-field="disableThinking" ${config.disableThinking === true ? 'checked' : ''}>
             </label>
             <label class="egm-field" data-state="levelSelector" ${config.disableThinking ? 'hidden' : ''}>
@@ -773,7 +785,7 @@ function apiFields(kind, title, config = {}, snap = {}) {
                 </select>
                 <small class="egm-hint-text" data-state="twinTailHint"></small>
               </label>
-              <label class="egm-field"><span>${analysis ? '记忆分析' : rerank ? 'LLM 精排' : '建图与回填'}前置提示词（可选）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="留空使用默认提示词">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>
+              <label class="egm-field"><span>${analysis ? '建档、纪要与分析' : rerank ? 'LLM 精排' : '建图与纪要主接口'}前置提示词（可选）</span><textarea class="text_pole" rows="2" data-field="customSystemPrefix" placeholder="留空使用默认提示词">${escapeHtml(config.customSystemPrefix || '')}</textarea></label>
             </div>
           </details>
         </div>` : ''}
@@ -1402,7 +1414,7 @@ function memoriesTabHtml(state = {}) {
                 <span class="egm-profile-meta" data-wb="npcProfileMeta"></span>
               </div>
               <div class="egm-profile-head-actions">
-                <button class="egm-pill-btn" type="button" data-action="seedNpcProfileFromLore" title="通过记忆分析接口读取角色世界书，未配置副模型时在本地处理。保留手动修订和剧情变化">${egIcon('book')}<span>同步世界书</span></button>
+                <button class="egm-pill-btn" type="button" data-action="seedNpcProfileFromLore" title="通过「建档、纪要与分析接口」读取角色世界书，未配置副模型时在本地处理。保留手动修订和剧情变化">${egIcon('book')}<span>同步世界书</span></button>
                 <button class="egm-pill-btn" type="button" data-action="toggleProfileEdit" data-wb="profileEditBtn" aria-expanded="${profileEditOpen ? 'true' : 'false'}">${egIcon('edit')}<span data-wb="profileEditLabel">${profileEditOpen ? '收起编辑' : '编辑'}</span></button>
               </div>
             </div>
@@ -1535,7 +1547,7 @@ function memoriesTabHtml(state = {}) {
           <div class="egm-settings-card egm-profile-card" data-wb="npcChaptersBox">
             <div class="egm-profile-head">
               <strong class="egm-section-title">${egIcon('stack')} 主观阶段结晶（千楼压缩）</strong>
-              <button class="menu_button egm-btn-sm" type="button" data-action="consolidateNpcChapters" title="通过记忆分析接口整理角色已知的早期记忆，未配置副模型时在本地处理">${egIcon('star')}结晶旧记忆</button>
+              <button class="menu_button egm-btn-sm" type="button" data-action="consolidateNpcChapters" title="通过「建档、纪要与分析接口」整理角色已知的早期记忆，未配置副模型时在本地处理">${egIcon('star')}结晶旧记忆</button>
             </div>
             <div class="egm-cmt-list" data-wb="npcChaptersList"></div>
             ${promptGroupFoldHtml('chapter', state)}
@@ -1545,7 +1557,7 @@ function memoriesTabHtml(state = {}) {
 
           <div class="egm-settings-card" data-wb="npcRepair">
             <div class="egm-actions"><select class="text_pole" data-wb="npcRepairMode" aria-label="人物补缺范围"><option value="smart">智能筛选（原文优先）</option><option value="full">完整扫描（更耗 API）</option></select><button class="menu_button egm-btn-primary" type="button" data-action="repairNpc">当前人物智能补缺</button><button class="menu_button" type="button" data-action="stopNpcRepair" hidden>停止补缺</button></div>
-            <p class="egm-hint-text">通过建图与回填接口补充当前人物缺失的记忆，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
+            <p class="egm-hint-text">通过「建图与纪要主接口」补充当前人物缺失的记忆，可能消耗 API 额度。已知事实不覆盖，其他人物不补写。</p>
             <div data-wb="npcRepairProgress" aria-live="polite"></div>
             ${promptGroupFoldHtml('npcRepair', state)}
           </div>
@@ -1653,7 +1665,7 @@ function backfillTabHtml(state = {}) {
           <input type="radio" name="egm-mode" value="gap" ${mode === 'gap' ? 'checked' : ''}>
           <div class="egm-radio-body">
             <strong>智能补缺（推荐）</strong>
-            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼，原文缺失时再用归档。用户输入不单独回填。待补 0 楼也会自动核对角色档案与世界书，必要时分批调用记忆分析接口。</span>
+            <span>优先用回复原文补缺，包括最近楼层和可核验的折叠楼，原文缺失时再用归档。用户输入不单独回填。待补 0 楼也会自动核对角色档案与世界书，必要时分批调用「建档、纪要与分析接口」。</span>
           </div>
         </label>
         <label class="egm-radio-card ${mode === 'book' ? 'is-selected' : ''}">
@@ -2191,7 +2203,7 @@ function settingsTabHtml(state = {}) {
               <input type="checkbox" data-config-field="recallV2.rrfFusion" ${s.recallV2?.rrfFusion === true ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row">
-              <span>精准模式 · 副 API 精排${helpDotHtml('默认关闭。优先使用下方「召回精排接口」（未配置时沿用记忆分析接口），按每个在场角色的可见候选评分（LLM 模式超过 24 条分两次请求，最多两人并行）。超时自动回退本地排序。', '副 API 精排')}</span>
+              <span>精准模式 · 副 API 精排${helpDotHtml('默认关闭。优先使用下方「召回候选精排（可选）」（未配置时沿用「建档、纪要与分析接口」），按每个在场角色的可见候选评分（LLM 模式超过 24 条分两次请求，最多两人并行）。超时自动回退本地排序。', '副 API 精排')}</span>
               <input type="checkbox" data-config-field="llmRerank" ${s.llmRerank === true ? 'checked' : ''}>
             </label>
             <label class="egm-pref-row" data-config="llmRerankSmart" ${s.llmRerank === true ? '' : 'hidden'}>
@@ -2211,7 +2223,7 @@ function settingsTabHtml(state = {}) {
         </details>
       </section>
 
-      ${settingsHeading('每楼原生纪要（4.0）', 'book', helpDotHtml('为每楼生成带公开/私密分段的详尽剧情纪要，远期对话按需精准召回且绝不隐藏原聊天楼层；复用现有建图/分析接口，无需新增 API。', '每楼原生纪要（4.0）'))}
+      ${settingsHeading('每楼原生纪要（4.0）', 'book', helpDotHtml('为每楼生成带公开/私密分段的详尽剧情纪要，远期对话按需精准召回且绝不隐藏原聊天楼层；合体模式随「建图与纪要主接口」产出，接力与补齐优先走单配的「建档、纪要与分析接口」（未单配时回退主接口），无需新增 API。', '每楼原生纪要（4.0）'))}
       <section class="egm-settings-card egm-pref-list egm-chronicle-settings-card" data-state="nativeChronicleCard">
         <label class="egm-pref-row">
           <span>启用每楼原生纪要${helpDotHtml('开启后为每楼沉淀原生纪要，并将超过保留窗口的旧楼按需召回注入，零剧透且不隐藏原聊天楼层。', '启用每楼原生纪要')}</span>
@@ -2250,13 +2262,13 @@ function settingsTabHtml(state = {}) {
         </button>
       </section>
 
-      ${settingsHeading('模型接口设置', 'adjust', helpDotHtml('酒馆主模型负责正文和内联建图；下方 4 项按需展开配置、各自独立保存，点击「测试连接」会真实发起一次检测请求。', '模型接口设置'))}
+      ${settingsHeading('模型接口设置', 'adjust', helpDotHtml('酒馆主模型负责正文、内联建图与大事件折叠；下方 4 项按需展开配置、各自独立保存，点击「测试连接」会真实发起一次检测请求。', '模型接口设置'))}
       <div class="egm-api-group">
         <div class="egm-apis">
-          ${apiFields('summary', '建图与回填接口', state.summaryApi, state)}
-          ${apiFields('analysis', '记忆分析接口', state.analysisApi, state)}
-          ${apiFields('vector', '向量增强（可选）', state.vectorApi, state)}
-          ${apiFields('rerank', '召回精排接口（可选）', state.rerankApi, state)}
+          ${apiFields('summary', apiTitles.summary, state.summaryApi, state)}
+          ${apiFields('analysis', apiTitles.analysis, state.analysisApi, state)}
+          ${apiFields('vector', apiTitles.vector, state.vectorApi, state)}
+          ${apiFields('rerank', apiTitles.rerank, state.rerankApi, state)}
         </div>
       </div>
 
@@ -2351,7 +2363,7 @@ function settingsTabHtml(state = {}) {
 
 function judgeModelLabel(judge) {
     const model = judge.modelLabel || '召回评分';
-    return judge.isTavernMain ? `${model} · 仅手动评分` : `记忆分析 · ${model}`;
+    return judge.isTavernMain ? `${model} · 仅手动评分` : `建档分析 · ${model}`;
 }
 
 function logsTabHtml(state = {}) {
@@ -2364,11 +2376,12 @@ function logsTabHtml(state = {}) {
             <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部<span class="egm-filter-count" data-log-count="total"></span></button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">生成日志<span class="egm-filter-count" data-log-count="recallCount"></span></button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="op">操作记录<span class="egm-filter-count" data-log-count="opCount"></span></button>
+            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="chronicle">纪要<span class="egm-filter-count" data-log-count="chronicleLogCount"></span></button>
           </div>
           <div class="egm-logs-search-row">
             <label class="egm-lookup">
               ${egIcon('search')}
-              <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" aria-label="搜索日志" placeholder="搜角色、#楼号、f编号或原因" value="">
+              <input class="text_pole egm-search-input egm-logs-search" type="search" data-logs="search" aria-label="搜索日志" placeholder="搜角色、#楼号、f编号、纪要或原因" value="">
             </label>
             <div class="egm-logs-more-wrap">
               <button class="menu_button egm-btn-sm" type="button" data-action="toggleLogMore" aria-label="更多日志操作" aria-expanded="${logMoreOpen}">更多${egIcon('down')}</button>
@@ -2693,7 +2706,7 @@ function updateApiVisibility(section, preferred) {
             ? (route === 'plugin'
                 ? '已允许双马尾接管前台 LLM 精排请求；请在白名单确认「哈罗记忆库」状态。'
                 : '前台精排默认跳过双马尾插件注入，直连精排接口以避免额外延迟或超时。')
-            : inherit ? '跟随建图的双马尾设置，也可在此单独选择。'
+            : inherit ? '跟随建图主接口的双马尾设置，也可在此单独选择。'
             : route === 'direct' ? (isCustom ? '自定义副 API 使用原直连通道。' : '保留酒馆原通道，其他脚本仍可处理宿主请求。')
             : (isCustom && route === 'auto' ? '接口明确拒绝工具参数时，直连重试一次。' : '') +
               '在双马尾开启「对正文外插件生效」。实际回填或分析后，在白名单将「哈罗记忆库」设为「接管」。' +
@@ -2704,11 +2717,15 @@ function updateApiVisibility(section, preferred) {
     if (modeHelp) {
         const note = rerank
             ? (isRerankApi
-                ? '使用标准 /v1/rerank 专业精排协议（如硅基流动 bge-reranker-v2-m3、Qwen3-Reranker、Jina、Cohere、NewAPI 等），单次直接打分，耗时通常在 1 秒内。清空地址与模型并保存可恢复沿用记忆分析接口。'
-                : '使用独立 LLM 进行 0–3 分精排（支持 OpenAI 兼容或 Google 原生协议）。建议关闭思考或选用轻量快速模型。清空地址与模型并保存可恢复沿用记忆分析接口。')
-            : analysis ? (mode === 'inherit' ? '沿用已保存的建图连接和模型。思考、输出上限、流式传输与提示词独立设置。' : '') +
-            (isTavernMain ? '当前使用酒馆主模型，建档与结晶由本地处理，评分仅限手动。' : '自动评分需在日志页开启。')
-            : (isTavernMain ? '酒馆主模型可用于手动回填和单人物补缺。后台建图需要副接口。' : '后台建图用于混合兜底和纯后台静默模式。');
+                ? '使用标准 /v1/rerank 专业精排协议（如硅基流动 bge-reranker-v2-m3、Qwen3-Reranker、Jina、Cohere、NewAPI 等），单次直接打分，耗时通常在 1 秒内。清空地址与模型并保存可恢复沿用「建档、纪要与分析接口」。'
+                : '使用独立 LLM 进行 0–3 分精排（支持 OpenAI 兼容或 Google 原生协议）。建议关闭思考或选用轻量快速模型。清空地址与模型并保存可恢复沿用「建档、纪要与分析接口」。')
+            : analysis ? (mode === 'inherit'
+                ? '沿用已保存的「建图与纪要主接口」连接和模型；思考、输出上限、流式传输与提示词可独立设置。'
+                : '已单配独立副模型：优先接管接力/自动补齐/单楼重跑/批量补齐等独立每楼纪要，并承担建档、阶段结晶与召回评分。') +
+                (isTavernMain ? '当前使用酒馆主模型，建档与结晶改由本地处理、评分仅限手动，且无法后台生成独立纪要。' : '自动评分需在日志页开启。')
+            : (isTavernMain
+                ? '酒馆主模型仅可用于手动回填与单人物补缺；后台静默建图、混合兜底与独立每楼纪要均需配置副接口（自定义副 API 或酒馆连接档）。'
+                : '用于混合兜底 / 纯后台静默建图（合体模式顺带产出每楼纪要）、开场白提取、旧楼补缺回填与单人物补缺；下方接口未单配副模型时也作为独立纪要与分析任务的兜底连接。');
         modeHelp.dataset.helpText = note;
     }
     const streamHelp = section.querySelector('[data-state="streamHelp"]');
@@ -2723,10 +2740,10 @@ function updateApiVisibility(section, preferred) {
         outputHelp.dataset.helpText = rerank
             ? '默认精排上限为 1024–3072（按候选数自动分配）。思考可能占用输出额度。'
             : analysis
-            ? '默认世界书建档和阶段结晶为 1536、召回评分为 3072、精排为 1024–3072。思考可能占用输出额度。'
+            ? '默认世界书建档和阶段结晶为 1536、召回评分为 3072、精排为 1024–3072；独立每楼纪要留空时沿用接口默认值。思考可能占用输出额度。'
             : mode === 'tavern'
             ? '留空时回填与单人物补缺沿用酒馆预设。'
-            : '默认后台建图上限为 4096，回填沿用接口默认值。';
+            : '默认后台建图（含合体每楼纪要）上限为 4096；回填、单人物补缺与独立纪要沿用接口默认值。思考可能占用输出额度。';
     }
     const baseUrlInput = section.querySelector('[data-field="baseUrl"]');
     if (baseUrlInput) baseUrlInput.placeholder = isRerankApi ? 'https://api.siliconflow.cn/v1' : baseUrlPlaceholder(apiFormat);
@@ -5524,7 +5541,7 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         const id=selectedNpcId;
         if(!id) throw Error('请选择要补缺的人物');
         const mode=root()?.querySelector('[data-wb="npcRepairMode"]')?.value||'smart';
-        if(!await confirmChange('为角色补缺？', '为「'+id+'」进行'+(mode==='full'?'完整扫描':'智能筛选')+'补缺？将调用建图与回填接口，可能产生 API 费用。已保存记忆不会覆盖。','开始补缺',{danger:false})) return ACTION_HANDLED;
+        if(!await confirmChange('为角色补缺？', '为「'+id+'」进行'+(mode==='full'?'完整扫描':'智能筛选')+'补缺？将调用「建图与纪要主接口」，可能产生 API 费用。已保存记忆不会覆盖。','开始补缺',{danger:false})) return ACTION_HANDLED;
         await actions.repairNpc(id,mode);
         return ACTION_NEEDS_REFRESH;
     }
@@ -5813,13 +5830,24 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
         const items = Array.isArray(res?.items) ? res.items : [];
         const woken = Array.isArray(res?.wokenCommitments) ? res.wokenCommitments : [];
         const reunions = Array.isArray(res?.reunionAnchors) ? res.reunionAnchors : [];
+        const ch = res?.chronicles || null;
+        const chCount = Number(ch?.chronicleCount) || 0;
+        const chItems = Array.isArray(ch?.chronicleItems) ? ch.chronicleItems : [];
         const summaryHtml = `<div class="egm-ta-pills" style="margin-bottom:6px;">
           <span class="egm-ta-pill is-accent">${res.isSceneMode ? `群像：${escapeHtml((res.sceneNpcs || []).join('、') || '空')}` : `单角色：${escapeHtml(res.speaker || '')}`}</span>
           <span class="egm-ta-pill is-ok">命中 ${items.length} 条 · 预算选入 ${items.filter(it => it.emitted).length} 条</span>
+          ${chCount > 0 ? `<span class="egm-ta-pill is-accent">${egIcon('book')}纪要 ${chCount} 楼 · ${ch.chronicleChars || 0} 字${ch.chronicleExpandedDedupedFacts ? ` · 去重 ${ch.chronicleExpandedDedupedFacts} 条` : ''}</span>` : ''}
           ${woken.length ? `<span class="egm-ta-pill is-warn">${egIcon('mark')}唤醒约定 ${woken.length} 条</span>` : ''}
           ${reunions.length ? `<span class="egm-ta-pill is-info">${egIcon('clock')}重逢锚定 ${reunions.map(r => `${escapeHtml(r.npcId)} 缺席${r.gapFloors}楼`).join('、')}</span>` : ''}
           <span class="egm-ta-pill">${formatSeconds(res.elapsedMs ?? 0)}</span>
         </div>`;
+        const chHtml = chCount > 0
+            ? `<div class="egm-pg-chronicles">${(chItems.length ? chItems : (ch.chronicleFloors || []).map(fl => ({ floor: fl }))).map(c => {
+                const scoreTxt = c.reason === 'below_threshold_all' ? '直通' : (Number.isFinite(Number(c.score)) && c.score > 0 ? `分${Number(c.score).toFixed(3)}` : '');
+                const privTxt = c.hiddenPrivateCount > 0 ? ` · 已隐私密${c.hiddenPrivateCount}` : (c.hasPrivate ? ' · 含私密' : '');
+                return `<div class="egm-pg-chron-row"><span class="egm-badge">纪要 #${escapeHtml(String(c.floor))}</span><span>${escapeHtml(c.overview || `第 ${c.floor} 楼纪要`)}${scoreTxt ? `（${escapeHtml(scoreTxt)}${escapeHtml(privTxt)}）` : (privTxt ? `（${escapeHtml(privTxt.slice(3))}）` : '')}</span></div>`;
+            }).join('')}</div>`
+            : '';
         const wokenHtml = woken.length
             ? `<div class="egm-pg-woken" data-memory-kind="promise">${woken.map(w => `<div>${egIcon('mark')}[${escapeHtml(w.npcId)}] ${escapeHtml(w.content)} <span style="opacity:.75;">（${escapeHtml((w.reasons || []).join(' / '))}）</span></div>`).join('')}</div>`
             : '';
@@ -5833,7 +5861,7 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
             }).join('')
             : '<div class="egm-hint-text" style="margin:4px 0;">未召回相关活跃事实。</div>';
         resBox.hidden = false;
-        resBox.innerHTML = `${summaryHtml}${wokenHtml}<div class="egm-pg-items">${listHtml}</div><details class="egm-log-prompt-details" style="margin-top:6px;"><summary>查看实际生成的注入提示词（${(res.prompt || '').length} 字）</summary><pre class="egm-pg-pre">${escapeHtml(res.prompt || '（空，不注入）')}</pre></details>`;
+        resBox.innerHTML = `${summaryHtml}${chHtml}${wokenHtml}<div class="egm-pg-items">${listHtml}</div><details class="egm-log-prompt-details" style="margin-top:6px;"><summary>查看实际生成的注入提示词（${(res.prompt || '').length} 字）</summary><pre class="egm-pg-pre">${escapeHtml(res.prompt || '（空，不注入）')}</pre></details>`;
         setNotice(`✓ 沙盒模拟完成（${formatSeconds(res.elapsedMs ?? 0)}）`, 'ok');
         return ACTION_HANDLED;
     }
@@ -5934,6 +5962,38 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
         const logId = button.dataset.logId || '';
         const logKind = button.dataset.logKind || '';
         showLogEntry(logId, { kind: logKind });
+        return ACTION_HANDLED;
+    }
+    if (action === 'jumpChronicleFromLog') {
+        const floor = Number(button.dataset.floor);
+        if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
+        chronicleFilter = 'all';
+        chronicleSearchQuery = '';
+        chronicleEditingFloor = null;
+        chronicleExpandedFloors.add(floor);
+        const searchNode = panel?.querySelector('[data-chronicles="search"]');
+        if (searchNode) searchNode.value = '';
+        const snap = actions?.getPersistedData?.();
+        const items = Array.isArray(snap?.chronicles?.items) ? snap.chronicles.items : [];
+        const dir = chronicleSort === 'desc' ? -1 : 1;
+        const sorted = items.slice().sort((a, b) => dir * (a.floor - b.floor));
+        const idx = sorted.findIndex(it => it.floor === floor);
+        chroniclePageIdx = idx >= 0 ? Math.floor(idx / 15) : 0;
+        switchTab('chronicles');
+        renderChroniclesTab();
+        const card = root()?.querySelector(`[data-chronicle-floor="${floor}"]`);
+        if (card) {
+            card.scrollIntoView?.({ block: 'center' });
+            card.classList?.remove?.('is-jump-highlight');
+            card.classList?.add?.('is-jump-highlight');
+            if (liveJumpHighlightTimer) clearTimeout(liveJumpHighlightTimer);
+            liveJumpHighlightTimer = setTimeout(() => {
+                card.classList?.remove?.('is-jump-highlight');
+                liveJumpHighlightTimer = null;
+            }, 2200);
+        } else {
+            setNotice(`未在当前聊天找到第 ${floor} 楼纪要（可能已删除或切换分支）`, 'warn');
+        }
         return ACTION_HANDLED;
     }
     if (action === 'showFlow') {
@@ -6236,7 +6296,7 @@ async function handleApiAndBackfillAction({ action, button, panel }) {
                 const op=action.slice('provider-'.length);
                 const name=op==='save' ? (field('providerName')?.value || '') : (field('savedProvider')?.value || '');
                 if (op === 'delete' && name) {
-                    const label = kind === 'vector' ? '向量' : kind === 'analysis' ? '记忆分析' : kind === 'rerank' ? '召回精排' : '建图与回填';
+                    const label = apiShortNames[kind] || '接口';
                     if (!await confirmChange('删除配置档？', `将删除${label}配置档「${name}」及其密钥副本。当前使用的接口和其他配置档会保留。`, '删除配置档')) return ACTION_HANDLED;
                     if (field('savedProvider')?.value !== name || apiDirty[kind]) throw Error('接口选择已变化，请重新核对。');
                 }
@@ -6268,7 +6328,7 @@ async function handleApiAndBackfillAction({ action, button, panel }) {
     if (action === 'importTransamSubApi') {
         const cfg = actions?.getTransAmSummaryApi?.() || actions?.getState?.()?.transamSubApi || null;
         if (!cfg) {
-            setNotice('未检测到三红大总结副 API 配置', 'warn');
+            setNotice('未检测到三红控制台已保存的副 API 配置', 'warn');
             return ACTION_HANDLED;
         }
         const kind = button.dataset.kind;
@@ -6442,7 +6502,7 @@ async function handleApiAndBackfillAction({ action, button, panel }) {
     if (action === 'bindLegacyProbe' || action === 'bindLegacyForce') {
         if (!actions?.bindLegacyVectors) throw new Error('当前版本暂不支持旧向量认领');
         const force = action === 'bindLegacyForce';
-        if (apiDirty.vector) { setNotice('请先保存向量接口设置。','warn'); return ACTION_HANDLED; }
+        if (apiDirty.vector) { setNotice('请先保存「语义向量接口」设置。','warn'); return ACTION_HANDLED; }
         const state = actions.getState();
         if (force && !await confirmChange('直接沿用旧向量？',
             `将为当前聊天中维度匹配的旧向量绑定「${state.vectorApi?.model || '当前模型'}」。维度未知时会发送固定测试文本。跳过相似度校验可能导致召回错位，请仅在确认原模型相同时沿用。`,
@@ -6460,7 +6520,7 @@ async function handleApiAndBackfillAction({ action, button, panel }) {
     if (action === 'recoverPreview') {
         const preview=confirmedPreviewActions.get(button);
         if (!preview?.recover || preview.floor!==root()?.querySelector('[data-preview-field="floor"]')?.value) return ACTION_HANDLED;
-        if (!await confirmChange('仅补提这段候选正文？','确认候选不含计划或私密内容后，将通过建图接口补提本楼。原聊天不变。','补提此楼',{quote:preview.candidate,danger:false})) return ACTION_HANDLED;
+        if (!await confirmChange('仅补提这段候选正文？','确认候选不含计划或私密内容后，将通过「建图与纪要主接口」补提本楼。原聊天不变。','补提此楼',{quote:preview.candidate,danger:false})) return ACTION_HANDLED;
         if (!button.isConnected || confirmedPreviewActions.get(button)!==preview) return ACTION_HANDLED;
         const result=await preview.recover();
         if (button.isConnected && confirmedPreviewActions.get(button)===preview && result?.succeeded) {
@@ -6889,7 +6949,7 @@ const PANEL_ACTION_GROUPS = [
         'applyLogFeedback', 'compareLogRecall', 'applyTuningTip', 'removeLearnedAlias',
         'runPlayground', 'explainRecallMiss', 'prefillExplainLog', 'restoreExplainedFact',
         'dismissGuardFinding', 'armGuardRegenerate',
-        'toggleLogMore', 'jumpLiveLog', 'showFlow', 'retrySilentFailures',
+        'toggleLogMore', 'jumpLiveLog', 'jumpChronicleFromLog', 'showFlow', 'retrySilentFailures',
         'retryFilteredFloor', 'filterFlow', 'copyFlow', 'copyApiDiagnostic', 'copyWriteAudit',
         'logPage', 'setLogFilter', 'judgeLog', 'judgePendingLogs', 'stopJudgeLogs', 'refreshLogs',
         'clearLogs', 'exportRatedLogs', 'exportAllLogs'
@@ -6955,12 +7015,12 @@ async function handleClick(event) {
     }
     try {
         if (['seedNpcProfileFromLore','setNpcLoreStage','consolidateNpcChapters','judgeLog','judgePendingLogs'].includes(action) && analysisApiDirty()) {
-            setNotice('请先保存记忆分析所用的接口设置', 'warn');
+            setNotice('请先保存「建档、纪要与分析接口」设置', 'warn');
             return;
         }
         if (action==='start' && root().querySelector('[name="egm-mode"]:checked')?.value!=='book' &&
             actions.getState().settings?.autoSeedProfileFromLore!==false && analysisApiDirty()) {
-            setNotice('请先保存记忆分析所用的接口设置','warn');
+            setNotice('请先保存「建档、纪要与分析接口」设置','warn');
             return;
         }
         if ((action === 'start' || action === 'reindex' || action==='repairNpc') && graphApiDirty()) {
@@ -7108,7 +7168,7 @@ function bindPanel() {
             const stageId = target.value;
             if (!selectedNpcId || !stageId) return;
             if (analysisApiDirty()) {
-                setNotice('请先保存记忆分析所用的接口设置', 'warn');
+                setNotice('请先保存「建档、纪要与分析接口」设置', 'warn');
                 refreshMemoryPanel();
                 return;
             }
@@ -7787,7 +7847,7 @@ function renderDataAllSection(snap, q) {
     </section>`;
 
     const st = snap.settingsSnapshot || {};
-    const apiNames = { summary: '建图与回填接口', analysis: '记忆分析接口', vector: '向量增强接口', rerank: '召回精排接口' };
+    const apiNames = apiShortNames;
     const settingsHtml = `<section class="egm-settings-card egm-data-section">
       <div class="egm-data-sec-head">
         <h4>${egIcon('adjust')}全局配置与接口落盘快照（已脱敏）</h4>
@@ -9143,16 +9203,34 @@ function opTypeMeta(opType) {
         followup_review: { icon: 'mark', label: '归档查漏', cls: 'is-info' },
         npc_alias: { icon: 'mark', label: '别名更新', cls: 'is-info' },
         npc_profile: { icon: 'profile', label: '角色档案', cls: 'is-accent' },
+        profile: { icon: 'profile', label: '角色建档', cls: 'is-accent' },
         relation: { icon: 'chain', label: '主观关系', cls: 'is-accent' },
         commitment: { icon: 'pin', label: '约定伏笔', cls: 'is-info' },
         chapter: { icon: 'star', label: '阶段结晶', cls: 'is-accent' },
+        chronicle: { icon: 'book', label: '每楼纪要', cls: 'is-accent' },
+        chronicle_backfill: { icon: 'book', label: '补齐纪要', cls: 'is-ok' },
+        chronicle_edit: { icon: 'edit', label: '编辑纪要', cls: 'is-info' },
+        chronicle_delete: { icon: 'trash', label: '删除纪要', cls: 'is-warn' },
+        judge: { icon: 'star', label: '召回评分', cls: 'is-info' },
         judge_feedback: { icon: 'star', label: '闭环自进化', cls: 'is-ok' },
+        leak_review: { icon: 'seal', label: '越界复核', cls: 'is-warn' },
+        leak_review_undo: { icon: 'history', label: '撤销纠错', cls: 'is-info' },
+        memory_compact: { icon: 'stack', label: '记忆精简', cls: 'is-info' },
+        storage: { icon: 'warning', label: '存储状态', cls: 'is-warn' },
         npc_merge: { icon: 'chain', label: '合并角色', cls: 'is-accent' },
         import: { icon: 'down', label: '导入图谱', cls: 'is-ok' },
         clear: { icon: 'trash', label: '清空图谱', cls: 'is-warn' },
         release_ghost: { icon: 'eye', label: '释放隐藏楼', cls: 'is-info' }
     };
     return map[opType] || { icon: 'adjust', label: opType || '记忆操作', cls: '' };
+}
+
+function isChronicleLogEntry(entry) {
+    if (!entry) return false;
+    if (entry.kind === 'recall') return Number(entry.chronicleCount) > 0;
+    return entry.opType === 'chronicle' || entry.opType === 'chronicle_backfill' ||
+        entry.opType === 'chronicle_edit' || entry.opType === 'chronicle_delete' ||
+        Boolean(entry.stats?.chronicleSaved || entry.stats?.chronicleTruncated);
 }
 
 function triggerTypeLabel(triggerType) {
@@ -9628,6 +9706,71 @@ function renderLogBody(entry, judgeBusy) {
             </div>`;
         }).join('');
 
+    const chCount = Number(entry.chronicleCount) || 0;
+    const chItems = Array.isArray(entry.chronicleItems) ? entry.chronicleItems : [];
+    const chFloors = Array.isArray(entry.chronicleFloors) ? entry.chronicleFloors : [];
+    const chronicleSectionHtml = chCount > 0 ? (() => {
+        const metaParts = [`${chCount} 楼`];
+        if (Number(entry.chronicleTotalEligible) > chCount) metaParts[0] = `${chCount} / ${entry.chronicleTotalEligible} 楼`;
+        if (entry.chronicleChars > 0) metaParts.push(`${entry.chronicleChars} 字`);
+        if (entry.chronicleBelowThreshold) metaParts.push('全量直通');
+        if (entry.chronicleExpandedDedupedFacts > 0) metaParts.push(`去重普通事实 ${entry.chronicleExpandedDedupedFacts} 条`);
+        const listHtml = chItems.length
+            ? chItems.map(c => {
+                const locBits = [c.storyTime, c.location].filter(Boolean).join(' · ');
+                const scoreLabel = c.reason === 'below_threshold_all'
+                    ? '直通'
+                    : (Number.isFinite(Number(c.score)) && c.score > 0 ? `相关度 ${Number(c.score).toFixed(3)}` : '');
+                return `<div class="egm-log-chron-item">
+                  <div class="egm-log-chron-head">
+                    <div class="egm-log-fact-meta">
+                      <span class="egm-badge egm-badge-emitted">#${escapeHtml(String(c.floor))}</span>
+                      ${locBits ? `<span>${escapeHtml(locBits)}</span>` : ''}
+                      ${c.chars ? `<span>${c.chars} 字</span>` : ''}
+                      ${scoreLabel ? `<span class="egm-badge">${escapeHtml(scoreLabel)}</span>` : ''}
+                      ${c.hasPrivate ? `<span class="egm-badge" data-memory-kind="secret">${egIcon('lock')}含私密段</span>` : ''}
+                      ${c.hiddenPrivateCount > 0 ? `<span class="egm-badge">已隐私密 ${c.hiddenPrivateCount} 段</span>` : ''}
+                    </div>
+                    <button class="egm-pill-btn egm-log-chron-jump" type="button" data-action="jumpChronicleFromLog" data-floor="${escapeHtml(String(c.floor))}">${egIcon('book')}查看纪要</button>
+                  </div>
+                  ${c.overview ? `<div class="egm-log-chron-overview">${escapeHtml(c.overview)}</div>` : ''}
+                </div>`;
+            }).join('')
+            : `<div class="egm-log-chron-chips">${chFloors.map(fl => `<button class="egm-pill-btn" type="button" data-action="jumpChronicleFromLog" data-floor="${escapeHtml(String(fl))}">${egIcon('book')}第 ${escapeHtml(String(fl))} 楼纪要</button>`).join('')}</div>`;
+        return `<div class="egm-log-chronicles" data-log-chronicles="${escapeHtml(entry.id)}">
+          <h4 class="egm-subhead">${egIcon('book')}命中远期纪要 · ${escapeHtml(metaParts.join(' · '))}</h4>
+          <div class="egm-log-chron-list">${listHtml}</div>
+        </div>`;
+    })() : '';
+
+    const runnerUps = Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates : [];
+    const runnerKey = entry.id + '-runners';
+    const runnerUpHtml = runnerUps.length ? `<details class="egm-log-prompt-details egm-log-runners" data-log-prompt="${escapeHtml(runnerKey)}" ${logPromptOpenState.get(runnerKey) ? 'open' : ''}>
+      <summary>落选候选池（${runnerUps.length} 条 · 未选入本轮预算）</summary>
+      <div class="egm-log-runner-list">${runnerUps.map(c => {
+          const dispId = String(c.shortId || c.factId || '');
+          const shortDisp = dispId.length > 28 ? dispId.slice(0, 27) + '…' : dispId;
+          return `<div class="egm-log-runner-item">
+            <div class="egm-log-fact-meta">
+              <span>第${escapeHtml(String(c.messageId ?? 0))}楼</span>
+              <span class="egm-log-shortid" title="${escapeHtml(c.factId || dispId)}">${escapeHtml(shortDisp)}</span>
+              ${entry.isSceneMode && c.npcId ? `<span class="egm-badge">${escapeHtml(c.npcId)}</span>` : ''}
+              <span>相关度 ${(Number(c.score) || 0).toFixed(3)}</span>
+              ${c.retroProbed ? '<span class="egm-badge egm-fb-trigger">深层回扫</span>' : ''}
+            </div>
+            <div class="egm-log-runner-text">${escapeHtml(c.effectiveText || '')}</div>
+          </div>`;
+      }).join('')}</div>
+    </details>` : '';
+
+    const extraContextNotes = [];
+    if (Array.isArray(entry.reunionAnchors) && entry.reunionAnchors.length) {
+        extraContextNotes.push(`<div class="egm-log-signals"><span><strong>重逢锚定：</strong>${escapeHtml(entry.reunionAnchors.map(a => a.line || `${a.npcId || ''} 缺席${a.gapFloors || 0}楼`).join('；'))}</span></div>`);
+    }
+    if (entry.guardCalibration?.lines?.length) {
+        extraContextNotes.push(`<div class="egm-log-signals"><span><strong>状态校准：</strong>${escapeHtml(entry.guardCalibration.lines.join('；'))}</span></div>`);
+    }
+
     return `<div class="egm-log-body">
           ${stopped && entry.stats?.stop ? `<div class="egm-log-op-summary"><strong>${escapeHtml(entry.stats.stop)}</strong><br>${escapeHtml(entry.stats.reason || '')}</div>` : ''}
           <div class="egm-log-insights">
@@ -9638,6 +9781,8 @@ function renderLogBody(entry, judgeBusy) {
               <span>${escapeHtml(triggerTypeLabel(entry.triggerType))}</span>
               <span>· 预算后 ${entry.promptChars || 0} 字</span>
               ${entry.finalChars ? `<span>· 最终 ${entry.finalChars} 字</span>` : ''}
+              ${chCount > 0 ? `<span>· 远期纪要 ${chCount} 楼（${entry.chronicleChars || 0} 字）</span>` : ''}
+              ${entry.maskedSavedChars > 0 ? `<span>· 历史裁剪省 ${entry.maskedSavedChars} 字</span>` : ''}
               <span>· ${entry.usedVector ? '向量+词法' : '词法'}</span>
               ${entry.visibleCount ? `<span>· 角色可见库 ${entry.visibleCount} 条</span>` : ''}
             </div>
@@ -9647,13 +9792,16 @@ function renderLogBody(entry, judgeBusy) {
               ${entry.expandedTerms?.length ? `<span>扩展词：${escapeHtml(entry.expandedTerms.join('、'))}</span>` : ''}
               ${entry.presentNpcs?.length ? `<span>在场：${escapeHtml(entry.presentNpcs.join('、'))}</span>` : ''}
             </div>` : ''}
+            ${extraContextNotes.join('')}
           </details>
           </div>
           ${aiEval ? aiBoxHtml : ''}
+          ${chronicleSectionHtml}
           ${entry.recallSkipped && !items.length && !entry.historicalCount
               ? `<div class="egm-log-facts">${itemsHtml}</div>`
               : `<h4 class="egm-subhead">召回明细${entry.historicalCount ? ` · 旧状态 ${entry.historicalCount} 条` : ''}</h4>
           <div class="egm-log-facts">${itemsHtml}${historicalHtml}</div>`}
+          ${runnerUpHtml}
           ${renderLogStages(entry)}
           ${aiEval ? '' : aiBoxHtml}
         </div>`;
@@ -9792,6 +9940,9 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if ((summary.leakAlertCount || 0) > 0) {
             pills.push(`<span class="egm-ta-pill is-warn">已隔离越界：${summary.leakAlertCount} 条</span>`);
         }
+        if ((summary.chronicleRecallCount || 0) > 0) {
+            pills.push(`<span class="egm-ta-pill is-accent">${egIcon('book')}纪要召回：${summary.chronicleRecallCount} 轮</span>`);
+        }
         if ((summary.autoLeakCorrectionCount || 0) > 0) {
             pills.push(`<span class="egm-ta-pill is-info">已自动纠错：${summary.autoLeakCorrectionCount} 条（可撤销）</span>`);
         }
@@ -9832,6 +9983,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if (!entry) return false;
         if (logFilter === 'recall' && entry.kind !== 'recall') return false;
         if (logFilter === 'op' && entry.kind !== 'op') return false;
+        if (logFilter === 'chronicle' && !isChronicleLogEntry(entry)) return false;
         if (logFilter === 'rated' && !isLogRated(entry)) return false;
         if (logFilter === 'unrated' && (entry.kind !== 'recall' || entry.recallSkipped || isLogRated(entry))) return false;
         if (logFilter === 'low' && !isLogLowRated(entry)) return false;
@@ -9851,6 +10003,10 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
             entry.queryText,
             ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
+            ...(Array.isArray(entry.chronicleFloors) ? entry.chronicleFloors.map(fl => `第 ${fl} 楼 第${fl}楼 #${fl}`) : []),
+            ...(Array.isArray(entry.chronicleItems)
+                ? entry.chronicleItems.flatMap(c => [c.codeIndex, c.overview, c.location, c.storyTime])
+                : []),
             entry.aiEval?.diagnosis,
             entry.aiEval?.suggestion,
             ...(Array.isArray(entry.aiEval?.missedCandidates)
@@ -9961,6 +10117,13 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             : (effVerdict === 'good'
                 ? '<span class="egm-ta-pill is-ok">准确</span>'
                 : (effVerdict === 'bad' ? '<span class="egm-ta-pill is-warn">待改进</span>' : ''));
+        const chCount = Number(entry.chronicleCount) || 0;
+        const chFloorsTip = Array.isArray(entry.chronicleFloors) && entry.chronicleFloors.length
+            ? entry.chronicleFloors.map(fl => `#${fl}`).join('、')
+            : `${chCount} 楼`;
+        const chronicleBadgeHtml = chCount > 0
+            ? `<span class="egm-ta-pill is-accent" title="命中远期纪要：${escapeHtml(chFloorsTip)}（${entry.chronicleChars || 0} 字）">${egIcon('book')}纪要 ${chCount} 楼</span>`
+            : '';
         const reunionBadgeHtml = Array.isArray(entry.reunionAnchors) && entry.reunionAnchors.length
             ? `<span class="egm-ta-pill is-accent" title="${escapeHtml(entry.reunionAnchors.map(a => a.line || '').join(' / '))}">重逢锚定</span>`
             : '';
@@ -9974,6 +10137,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
             ? `<span>待回复后补建开场</span><span class="egm-log-time">${escapeHtml(timeStr)}</span>`
             : `<span>召回 ${entry.recalledCount || 0} 条</span>
                 <span>预算选入 ${entry.emittedCount || 0} 条</span>
+                ${chCount > 0 ? `<span>纪要 ${chCount} 楼（${entry.chronicleChars || 0} 字）</span>` : ''}
                 <span>${formatSeconds(entry.elapsedMs ?? 0)}</span>
                 <span class="egm-log-time">${escapeHtml(timeStr)}</span>`;
 
@@ -9989,6 +10153,7 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
                   ${recallPillHtml}
                   <strong class="egm-log-title">${escapeHtml(speakerLabel)}</strong>
                   ${floorBadge}
+                  ${chronicleBadgeHtml}
                   ${reunionBadgeHtml}
                   ${guardCalBadgeHtml}
                   ${ratingBadgeHtml}

@@ -459,7 +459,7 @@ export function enqueueAutoRecallJudge(chatId, logId) {
                 return;
             }
             if (analysisProvider(liveSettings).config.mode === 'tavern') {
-                scoreState.lastAutoJudgeNote = '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。';
+                scoreState.lastAutoJudgeNote = '当前使用酒馆主模型，仅支持手动评分。自动评分请在「建档、纪要与分析接口」选择副模型。';
                 markAutoJudge(chatId, logId, 'judgeMain', true);
                 return;
             }
@@ -469,7 +469,7 @@ export function enqueueAutoRecallJudge(chatId, logId) {
                     queueDeferredAutoJudge(chatId, logId, 'judgeRetryWait', until - Date.now() + 80);
                     return;
                 }
-                scoreState.lastAutoJudgeNote = '共用的建图接口暂不可用，已跳过自动评分。';
+                scoreState.lastAutoJudgeNote = '复用的「建图与纪要主接口」暂不可用，已跳过自动评分。';
                 markAutoJudge(chatId, logId, 'judgeHeld', true);
                 return;
             }

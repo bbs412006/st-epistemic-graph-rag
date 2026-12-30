@@ -106,7 +106,7 @@ export const PROMPT_DEFINITIONS = Object.freeze([
         key: 'silentExtract',
         label: '后台静默建图提示词',
         group: 'build',
-        description: '纯后台静默模式与混合模式后台补抽时发送给建图接口的系统提示词。',
+        description: '纯后台静默模式与混合模式后台补抽时发送给「建图与纪要主接口」的系统提示词。',
         placeholders: Object.freeze(['{{personaName}}'])
     }),
     Object.freeze({
@@ -141,70 +141,70 @@ export const PROMPT_DEFINITIONS = Object.freeze([
         key: 'llmRerank',
         label: '副 API 精排提示词',
         group: 'rerank',
-        description: '开启精准模式（副 API 精排）时用于给候选记忆打 0~3 分相关性分数的系统提示词。',
+        description: '开启精准模式（副 API 精排）且使用 LLM 精排时，发送给「召回候选精排（可选）」或「建档、纪要与分析接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'backfillExtract',
         label: '历史回填提取提示词',
         group: 'backfill',
-        description: '历史回填与智能补缺提取楼层事实、授权及档案时发送给建图接口的系统提示词。',
+        description: '历史回填与智能补缺提取楼层事实、授权及档案时发送给「建图与纪要主接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'grantReview',
         label: '知情核对补缺提示词',
         group: 'backfill',
-        description: '智能补缺复核遗漏角色记忆与知情依据时发送给建图接口的系统提示词。',
+        description: '智能补缺复核遗漏角色记忆与知情依据时发送给「建图与纪要主接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'relationReview',
         label: '关系补缺核验提示词',
         group: 'backfill',
-        description: '智能补缺针对已覆盖旧楼层与世界书散文定向补抽遗漏关系时发送的系统提示词。',
+        description: '智能补缺针对已覆盖旧楼层与世界书散文定向补抽遗漏关系时发送给「建图与纪要主接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'profileReview',
         label: '智能补档提示词',
         group: 'backfill',
-        description: '智能补缺自动补齐缺失角色档案字段时发送给记忆分析接口的系统提示词。',
+        description: '智能补缺自动补齐缺失角色档案字段时发送给「建档、纪要与分析接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'loreProfileSync',
         label: '世界书建档提示词',
         group: 'loreProfile',
-        description: '角色首次入图或点击「从世界书同步」时，调用分析接口整理固有静态档案的系统提示词。',
+        description: '角色首次入图或点击「从世界书同步」时，调用「建档、纪要与分析接口」整理固有静态档案的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'chapterConsolidate',
         label: '主观阶段结晶提示词',
         group: 'chapter',
-        description: '点击「结晶旧记忆」时，调用分析接口筛选单角色阶段核心记忆的系统提示词。',
+        description: '点击「结晶旧记忆」时，调用「建档、纪要与分析接口」筛选单角色阶段核心记忆的系统提示词。',
         placeholders: Object.freeze(['{{npcName}}', '{{startFloor}}', '{{endFloor}}'])
     }),
     Object.freeze({
         key: 'npcRepair',
         label: '单人物智能补缺提示词',
         group: 'npcRepair',
-        description: '在记忆页点击「当前人物智能补缺」时发送给建图接口的系统提示词。',
+        description: '在记忆页点击「当前人物智能补缺」时发送给「建图与纪要主接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'recallJudge',
         label: '召回 AI 评分提示词',
         group: 'judge',
-        description: '日志页自动或手动执行召回质量评分时，发送给记忆分析接口的系统提示词。',
+        description: '日志页自动或手动执行召回质量评分时，发送给「建档、纪要与分析接口」的系统提示词。',
         placeholders: Object.freeze([])
     }),
     Object.freeze({
         key: 'floorChronicle',
         label: '每楼纪要生成规范',
         group: 'chronicle',
-        description: '原生每楼纪要（v4.0）的生成规则，控制 <haro_chronicle> 的详尽叙事口径、30 字概览与 public/private 视角分段。',
+        description: '原生每楼纪要（v4.0）的生成规则，控制 <haro_chronicle> 的详尽叙事口径、30 字概览与 public/private 视角分段。合体模式随「建图与纪要主接口」发送，独立接力/补齐优先走单配的「建档、纪要与分析接口」。',
         placeholders: Object.freeze(['{{targetMinChars}}']),
         defaultTemplate: DEFAULT_FLOOR_CHRONICLE_RULES
     })

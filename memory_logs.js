@@ -122,6 +122,25 @@ function normalizeRunnerUpCandidate(item) {
     };
 }
 
+function normalizeChronicleLogItem(item) {
+    if (!item || typeof item !== 'object') return null;
+    const floor = Number(item.floor);
+    if (!Number.isInteger(floor) || floor < 0) return null;
+    const scoreNum = Number(item.score);
+    return {
+        floor,
+        codeIndex: clipText(item.codeIndex || '', 48),
+        storyTime: clipText(item.storyTime || '', 80),
+        location: clipText(item.location || '', 80),
+        overview: clipText(item.overview || '', 140),
+        chars: Math.max(0, Math.trunc(Number(item.chars) || 0)),
+        score: Number.isFinite(scoreNum) ? Math.round(scoreNum * 1000) / 1000 : 0,
+        reason: clipText(item.reason || '', 40),
+        ...(item.hasPrivate ? { hasPrivate: true } : {}),
+        ...(Number(item.hiddenPrivateCount) > 0 ? { hiddenPrivateCount: Math.trunc(Number(item.hiddenPrivateCount)) } : {})
+    };
+}
+
 function normalizeTermList(arr, maxCount = 4) {
     if (!Array.isArray(arr)) return [];
     return arr.map(t => clipText(String(t || '').trim(), 24)).filter(t => t.length >= 2).slice(0, maxCount);
@@ -264,11 +283,21 @@ export function isRecallEntryLowRated(entry) {
     return false;
 }
 
+export function isChronicleLogEntry(entry) {
+    if (!entry) return false;
+    if (entry.kind === 'recall') return Number(entry.chronicleCount) > 0;
+    return entry.opType === 'chronicle' || entry.opType === 'chronicle_backfill' ||
+        entry.opType === 'chronicle_edit' || entry.opType === 'chronicle_delete' ||
+        Boolean(entry.stats?.chronicleSaved || entry.stats?.chronicleTruncated);
+}
+
 export function summarizeLogs(entries = []) {
     const list = Array.isArray(entries) ? entries : [];
     let recallCount = 0;
     let opCount = 0;
     let runningOpCount = 0;
+    let chronicleLogCount = 0;
+    let chronicleRecallCount = 0;
     let ratedCount = 0;
     let scoreSum = 0;
     let scoredCount = 0;
@@ -286,8 +315,10 @@ export function summarizeLogs(entries = []) {
 
     for (const entry of list) {
         if (!entry) continue;
+        if (isChronicleLogEntry(entry)) chronicleLogCount++;
         if (entry.kind === 'recall') {
             recallCount++;
+            if (Number(entry.chronicleCount) > 0) chronicleRecallCount++;
             const rated = isRecallEntryRated(entry);
             if (rated) ratedCount++;
             else if (!entry.recallSkipped) unratedRecallCount++;
@@ -323,6 +354,8 @@ export function summarizeLogs(entries = []) {
         recallCount,
         opCount,
         runningOpCount,
+        chronicleLogCount,
+        chronicleRecallCount,
         ratedCount,
         aiEvaluatedCount,
         unratedRecallCount,
@@ -346,6 +379,7 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
         if (!entry) return false;
         if (filter === 'recall' && entry.kind !== 'recall') return false;
         if (filter === 'op' && entry.kind !== 'op') return false;
+        if (filter === 'chronicle' && !isChronicleLogEntry(entry)) return false;
         if (filter === 'rated' && !isRecallEntryRated(entry)) return false;
         if (filter === 'unrated' && (entry.kind !== 'recall' || isRecallEntryRated(entry))) return false;
         if (filter === 'low' && !isRecallEntryLowRated(entry)) return false;
@@ -365,6 +399,10 @@ export function filterLogEntries(entries = [], { filter = 'all', query = '' } = 
             ...(Array.isArray(entry.sceneNpcs) ? entry.sceneNpcs : []),
             entry.queryText,
             ...(Array.isArray(entry.expandedTerms) ? entry.expandedTerms : []),
+            ...(Array.isArray(entry.chronicleFloors) ? entry.chronicleFloors.map(fl => `第 ${fl} 楼 第${fl}楼 #${fl}`) : []),
+            ...(Array.isArray(entry.chronicleItems)
+                ? entry.chronicleItems.flatMap(c => [c.codeIndex, c.overview, c.location, c.storyTime])
+                : []),
             entry.aiEval?.diagnosis,
             entry.aiEval?.suggestion,
             ...(Array.isArray(entry.aiEval?.missedCandidates)
@@ -741,7 +779,7 @@ const flowLabels = {
     judge:'开始召回评分', rated:'召回评分完成', judgeFailed:'评分失败 · 不影响正文',
     judgeQueued:'自动评分已排队', judgeLinked:'自动评分等待三红或 RUBY 结束',
     judgePaused:'自动评分等待后台恢复', judgeBusy:'自动评分等待其他任务结束',
-    judgeMain:'分析使用酒馆主模型 · 仅支持手动评分', judgeHeld:'共用建图连接已暂停 · 请检查接口',
+    judgeMain:'分析使用酒馆主模型 · 仅支持手动评分', judgeHeld:'复用主接口连接已暂停 · 请检查接口',
     profileRoute:'分析连接已变化 · 未发送旧档案材料',
     judgeRoute:'分析连接已变更 · 旧材料未转发，请手动重试',
     judgeStale:'正文或分支已变化 · 已停止本次自动评分', judgeNoBody:'未绑定有效正文 · 未自动评分',
@@ -756,6 +794,8 @@ const flowLabels = {
     judgeDropped:'待评队列已满 · 请手动评分', judgeInterrupted:'自动评分已中断 · 可手动评分',
     judgeRetryWait:'接口限流 · 等待冷却后自动重试评分', judgeSmartSkip:'智能巡检正常 · 本轮已免评',
     judgeTimeout:'评分请求超时 · 结果未知，请核实后重试',
+    chronicleSaved:'每楼纪要已保存', chronicleTruncated:'合体纪要截断 · 已保底图谱并安排补齐',
+    chronicleFailed:'每楼纪要未完成 · 查看操作记录', chronicleBackfill:'补齐缺失每楼纪要完成',
     archive:'三红归档开始', archived:'三红归档完成', skipped:'本轮无需归档', review:'约定与伏笔已核对',
     ruby:'RUBY 开始分析', rubyDone:'RUBY 分析完成', rubySkip:'未采用 RUBY 建议', archiveFailed:'三红归档未完成',
     deleted:'删楼已重算', edited:'编辑后重核', swipe:'更换候选', repaired:'补缺完成', backfill:'历史补缺',
@@ -764,7 +804,7 @@ const flowLabels = {
 const flowFields = {batches:'请求批数',prepare:'准备',cached:'缓存命中',joined:'合并复用',budget:'等待上限',remote:'接口返回',swipe:'候选',input:'用户字数',body:'正文字数',segment:'分片',parts:'共',facts:'事实',grants:'授权',
     prompt:'提示字数',output:'返回字数',thought:'思考 token',persona:'主角记忆',commitments:'约定变化',
     promiseMatch:'原约或时间地点不符',promiseEvidence:'约定知情依据不足',promiseQuote:'约定引文或行动不符',
-    fields:'字段数',visible:'可见',recalled:'召回',sources:'核验来源',profiles:'档案变化',beliefs:'知情判断',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',sceneFiltered:'略过场景描述',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
+    fields:'字段数',visible:'可见',recalled:'召回',chronicles:'纪要',sources:'核验来源',profiles:'档案变化',beliefs:'知情判断',people:'在场',relations:'关系变化',refused:'拒绝授权',rejectedFacts:'过滤事实',sceneFiltered:'略过场景描述',gaps:'缺项',tasks:'队列',attempt:'尝试次数',
     http:'HTTP',seconds:'等待',ms:'耗时',wait:'排队',revision:'版本',selected:'选入',calls:'接口次数',tokens:'输出token',limit:'上限'};
 const FLOW_MS_FIELDS = new Set(['prepare', 'budget', 'remote', 'ms', 'wait']);
 const FLOW_SEC_FIELDS = new Set(['seconds']);
@@ -841,6 +881,9 @@ export function createMemoryLogStore({
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
                         ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 17)
                         : [],
+                    ...(Array.isArray(item.chronicleItems) ? {
+                        chronicleItems: item.chronicleItems.map(normalizeChronicleLogItem).filter(Boolean).slice(0, 20)
+                    } : {}),
                     replyExcerpt: clipHeadTail(item.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                     aiEval: normalizeAiEval(item.aiEval, item.ts || now())
                 });
@@ -973,6 +1016,8 @@ export function createMemoryLogStore({
                     items: entry.items.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
                     historicalItems: entry.historicalItems.map(i => ({ ...i, sharedNpcs: [...i.sharedNpcs] })),
                     runnerUpCandidates: Array.isArray(entry.runnerUpCandidates) ? entry.runnerUpCandidates.map(c => ({ ...c })) : [],
+                    ...(Array.isArray(entry.chronicleFloors) ? { chronicleFloors: [...entry.chronicleFloors] } : {}),
+                    ...(Array.isArray(entry.chronicleItems) ? { chronicleItems: entry.chronicleItems.map(c => ({ ...c })) } : {}),
                     aiEval: entry.aiEval ? {
                         ...entry.aiEval,
                         ...(entry.aiEval.dimensions ? { dimensions: { ...entry.aiEval.dimensions } } : {}),
@@ -1192,11 +1237,12 @@ export function createMemoryLogStore({
                     : (isSceneMode
                         ? `群像召回（${sceneNpcs.join('、') || '自动'}）`
                         : `${speaker || '未指定角色'} 召回`));
+            const chronicleCountNum = Number(payload.chronicleCount) > 0 ? Math.trunc(Number(payload.chronicleCount)) : 0;
             const summary = payload.summary
                 ? clipText(payload.summary, 320)
                 : (recallSkipped
                     ? '首轮跳过召回（待回复后补建开场），仅做请求核对'
-                    : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`);
+                    : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${chronicleCountNum ? ` · 纪要 ${chronicleCountNum} 楼` : ''}${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`);
 
             const entry = {
                 id: makeId('rec', ts),
@@ -1227,6 +1273,7 @@ export function createMemoryLogStore({
                 emittedCount,
                 promptChars: Number.isFinite(Number(payload.promptChars)) ? Number(payload.promptChars) : 0,
                 promptPreview: String(payload.promptPreview || ''),
+                ...(Number(payload.maskedSavedChars) > 0 ? { maskedSavedChars: Math.trunc(Number(payload.maskedSavedChars)) } : {}),
                 replyExcerpt: clipHeadTail(payload.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                 title,
                 summary,
@@ -1235,13 +1282,18 @@ export function createMemoryLogStore({
                 runnerUpCandidates,
                 ...(Array.isArray(payload.reunionAnchors) && payload.reunionAnchors.length ? { reunionAnchors: payload.reunionAnchors.slice(0, 4) } : {}),
                 ...(payload.guardCalibration?.text ? { guardCalibration: { source: payload.guardCalibration.source || 'auto', floor: payload.guardCalibration.floor ?? null, lines: (payload.guardCalibration.lines || []).slice(0, 2) } } : {}),
-                ...(Number(payload.chronicleCount) > 0 ? {
-                    chronicleCount: Math.trunc(Number(payload.chronicleCount)),
+                ...(chronicleCountNum > 0 ? {
+                    chronicleCount: chronicleCountNum,
                     chronicleChars: Math.max(0, Math.trunc(Number(payload.chronicleChars) || 0)),
                     chronicleFloors: Array.isArray(payload.chronicleFloors)
                         ? payload.chronicleFloors.filter(fl => Number.isInteger(fl) && fl >= 0).slice(0, 20)
                         : [],
-                    chronicleExpandedDedupedFacts: Math.max(0, Math.trunc(Number(payload.chronicleExpandedDedupedFacts) || 0))
+                    chronicleExpandedDedupedFacts: Math.max(0, Math.trunc(Number(payload.chronicleExpandedDedupedFacts) || 0)),
+                    ...(Number.isFinite(Number(payload.chronicleTotalEligible)) && Number(payload.chronicleTotalEligible) >= chronicleCountNum
+                        ? { chronicleTotalEligible: Math.trunc(Number(payload.chronicleTotalEligible)) } : {}),
+                    ...(payload.chronicleBelowThreshold ? { chronicleBelowThreshold: true } : {}),
+                    ...(Array.isArray(payload.chronicleItems) && payload.chronicleItems.length
+                        ? { chronicleItems: payload.chronicleItems.map(normalizeChronicleLogItem).filter(Boolean).slice(0, 20) } : {})
                 } : {}),
                 aiEval: null
             };

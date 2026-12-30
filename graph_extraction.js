@@ -650,7 +650,13 @@ async function _geCommitSilentExtractResult({
                 location: chronicleResult.chronicle.location || committedEv?.location || ''
             });
             chronicleCommitted = Boolean(savedChronicle) || graph.getFloorSummary?.(messageIndex)?.manualEdited === true;
-            if (savedChronicle) report.chronicleSaved = true;
+            if (savedChronicle) {
+                report.chronicleSaved = true;
+                report.chronicleChars = savedChronicle.totalChars || 0;
+            }
+        }
+        if (!patching && chronicleResult?.truncated) {
+            report.chronicleTruncated = true;
         }
         job.stage = 'save';
         if (!await persistCurrentGraph(chatId)) {
@@ -666,6 +672,11 @@ async function _geCommitSilentExtractResult({
             const nc = liveSettings?.nativeChronicle || {};
             const isRelay = nc.writeMode === 'relay';
             const truncatedCombined = Boolean(chronicleResult?.truncated);
+            if (truncatedCombined) {
+                traceFlow('chronicleTruncated', messageIndex, report.chronicleChars ? { output: report.chronicleChars } : {}, true);
+            } else if (report.chronicleSaved) {
+                traceFlow('chronicleSaved', messageIndex, { output: report.chronicleChars || 0 });
+            }
             const needChronicleRetry = !chronicleCommitted || truncatedCombined;
             if (nc.enabled &&
                 (isRelay || (nc.autoRetryMissing !== false && needChronicleRetry)) && hasNonTavernChronicleApi(liveSettings)) {

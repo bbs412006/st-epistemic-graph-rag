@@ -235,6 +235,14 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
         if (report.addedGrants && report.saved!==false) parts.push(`补齐 ${report.addedGrants} 条知情记录`);
         if (report.reviewGaps) parts.push(`${report.reviewGaps} 项证据不足，保留原文`);
         if (report.commitmentUpdatedCount) parts.push('更新约定 ' + report.commitmentUpdatedCount + ' 条');
+        if (report.chronicleSaved) {
+            const chChars = Number(report.chronicleChars) || 0;
+            parts.push(report.chronicleTruncated
+                ? `合体纪要截断（已保底写入 ${chChars} 字并安排补齐）`
+                : `已顺带写入每楼纪要${chChars ? `（${chChars} 字）` : ''}`);
+        } else if (report.chronicleTruncated) {
+            parts.push('合体纪要截断，已安排补齐');
+        }
         if (report.refusedGrants > 0) parts.push(`未通过知情核验 ${report.refusedGrants} 条`);
         if (!writeAudit.rows.length && report.refusedEvidence?.length) {
             const example = report.refusedEvidence[0];
@@ -253,6 +261,8 @@ export function recordMarkupReport(chatId, floor, report, sourceLabel = '实时�
                 ...(writeAudit.rows.length && {writeAudit}),
                 ...(report.diagnostics && {diagnostics:report.diagnostics}),
                 ...(report.noNewFacts && { noNewFacts: true }),
+                ...(report.chronicleSaved ? { chronicleSaved: true, chronicleChars: Number(report.chronicleChars) || 0 } : {}),
+                ...(report.chronicleTruncated ? { chronicleTruncated: true } : {}),
                 refusedGrants: report.refusedGrants || 0
             }
         };

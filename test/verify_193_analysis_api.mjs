@@ -81,7 +81,7 @@ test('同地址独立会话密钥、测试、同名配置档、旧保存操作�
     assert.deepEqual(calls[0].body.reasoning,{enabled:false});
     assert.equal(calls[1].body.reasoning_effort,'low');
     const logs=api.getLogs().entries;
-    assert.ok(logs.some(e=>e.title==='记忆分析接口测试' && e.stats.diagnostics.includes('reasoning.enabled = false')));
+    assert.ok(logs.some(e=>e.title==='建档、纪要与分析接口测试' && e.stats.diagnostics.includes('reasoning.enabled = false')));
     assert.doesNotMatch(JSON.stringify(logs),/credential-|dual.invalid/);
     await api.manageProviderProfile('summary','save','same');
     await api.manageProviderProfile('analysis','save','same');

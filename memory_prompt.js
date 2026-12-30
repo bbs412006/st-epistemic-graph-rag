@@ -101,12 +101,31 @@ function shouldSuppressExpandedFloorFact(item, fact, edge, dedupCtx, { isCore = 
     return dedupCtx.publicChronicleFloors.has(floor) || (Boolean(factId) && dedupCtx.coveredFactIds.has(factId));
 }
 
-function writeChronicleTelemetry(outMeta, selected, chronicleBlock, dedupedCount) {
+function writeChronicleTelemetry(outMeta, selected, chronicleBlock, dedupedCount, rawResult = null) {
     if (!outMeta || typeof outMeta !== 'object') return;
-    outMeta.chronicleCount = selected.length;
+    const rows = Array.isArray(selected) ? selected : [];
+    outMeta.chronicleCount = rows.length;
     outMeta.chronicleChars = chronicleBlock.length;
-    outMeta.chronicleFloors = selected.map(it => it.floor);
+    outMeta.chronicleFloors = rows.map(it => it.floor);
     outMeta.chronicleExpandedDedupedFacts = dedupedCount;
+    const totalEligible = Number(rawResult?.totalEligible);
+    outMeta.chronicleTotalEligible = Number.isFinite(totalEligible) && totalEligible >= rows.length ? Math.trunc(totalEligible) : rows.length;
+    outMeta.chronicleBelowThreshold = Boolean(rawResult?.belowThreshold);
+    outMeta.chronicleItems = rows.slice(0, 20).map(it => {
+        const segs = Array.isArray(it.visibleSegments) ? it.visibleSegments : [];
+        return {
+            floor: it.floor,
+            codeIndex: String(it.codeIndex || '').slice(0, 48),
+            storyTime: String(it.storyTime || '').slice(0, 80),
+            location: String(it.location || '').slice(0, 80),
+            overview: String(it.overview || '').slice(0, 140),
+            chars: typeof it.text === 'string' ? it.text.length : 0,
+            score: Number.isFinite(Number(it.score)) ? Math.round(Number(it.score) * 1000) / 1000 : 0,
+            reason: String(it.reason || '').slice(0, 40),
+            hasPrivate: segs.some(seg => seg?.visibility === 'private'),
+            hiddenPrivateCount: Math.max(0, Math.trunc(Number(it.hiddenPrivateCount) || 0))
+        };
+    });
 }
 
 function formatRelationBrief(graph, r) {
@@ -471,7 +490,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
         })
         : rawSortedActive;
     if (outMeta && (recalledChronicles || chronicleDedupCtx)) {
-        writeChronicleTelemetry(outMeta, chronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts);
+        writeChronicleTelemetry(outMeta, chronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts, recalledChronicles);
     }
 
     const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff, readVoiceSource);
@@ -964,7 +983,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         })()
         : privateEntriesByNpc;
     if (outMeta && (recalledChronicles || chronicleRecall || sceneChronicleDedupCtx)) {
-        writeChronicleTelemetry(outMeta, sceneChronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts);
+        writeChronicleTelemetry(outMeta, sceneChronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts, resolvedChronicles);
     }
 
     const hasAnySceneProfile = rawPrivateSuppByNpc.size > 0;

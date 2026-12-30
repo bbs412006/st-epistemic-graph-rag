@@ -48,7 +48,7 @@ import { exportGraphJson, importGraphJson } from './graph_commands.js';
 import { receiptKey } from './opening_turn.js';
 import { BACKEND_BACKUP_MAX_BYTES } from './backend_sync.js';
 import { buildPersistedDataSnapshot } from './persisted_data_view.js';
-import { exportPublicChroniclesForWorldbook, normalizeFloorChronicle } from './floor_chronicles.js';
+import { exportPublicChroniclesForWorldbook, normalizeFloorChronicle, selectFloorChroniclesForRecall } from './floor_chronicles.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { enqueueProviderSave } from './provider_settings_save.js';
 import { calendarExtractionRules, extractionRules } from './extraction_rules.js';
@@ -149,7 +149,7 @@ export const wandActions = {
             providerProfiles: (Array.isArray(s.providerProfiles) ? s.providerProfiles : []).map(({name,kind})=>({name,kind})),
             keyStatus: Object.fromEntries(['summary','analysis','vector','rerank'].map(kind=>{
                 const c=s[kind+'Api'];
-                if (kind==='rerank' && (!String(c?.baseUrl||'').trim() || !String(c?.model||'').trim())) return [kind,'未配置（沿用记忆分析接口）'];
+                if (kind==='rerank' && (!String(c?.baseUrl||'').trim() || !String(c?.model||'').trim())) return [kind,'未配置（沿用建档、纪要与分析接口）'];
                 return [kind,isDirectProviderMode(c?.mode) ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind,c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥，需解锁或重新输入' : '未保存密钥'))) : '由酒馆管理或未启用'];
             })),
             settings: { ...s },
@@ -166,7 +166,7 @@ export const wandActions = {
                 const {config} = analysisProvider(s);
                 const isTavernMain = config.mode === 'tavern';
                 const autoJudgeNote = isTavernMain
-                    ? (s.autoJudgeRecall ? '当前使用酒馆主模型，仅支持手动评分。自动评分请在记忆分析接口选择副模型。' : '')
+                    ? (s.autoJudgeRecall ? '当前使用酒馆主模型，仅支持手动评分。自动评分请在「建档、纪要与分析接口」选择副模型。' : '')
                     : (scoreState.lastAutoJudgeNote.includes('酒馆主模型') ? '' : scoreState.lastAutoJudgeNote);
                 const activeJudge = scoreState.recallJudgeJob || scoreState.autoJudgeActive;
                 return {
@@ -947,6 +947,18 @@ export const wandActions = {
         };
         const isSceneMode = Boolean(opts.isSceneMode);
         const playgroundSegments = queryText ? { currentText: queryText, recentTexts: [] } : null;
+        const nc = normalizeNativeChronicleSettings(s.nativeChronicle);
+        const ncActive = Boolean(nc.enabled && graph.floorSummaries?.size > 0);
+        const visibleFullFloors = new Set();
+        if (ncActive && rawChat.length > 0) {
+            const readableFloors = [];
+            for (let fl = 0; fl < rawChat.length; fl++) {
+                if (rawChat[fl] && !rawChat[fl].is_system) readableFloors.push(fl);
+            }
+            const keepStart = Math.max(0, readableFloors.length - nc.keepRecentRawFloors);
+            for (let i = keepStart; i < readableFloors.length; i++) visibleFullFloors.add(readableFloors[i]);
+        }
+        const chronicleMeta = {};
         const t0 = nowMs();
 
         if (isSceneMode) {
@@ -975,6 +987,17 @@ export const wandActions = {
                 outRecallDetails: outDetails,
                 outSceneMerged: outMerged,
                 outReunionAnchors: reunionAnchors,
+                outMeta: chronicleMeta,
+                ...(ncActive ? {
+                    visibleFullFloors,
+                    chronicleRecall: {
+                        enabled: true,
+                        querySegments: playgroundSegments,
+                        cutoff: rawChat.length,
+                        maxCount: nc.recallMaxCount,
+                        maxChars: nc.recallMaxChars
+                    }
+                } : {}),
                 customPrompts: s.customPrompts
             });
             checkView();
@@ -988,6 +1011,7 @@ export const wandActions = {
                 items: outMerged.map(recallDisplayItem),
                 wokenCommitments,
                 reunionAnchors,
+                ...(chronicleMeta.chronicleCount > 0 ? { chronicles: chronicleMeta } : {}),
                 elapsedMs: Math.round(Math.max(0, nowMs() - t0))
             };
         }
@@ -1013,12 +1037,41 @@ export const wandActions = {
             outMeta: meta
         });
         checkView();
+        let recalledChronicles = null;
+        if (ncActive) {
+            const factScoreByFloor = new Map();
+            for (const list of [res.activeFacts, res.coreFacts, res.historicalFacts]) {
+                if (!Array.isArray(list)) continue;
+                for (const item of list) {
+                    const f = item?.fact || (item?.factId ? graph.facts.get(item.factId) : null);
+                    const fl = Number.isInteger(f?.messageId) ? f.messageId : item?.messageId;
+                    if (!Number.isInteger(fl) || fl < 0) continue;
+                    const sc = Math.max(0, Math.min(1, Number(item?.score) || 0));
+                    if (sc > (factScoreByFloor.get(fl) || 0)) factScoreByFloor.set(fl, sc);
+                }
+            }
+            recalledChronicles = selectFloorChroniclesForRecall(graph, {
+                queryText,
+                querySegments: playgroundSegments,
+                activeId: resolvedNpc,
+                sceneAudience: null,
+                isSceneMode: false,
+                visibleFullFloors,
+                cutoff: rawChat.length,
+                factScoreByFloor,
+                maxCount: nc.recallMaxCount,
+                maxChars: nc.recallMaxChars
+            });
+        }
         const emitted = [];
         const wokenCommitments = [];
         const reunionAnchors = [];
         const prompt = graph.buildEpistemicPrompt({
             outCommitmentReminders:wokenCommitments,
             outReunionAnchors: reunionAnchors,
+            outMeta: chronicleMeta,
+            recalledChronicles,
+            ...(ncActive ? { visibleFullFloors } : {}),
             npcId: resolvedNpc,
             activeFacts: res.activeFacts,
             coreFacts: res.coreFacts,
@@ -1043,6 +1096,7 @@ export const wandActions = {
             runnerUpCandidates: meta.runnerUpCandidates || [],
             wokenCommitments,
             reunionAnchors,
+            ...(chronicleMeta.chronicleCount > 0 ? { chronicles: chronicleMeta } : {}),
             relations: currentRelations(graph, resolvedNpc),
             profile: graph.getNpcProfile(resolvedNpc),
             elapsedMs: Math.round(Math.max(0, nowMs() - t0))
@@ -1955,7 +2009,7 @@ export const wandActions = {
                 return `${result} · ${outcome} ${info.inputChars} 字 · ${formatSeconds(info.elapsedMs)}${suffix}`;
             });
         }
-        const label = kind === 'analysis' ? '记忆分析接口测试' : (kind === 'rerank' ? '召回精排接口测试' : '建图与回填接口测试');
+        const label = kind === 'analysis' ? '建档、纪要与分析接口测试' : (kind === 'rerank' ? '召回候选精排接口测试' : '建图与纪要主接口测试');
         return traceApiCall(label,ctx,diagnostics=>testProviderApi(account,config,ctx,key,diagnostics),null,true);
     },
     fetchModels(kind, draft) {
@@ -2256,7 +2310,7 @@ export const wandActions = {
         const s = getSettings();
         const keyStatus = Object.fromEntries(['summary', 'analysis', 'vector', 'rerank'].map(kind => {
             const c = s[kind + 'Api'];
-            if (kind === 'rerank' && (!String(c?.baseUrl || '').trim() || !String(c?.model || '').trim())) return [kind, '未配置（沿用记忆分析接口）'];
+            if (kind === 'rerank' && (!String(c?.baseUrl || '').trim() || !String(c?.model || '').trim())) return [kind, '未配置（沿用建档、纪要与分析接口）'];
             return [kind, isDirectProviderMode(c?.mode) ? (c.savedApiKey ? '已永久保存' : (getSessionApiKey(kind, c) ? '已保存（当前会话）' : (validVault(c.vault) ? '旧加密密钥' : '未保存密钥'))) : '由酒馆管理或未启用'];
         }));
         const logSnap = cid && memoryLogStore ? {

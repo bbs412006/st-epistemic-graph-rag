@@ -620,7 +620,11 @@ function _wtRecordTurnReceipt({
         if (skipOpeningRecall) {
             traceFlow('skipRecall', targetFloor);
         } else {
-            traceFlow('recall',targetFloor,{visible:visibleCount,recalled:recalledCount,selected:emittedCount,ms:Math.round(recallElapsedMs)});
+            traceFlow('recall',targetFloor,{
+                visible:visibleCount,recalled:recalledCount,selected:emittedCount,
+                ...(chronicleMeta?.chronicleCount > 0 ? { chronicles: chronicleMeta.chronicleCount } : {}),
+                ms:Math.round(recallElapsedMs)
+            });
         }
         const logged = recordRecallLog(startChatId, {
             ...memoryLogStore.captureBranch?.(rawChat, targetFloor, logFloorStamp),
@@ -647,6 +651,7 @@ function _wtRecordTurnReceipt({
             emittedCount,
             promptChars: injectedMemoryText.length,
             promptPreview: injectedMemoryText,
+            ...(maskedSavedChars > 0 ? { maskedSavedChars } : {}),
             items: logItems,
             runnerUpCandidates,
             ...(reunionAnchors?.length ? { reunionAnchors } : {}),
@@ -655,7 +660,10 @@ function _wtRecordTurnReceipt({
                 chronicleCount: chronicleMeta.chronicleCount,
                 chronicleChars: chronicleMeta.chronicleChars,
                 chronicleFloors: chronicleMeta.chronicleFloors,
-                chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0
+                chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0,
+                chronicleTotalEligible: chronicleMeta.chronicleTotalEligible ?? chronicleMeta.chronicleCount,
+                chronicleBelowThreshold: Boolean(chronicleMeta.chronicleBelowThreshold),
+                chronicleItems: Array.isArray(chronicleMeta.chronicleItems) ? chronicleMeta.chronicleItems : []
             } : {})
         });
         recordedRecallLogId = logged?.id || '';
