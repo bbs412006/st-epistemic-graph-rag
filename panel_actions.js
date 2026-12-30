@@ -4,13 +4,13 @@ import { snapshotReviewState, snapshotExamples, exportSnapshotSide } from './syn
 import { displayRegexHealth, ensureDisplayHideRegex } from './display_regex.js';
 import { fetchProviderModels, getSessionApiKey, graphThinkingPlan, normalizeProviderConfig, readTransAmSummaryApiConfig, setSessionApiKey, testProviderApi } from './provider_api.js';
 const isDirectProviderMode = mode => mode === 'openai-compatible' || mode === 'rerank-api';
-import { EXTENSION_NAME, formatSeconds, normalizeCommitmentCooldown, normalizeMaxPromptChars, normalizeRecentWindowSize, normalizeRerankMinScore, normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
+import { EXTENSION_NAME, formatSeconds, normalizeCommitmentCooldown, normalizeMaxPromptChars, normalizeNativeChronicleSettings, normalizeRecentWindowSize, normalizeRerankMinScore, normalizeRerankTimeoutMs, buildRoute, currentChatId, currentStoryFilter, getSettings, log, normalizeBackfillBatchTokens, normalizeTopK, normalizeVectorTimeoutMs, persistSettings } from './runtime_config.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { getContext } from '../../../extensions.js';
 import * as extensionHost from '../../../extensions.js';
 import * as hostScript from '../../../../script.js';
 import { createExtensionUpdater, installedExtension } from './extension_update.js';
-import { abortActiveRerank, floorState, guardState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, chronicleHooks, floorState, guardState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { armGuardRegeneration, dismissGuardFinding } from './consistency_guard.js';
 import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
@@ -52,6 +52,7 @@ import { exportGraphJson, importGraphJson } from './graph_commands.js';
 import { receiptKey } from './opening_turn.js';
 import { BACKEND_BACKUP_MAX_BYTES } from './backend_sync.js';
 import { buildPersistedDataSnapshot } from './persisted_data_view.js';
+import { exportPublicChroniclesForWorldbook, normalizeFloorChronicle } from './floor_chronicles.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { enqueueProviderSave } from './provider_settings_save.js';
 import { calendarExtractionRules, extractionRules } from './extraction_rules.js';
@@ -62,6 +63,7 @@ import { PROFILE_REVIEW_RULES } from './profile_review.js';
 import { npcRepairRules } from './npc_repair.js';
 import {
     DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,
+    DEFAULT_FLOOR_CHRONICLE_RULES,
     DEFAULT_GRANT_REVIEW_RULES,
     DEFAULT_INLINE_CONSOLIDATION_TEMPLATE,
     DEFAULT_LORE_PROFILE_RULES,
@@ -224,11 +226,14 @@ export const wandActions = {
     async saveConfig(patch = {}) {
         const s = getSettings();
         const wasAutoHide = Boolean(s.autoHideCoveredFloors);
-        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'consistencyGuard', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'coexistApiRefine', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore'];
+        const allowed = ['enabled','pauseBackground', 'memorySort', 'autoCommitments', 'commitmentCooldown', 'consistencyGuard', 'maskAbsentHistory', 'debugLog', 'speakerMode', 'activeSpeaker', 'recentWindowSize', 'topK', 'vectorTimeoutMs', 'vectorWaitMode', 'isolationMode', 'steppedWindow', 'maxPromptChars', 'backfillBatchTokens', 'hideUnresolvedLedger', 'transamWindowOwner', 'transamArchivePolicy', 'coexistApiRefine', 'analysisAccess', 'mergeAbsentPlaceholders', 'autoHideFabWithTransam', 'autoHideCoveredFloors', 'showHaroFab', 'skipRefusedSources', 'autoJudgeRecall', 'autoJudgeMode', 'autoApplyJudgeFeedback', 'realtimeBuildMode', 'uiTheme', 'includeTags', 'includeRegex', 'excludeTags', 'excludeRegex', 'recallV2', 'llmRerank', 'llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore', 'nativeChronicle'];
         if (patch.enabled === false) abortActiveRerank();
         if (patch.enabled === false || patch.pauseBackground === true || patch.coexistApiRefine === false ||
             (patch.transamArchivePolicy && patch.transamArchivePolicy !== 'coexist')) {
             abortCoexistBackdropJobs();
+        }
+        if (patch.enabled === false || patch.pauseBackground === true || patch.nativeChronicle?.enabled === false) {
+            chronicleHooks?.abortJobs?.();
         }
         if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
         if (patch.enabled === false) pauseRealtimeBuild();
@@ -256,6 +261,13 @@ export const wandActions = {
                             if (typeof patch.recallV2[k] === 'boolean') prev[k] = patch.recallV2[k];
                         }
                         s.recallV2 = prev;
+                    }
+                    continue;
+                }
+                if (key === 'nativeChronicle') {
+                    if (patch.nativeChronicle && typeof patch.nativeChronicle === 'object' && !Array.isArray(patch.nativeChronicle)) {
+                        const prev = normalizeNativeChronicleSettings(s.nativeChronicle);
+                        s.nativeChronicle = normalizeNativeChronicleSettings({ ...prev, ...patch.nativeChronicle });
                     }
                     continue;
                 }
@@ -323,7 +335,10 @@ export const wandActions = {
         saveSettingsDebounced();
         traceFlow(s.pauseBackground?'paused':'running',-1);
         syncHaroBridgeState();
-        if (s.pauseBackground) abortCoexistBackdropJobs();
+        if (s.pauseBackground) {
+            abortCoexistBackdropJobs();
+            chronicleHooks?.abortJobs?.();
+        }
         else {
             resumeRecovery();
             if (s.enabled && s.transamArchivePolicy === 'coexist' && s.coexistApiRefine !== false) {
@@ -2132,6 +2147,7 @@ export const wandActions = {
             resetTurnQueue();
             stopRecallJudgeJob();
             abortSilentJobsForChat(chatId);
+            chronicleHooks?.abortJobs?.();
             buildState.interruptedTurns.clear();
             buildState.staleInline.clear();
             for (const [key,item] of buildState.failedSilentJobs) if (item.chatId===chatId) buildState.failedSilentJobs.delete(key);
@@ -2553,7 +2569,8 @@ export const wandActions = {
             loreProfileSync: DEFAULT_LORE_PROFILE_RULES,
             chapterConsolidate: DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,
             npcRepair: typeof npcRepairRules === 'string' ? npcRepairRules : '',
-            recallJudge: typeof RECALL_JUDGE_RULES === 'string' ? RECALL_JUDGE_RULES : ''
+            recallJudge: typeof RECALL_JUDGE_RULES === 'string' ? RECALL_JUDGE_RULES : '',
+            floorChronicle: DEFAULT_FLOOR_CHRONICLE_RULES
         };
         const customMap = normalizeCustomPrompts(s.customPrompts);
         return PROMPT_DEFINITIONS.map(def => {
@@ -2641,6 +2658,7 @@ export const wandActions = {
         } catch { /* ignore restricted storage */ }
         return buildPersistedDataSnapshot({
             graph,
+            chat: Array.isArray(ctx?.chat) ? ctx.chat : null,
             chatId: cid,
             uid: ctx?.chatMetadata?.epistemic_graph_uid || '',
             revision: storeState.activeGraphRevision || 0,
@@ -2661,6 +2679,131 @@ export const wandActions = {
             keyStatus,
             dbInventory
         });
+    },
+    async saveFloorChronicle(floor, draft = {}) {
+        if (archiveState.backfillJob) throw Error('回填任务运行中，请稍后再编辑纪要');
+        const ctx = getContext() || {};
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开并等待当前聊天载入');
+        const fl = Number(floor);
+        if (!Number.isInteger(fl) || fl < 0) throw Error('无效楼层编号');
+        return enqueueGraphWrite(chatId, async () => {
+            const prev = typeof graph.getFloorSummary === 'function' ? graph.getFloorSummary(fl) : null;
+            const liveMsg = Array.isArray(ctx.chat) ? ctx.chat[fl] : null;
+            const normalized = normalizeFloorChronicle({
+                ...(prev || {}),
+                ...(draft && typeof draft === 'object' ? draft : {}),
+                floor: fl,
+                manualEdited: true,
+                source: 'manual',
+                updatedAt: Date.now()
+            }, {
+                floor: fl,
+                sourceStamp: prev?.sourceStamp || (liveMsg ? floorStamp(liveMsg) : ''),
+                swipeId: prev?.swipeId ?? (liveMsg?.swipe_id ?? 0)
+            });
+            if (!normalized || !Array.isArray(normalized.segments) || normalized.segments.length === 0) {
+                throw Error('纪要正文不能为空');
+            }
+            const saved = graph.setFloorSummary(fl, normalized, { force: true });
+            if (!saved) throw Error('保存每楼纪要失败');
+            if (!await persistCurrentGraph(chatId)) throw Error('当前聊天已切换，纪要未保存');
+            recordMemoryOp(chatId, {
+                opType: 'chronicle_edit',
+                floor: fl,
+                title: `编辑每楼纪要 · #${fl} (${saved.codeIndex})`,
+                summary: saved.overview || `${saved.totalChars} 字`
+            });
+            uiHooks.updateStatus?.();
+            refreshMemoryPanel('data');
+            return saved;
+        });
+    },
+    async deleteFloorChronicle(floor) {
+        if (archiveState.backfillJob) throw Error('回填任务运行中，请稍后再删除纪要');
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开并等待当前聊天载入');
+        const fl = Number(floor);
+        if (!Number.isInteger(fl) || fl < 0) throw Error('无效楼层编号');
+        return enqueueGraphWrite(chatId, async () => {
+            const prev = typeof graph.getFloorSummary === 'function' ? graph.getFloorSummary(fl) : null;
+            const ok = typeof graph.deleteFloorSummary === 'function' ? graph.deleteFloorSummary(fl) : false;
+            if (ok) {
+                if (!await persistCurrentGraph(chatId)) throw Error('当前聊天已切换，删除未保存');
+                recordMemoryOp(chatId, {
+                    opType: 'chronicle_delete',
+                    floor: fl,
+                    title: `删除每楼纪要 · #${fl}${prev?.codeIndex ? ` (${prev.codeIndex})` : ''}`,
+                    summary: prev?.overview || `已删除第 ${fl} 楼纪要`
+                });
+            }
+            uiHooks.updateStatus?.();
+            refreshMemoryPanel('data');
+            return ok;
+        });
+    },
+    async regenerateFloorChronicle(floor) {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开并等待当前聊天载入');
+        const fl = Number(floor);
+        if (!Number.isInteger(fl) || fl < 0) throw Error('无效楼层编号');
+        const fn = chronicleHooks?.regenerateFloor;
+        if (typeof fn !== 'function') throw Error('当前环境尚未接入每楼纪要重跑模块');
+        const res = await fn(chatId, fl);
+        refreshMemoryPanel('data');
+        return res;
+    },
+    async backfillMissingChronicles() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开并等待当前聊天载入');
+        const fn = chronicleHooks?.backfillMissing;
+        if (typeof fn !== 'function') throw Error('当前环境尚未接入缺失纪要补齐模块');
+        const res = await fn(chatId);
+        refreshMemoryPanel('data');
+        return res;
+    },
+    async exportChroniclesWorldbook() {
+        const chatId = currentChatId();
+        if (!chatId || chatId !== storeState.activeGraphChatId) throw Error('请先打开并等待当前聊天载入');
+        const safeId = String(chatId).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64) || 'chronicles';
+        const filename = `Haro-chronicles-worldbook-${safeId}.json`;
+        const buildWorldbookJson = (entries, worldbook = null) => JSON.stringify(
+            worldbook && typeof worldbook === 'object'
+                ? worldbook
+                : { entries: Object.fromEntries(entries.map((entry, idx) => [String(idx), entry])) },
+            null,
+            2
+        );
+        const fn = chronicleHooks?.exportWorldbook;
+        if (typeof fn === 'function') {
+            const res = await fn(chatId);
+            if (res?.ok && res.savedToHost !== false) return res;
+            if (Array.isArray(res?.entries) && res.entries.length > 0) {
+                return {
+                    ok: false,
+                    fallbackDownload: true,
+                    count: res.entries.length,
+                    entries: res.entries,
+                    filename,
+                    json: buildWorldbookJson(res.entries, res.worldbook),
+                    message: res.message || ''
+                };
+            }
+            if (res && res.count === 0) return res;
+        }
+        const entries = exportPublicChroniclesForWorldbook(graph);
+        if (!entries.length) {
+            return { ok: false, count: 0, entries: [], message: '当前没有可导出的公开每楼纪要（全私密楼层已自动剔除）' };
+        }
+        return {
+            ok: false,
+            fallbackDownload: true,
+            count: entries.length,
+            entries,
+            filename,
+            json: buildWorldbookJson(entries),
+            message: '已生成纯净版世界书 JSON（已自动过滤私密段与秘密词条）'
+        };
     },
     async inspectStorageInventory() {
         if (!storage || typeof storage.listSavedChatsSummary !== 'function') return null;

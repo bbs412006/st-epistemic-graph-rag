@@ -1235,6 +1235,14 @@ export function createMemoryLogStore({
                 runnerUpCandidates,
                 ...(Array.isArray(payload.reunionAnchors) && payload.reunionAnchors.length ? { reunionAnchors: payload.reunionAnchors.slice(0, 4) } : {}),
                 ...(payload.guardCalibration?.text ? { guardCalibration: { source: payload.guardCalibration.source || 'auto', floor: payload.guardCalibration.floor ?? null, lines: (payload.guardCalibration.lines || []).slice(0, 2) } } : {}),
+                ...(Number(payload.chronicleCount) > 0 ? {
+                    chronicleCount: Math.trunc(Number(payload.chronicleCount)),
+                    chronicleChars: Math.max(0, Math.trunc(Number(payload.chronicleChars) || 0)),
+                    chronicleFloors: Array.isArray(payload.chronicleFloors)
+                        ? payload.chronicleFloors.filter(fl => Number.isInteger(fl) && fl >= 0).slice(0, 20)
+                        : [],
+                    chronicleExpandedDedupedFacts: Math.max(0, Math.trunc(Number(payload.chronicleExpandedDedupedFacts) || 0))
+                } : {}),
                 aiEval: null
             };
             setDelivery(entry, entry.triggerType === 'preview' ? 'preview' : 'selected');

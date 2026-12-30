@@ -69,6 +69,24 @@ export const DEFAULT_RELATION_REVIEW_RULES =
     '仅当正文或设定明确表达了关系定位、情感态度、信任变化或特定称呼时才输出；严禁输出中性动作、假设、反问、否定、伪装、转述或未触发的未来阶段分支。' +
     '严格输出 JSON：{"items":[{"source":0,"relations":[{"from":"A","to":"B","kind":"","stance":"","polarity":"intimate|positive|reverent|neutral|ambivalent|estranged|tense|fearful|hostile","trust":"","addressAs":"","note":"","evidence":"原文完整句","factId":""}]}]}，无关系变化用空 relations。';
 
+export const DEFAULT_FLOOR_CHRONICLE_RULES = [
+    '在 JSON 图谱块之外单独输出本楼原生纪要块 <haro_chronicle>...</haro_chronicle>（OOC 省略，禁止放进 JSON 内部）。',
+    '【纪要叙事与详尽度口径（沿用三红 <ta_record> 实证风格）】：',
+    '1. 沿用故事历法记录起止时间与地点（如“10月14日 14:00—14:20 · 地点”）；新设时间基准时注明“本轮补设时间基准”，不推算旧事日期。',
+    '2. 常规长楼目标 {{targetMinChars}}–800 字（建议不少于 500 字），详尽还原场景推进、实发动作与结果、口头理由与关键台词、筹码与物品归属、身体状态；把玩笑与比喻落回实事，不加道德评注。若本楼原文较短、信息量本就有限，严禁为凑字数脑补心理或编造细节，按实完整记录即可。',
+    '3. 约定记日期、条件与本楼进展（仅记本楼变化，勿抄旧待办）；提议未必接受，帮忙未必落实，计划不算结果。',
+    '4. 写清谁看见什么、谁向谁说了哪个版本、谁缺席或在猜测，绝不编造见证。记录关系变化的事因与边界，缓和未必长久，勿把摩擦写成痴迷或复述规则。',
+    '5. 如有上条玩家输入，如实记录玩家的实发动作、话语、选择与限制，勿补未说出口的心理或替玩家决定，AI 扩写不归入玩家动作。',
+    '【固定 XML 分段输出协议】：',
+    '<haro_chronicle>',
+    'overview: ≤30字一句话概览（点明核心人物与本楼主事件）',
+    '---public---',
+    '（详尽客观公开纪要正文；若全楼均为公开场景，只写此段即可）',
+    '---private | participants: 角色A, 角色B | facts: f12, f13---',
+    '（仅当本楼存在密谋、切场、私聊、独处或隐瞒他人的行动/内情时另起 private 段，标注在场参与者与对应事实编号；全公开则省略此段）',
+    '</haro_chronicle>'
+].join('\n');
+
 export const PROMPT_DEFINITIONS = Object.freeze([
     Object.freeze({
         key: 'inlineGraph',
@@ -181,6 +199,14 @@ export const PROMPT_DEFINITIONS = Object.freeze([
         group: 'judge',
         description: '日志页自动或手动执行召回质量评分时，发送给记忆分析接口的系统提示词。',
         placeholders: Object.freeze([])
+    }),
+    Object.freeze({
+        key: 'floorChronicle',
+        label: '每楼纪要生成规范',
+        group: 'chronicle',
+        description: '原生每楼纪要（v4.0）的生成规则，控制 <haro_chronicle> 的详尽叙事口径、30 字概览与 public/private 视角分段。',
+        placeholders: Object.freeze(['{{targetMinChars}}']),
+        defaultTemplate: DEFAULT_FLOOR_CHRONICLE_RULES
     })
 ]);
 

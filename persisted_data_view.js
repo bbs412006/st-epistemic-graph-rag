@@ -1,6 +1,7 @@
 // Pure read-only projection of all persisted Haro data for the Data Explorer UI.
 // Zero SillyTavern runtime imports and strictly masks all credentials / API keys.
 import { PROFILE_FIELDS, sanitizeSelfTitle } from './graph_primitives.js';
+import { formatChronicleCodeIndex, chroniclePlainText } from './floor_chronicles.js';
 
 const SOURCE_TYPE_LABELS = {
     ACTOR: '亲身经历',
@@ -637,8 +638,107 @@ function buildFloorsAndBranchesSection(graph) {
     };
 }
 
+function isAssistantChronicleFloor(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    if (msg.is_user || msg.extra?.type === 'narrator') return false;
+    const swipe = msg.swipe_info?.[msg.swipe_id ?? 0];
+    const flags = [msg, msg.extra, swipe, swipe?.extra].filter(Boolean);
+    if (flags.some(f => f.manual_hidden || f.hidden_by_user || f.manually_hidden)) return false;
+    if (msg.is_system || msg.is_hidden) {
+        const autoArchived = flags.some(f => f.epistemic_graph_hidden === true || f.transam_summary_hidden === true);
+        if (!autoArchived) return false;
+    }
+    return Boolean(String(msg.mes || '').trim());
+}
+
+function buildChroniclesSection(graph, chat = null) {
+    const rawEntries = graph?.floorSummaries instanceof Map
+        ? [...graph.floorSummaries.entries()]
+        : (typeof graph?.listFloorSummaries === 'function'
+            ? graph.listFloorSummaries().map(r => [r?.floor, r])
+            : []);
+
+    const items = [];
+    for (const [rawFloor, rec] of rawEntries) {
+        if (!rec || typeof rec !== 'object') continue;
+        const floorNum = Number.isInteger(rec.floor) ? rec.floor : Number(rawFloor);
+        if (!Number.isInteger(floorNum) || floorNum < 0) continue;
+        const rawSegments = Array.isArray(rec.segments) ? rec.segments : [];
+        const segments = [];
+        let publicCount = 0;
+        let privateCount = 0;
+        let segChars = 0;
+        for (let i = 0; i < rawSegments.length; i++) {
+            const seg = rawSegments[i];
+            if (!seg || typeof seg !== 'object') continue;
+            const text = String(seg.text ?? '').replace(/\r\n/g, '\n').trim();
+            if (!text) continue;
+            const visibility = seg.visibility === 'private' ? 'private' : 'public';
+            if (visibility === 'private') privateCount++;
+            else publicCount++;
+            segChars += text.length;
+            segments.push({
+                id: typeof seg.id === 'string' && seg.id.trim() ? seg.id.trim() : `seg_${i + 1}`,
+                visibility,
+                participants: Array.isArray(seg.participants)
+                    ? seg.participants.map(p => String(p ?? '').trim()).filter(Boolean)
+                    : [],
+                factIds: Array.isArray(seg.factIds)
+                    ? seg.factIds.map(f => String(f ?? '').trim()).filter(Boolean)
+                    : [],
+                text
+            });
+        }
+        const totalChars = Number.isFinite(Number(rec.totalChars)) && Number(rec.totalChars) > 0
+            ? Math.trunc(Number(rec.totalChars))
+            : segChars;
+        const codeIndex = typeof rec.codeIndex === 'string' && rec.codeIndex.trim()
+            ? rec.codeIndex.trim()
+            : formatChronicleCodeIndex(floorNum);
+        items.push({
+            floor: floorNum,
+            codeIndex,
+            storyTime: clip(rec.storyTime || '', 120),
+            location: clip(rec.location || '', 120),
+            overview: clip(rec.overview || '', 120),
+            segments,
+            plainText: chroniclePlainText(rec, { includePrivate: true }),
+            totalChars,
+            publicCount,
+            privateCount,
+            manualEdited: Boolean(rec.manualEdited),
+            source: String(rec.source || 'combined'),
+            updatedAt: Number(rec.updatedAt) || 0
+        });
+    }
+    items.sort((a, b) => a.floor - b.floor);
+
+    let missingAssistantFloors = 0;
+    if (Array.isArray(chat)) {
+        for (let fl = 0; fl < chat.length; fl++) {
+            const msg = chat[fl];
+            if (!isAssistantChronicleFloor(msg)) continue;
+            const hasValid = typeof graph?.hasValidFloorSummary === 'function'
+                ? graph.hasValidFloorSummary(fl, msg)
+                : Boolean(graph?.floorSummaries?.has(fl));
+            if (!hasValid) missingAssistantFloors++;
+        }
+    }
+
+    return {
+        totalChronicles: items.length,
+        totalChars: items.reduce((sum, item) => sum + item.totalChars, 0),
+        publicSegmentCount: items.reduce((sum, item) => sum + item.publicCount, 0),
+        privateSegmentCount: items.reduce((sum, item) => sum + item.privateCount, 0),
+        manualEditedCount: items.filter(item => item.manualEdited).length,
+        missingAssistantFloors,
+        items
+    };
+}
+
 export function buildPersistedDataSnapshot({
     graph,
+    chat = null,
     chatId = '',
     uid = '',
     revision = 0,
@@ -664,6 +764,7 @@ export function buildPersistedDataSnapshot({
     const epistemic = buildEpistemicSection(graph);
     const commitments = buildCommitmentsSection(graph);
     const backdrops = buildBackdropsSection(graph);
+    const chronicles = buildChroniclesSection(graph, chat);
     const learning = buildLearningSection(graph);
     const floors = buildFloorsAndBranchesSection(graph);
 
@@ -673,13 +774,17 @@ export function buildPersistedDataSnapshot({
         events: factsAndEvents.events,
         edges: epistemic.edges,
         commitments: commitments.items,
-        backdrops: backdrops.items
+        backdrops: backdrops.items,
+        chronicles: chronicles.items
     });
 
     const customPromptsCount = settings?.customPrompts && typeof settings.customPrompts === 'object'
         ? Object.values(settings.customPrompts).filter(v => typeof v === 'string' && v.trim()).length
         : 0;
 
+    const nc = settings?.nativeChronicle && typeof settings.nativeChronicle === 'object'
+        ? settings.nativeChronicle
+        : {};
     const settingsSnapshot = {
         enabled: settings?.enabled !== false,
         realtimeBuildMode: settings?.realtimeBuildMode || 'hybrid',
@@ -697,6 +802,15 @@ export function buildPersistedDataSnapshot({
         autoJudgeRecall: Boolean(settings?.autoJudgeRecall),
         llmRerank: Boolean(settings?.llmRerank),
         autoHideCoveredFloors: settings?.autoHideCoveredFloors !== false,
+        nativeChronicle: {
+            enabled: nc.enabled !== false,
+            writeMode: nc.writeMode === 'relay' ? 'relay' : 'combined',
+            keepRecentRawFloors: Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5,
+            recallMaxCount: Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6,
+            recallMaxChars: Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000,
+            targetMinChars: Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500,
+            autoRetryMissing: nc.autoRetryMissing !== false
+        },
         providerProfilesCount: Array.isArray(settings?.providerProfiles) ? settings.providerProfiles.length : 0,
         customPromptsCount,
         apis: [
@@ -767,6 +881,7 @@ export function buildPersistedDataSnapshot({
         epistemic,
         commitments,
         backdrops,
+        chronicles,
         learning,
         floors
     };

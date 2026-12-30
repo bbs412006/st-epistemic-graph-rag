@@ -91,6 +91,8 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized.autoLeakCorrections) && { autoLeakCorrections: structuredClone(serialized.autoLeakCorrections) }),
         ...(Array.isArray(serialized.coexistBackdrops) && serialized.coexistBackdrops.length
             ? { coexistBackdrops: structuredClone(serialized.coexistBackdrops) } : {}),
+        ...(Array.isArray(serialized.floorSummaries) && serialized.floorSummaries.length
+            ? { floorSummaries: structuredClone(serialized.floorSummaries) } : {}),
         ...(Array.isArray(serialized.recallLog) && serialized.recallLog.length ? {
             recallLog: serialized.recallLog.map(([floor, npcArr]) => [
                 floor,
@@ -133,6 +135,8 @@ export function stripEmbeddingsFromSerialized(serialized) {
                                 } : {}),
                                 presence: Array.isArray(snap.presence) ? [...snap.presence] : (snap.presence ?? null),
                                 ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs.map(pair => [...pair]) } : {}),
+                                ...(snap.floorSummary && typeof snap.floorSummary === 'object'
+                                    ? { floorSummary: structuredClone(snap.floorSummary) } : {}),
                                 ...(Array.isArray(snap.verifiedRecalls) && { verifiedRecalls: structuredClone(snap.verifiedRecalls) }),
                                 ...(Array.isArray(snap.recallLog) && snap.recallLog.length
                                     ? { recallLog: snap.recallLog.map(([nid, ids]) => [nid, Array.isArray(ids) ? [...ids] : []]) }

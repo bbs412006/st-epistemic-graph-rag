@@ -14,6 +14,135 @@ import { readPersonaEdge } from './persona_knowledge.js';
 import { serializeAutoLeakCorrections, deserializeAutoLeakCorrections } from './leak_review.js';
 import { serializeCoexistBackdrops, deserializeCoexistBackdrops } from './coexist_backdrop.js';
 
+export const FLOOR_CHRONICLE_MAX_SEGMENTS = 64;
+
+export function formatFloorSummaryCodeIndex(floor) {
+    const n = Number.isInteger(floor) && floor >= 0 ? floor : 0;
+    return 'H' + String(n).padStart(4, '0');
+}
+
+function normalizeFloorSummarySegment(seg, index = 0) {
+    if (typeof seg === 'string') {
+        const text = seg.trim();
+        if (!text) return null;
+        return {
+            id: `seg_${index}`,
+            visibility: 'public',
+            participants: [],
+            factIds: [],
+            text
+        };
+    }
+    if (!seg || typeof seg !== 'object') return null;
+    const text = typeof seg.text === 'string' ? seg.text.trim() : '';
+    if (!text) return null;
+    const id = typeof seg.id === 'string' && seg.id.trim() ? seg.id.trim().slice(0, 64) : `seg_${index}`;
+    const visibility = seg.visibility === 'private' ? 'private' : 'public';
+    const participants = Array.isArray(seg.participants)
+        ? [...new Set(seg.participants.map(p => (typeof p === 'string' ? p.trim() : '')).filter(Boolean))]
+        : [];
+    const factIds = Array.isArray(seg.factIds)
+        ? [...new Set(seg.factIds.map(fid => (typeof fid === 'string' ? fid.trim() : '')).filter(Boolean))]
+        : [];
+    return { id, visibility, participants, factIds, text };
+}
+
+export function normalizeFloorSummaryRecord(raw, { floor = null, defaultUpdatedAt = 0 } = {}) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawFloor = Number(raw.floor);
+    const targetFloor = Number.isInteger(floor) && floor >= 0
+        ? floor
+        : (Number.isInteger(rawFloor) && rawFloor >= 0 ? rawFloor : -1);
+    if (!Number.isInteger(targetFloor) || targetFloor < 0) return null;
+
+    const rawSegments = Array.isArray(raw.segments) ? raw.segments.slice(0, FLOOR_CHRONICLE_MAX_SEGMENTS) : [];
+    const segments = [];
+    for (let i = 0; i < rawSegments.length; i++) {
+        const seg = normalizeFloorSummarySegment(rawSegments[i], segments.length);
+        if (seg) segments.push(seg);
+    }
+
+    const totalChars = segments.reduce((sum, seg) => sum + seg.text.length, 0);
+    const manualEdited = Boolean(raw.manualEdited);
+    const rawFloorValid = Number.isInteger(rawFloor) && rawFloor >= 0 ? rawFloor : null;
+    const rawCode = typeof raw.codeIndex === 'string' ? raw.codeIndex.trim() : '';
+    const codeIndex = rawCode && (rawFloorValid === null || rawFloorValid === targetFloor || rawCode !== formatFloorSummaryCodeIndex(rawFloorValid))
+        ? rawCode.slice(0, 32)
+        : formatFloorSummaryCodeIndex(targetFloor);
+    const sourceStamp = typeof raw.sourceStamp === 'string' ? raw.sourceStamp.trim().slice(0, 128) : '';
+    const swipeRaw = Number(raw.swipeId);
+    const swipeId = Number.isInteger(swipeRaw) && swipeRaw >= 0 ? swipeRaw : 0;
+    const storyTime = typeof raw.storyTime === 'string' ? raw.storyTime.trim().slice(0, 120) : '';
+    const location = typeof raw.location === 'string' ? raw.location.trim().slice(0, 120) : '';
+    const overview = typeof raw.overview === 'string' ? raw.overview.trim().slice(0, 200) : '';
+    const updatedRaw = Number(raw.updatedAt);
+    const updatedAt = Number.isFinite(updatedRaw) && updatedRaw >= 0 ? updatedRaw : defaultUpdatedAt;
+    const rawSource = typeof raw.source === 'string' ? raw.source.trim().slice(0, 32) : '';
+    const source = rawSource || (manualEdited ? 'manual' : 'combined');
+
+    return {
+        floor: targetFloor,
+        codeIndex,
+        sourceStamp,
+        swipeId,
+        storyTime,
+        location,
+        overview,
+        segments,
+        totalChars,
+        manualEdited,
+        updatedAt,
+        source
+    };
+}
+
+export function cloneFloorSummaryRecord(rec) {
+    if (!rec || typeof rec !== 'object') return null;
+    return {
+        ...rec,
+        segments: Array.isArray(rec.segments)
+            ? rec.segments.map(seg => ({
+                ...seg,
+                participants: Array.isArray(seg?.participants) ? [...seg.participants] : [],
+                factIds: Array.isArray(seg?.factIds) ? [...seg.factIds] : []
+            }))
+            : []
+    };
+}
+
+export function serializeFloorSummaries(graph) {
+    if (!(graph?.floorSummaries instanceof Map) || !graph.floorSummaries.size) return undefined;
+    const rows = [];
+    for (const [floorRaw, rawRec] of graph.floorSummaries.entries()) {
+        const floor = Number(floorRaw);
+        if (!Number.isInteger(floor) || floor < 0) continue;
+        const rec = normalizeFloorSummaryRecord(rawRec, { floor, defaultUpdatedAt: 0 });
+        if (rec) rows.push([floor, rec]);
+    }
+    rows.sort((a, b) => a[0] - b[0]);
+    return rows.length ? rows : undefined;
+}
+
+export function deserializeFloorSummaries(raw) {
+    const map = new Map();
+    if (!Array.isArray(raw)) return map;
+    for (const entry of raw) {
+        let floor = -1;
+        let payload = null;
+        if (Array.isArray(entry) && entry.length >= 2) {
+            floor = Number(entry[0]);
+            payload = entry[1];
+        } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            floor = Number(entry.floor);
+            payload = entry;
+        }
+        if (!Number.isInteger(floor) || floor < 0) continue;
+        const rec = normalizeFloorSummaryRecord(payload, { floor, defaultUpdatedAt: 0 });
+        if (rec) map.set(floor, rec);
+    }
+    return map;
+}
+
 
 export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings = true, vectorUpdates } = {}) {
     const exportVec = vec => (!includeEmbeddings || !vec ? null : (binaryEmbeddings ? vec : Array.from(vec)));
@@ -66,6 +195,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
         ...(graph.learnedAliases?.size && {learnedAliases:Array.from(graph.learnedAliases.entries()).map(([k, v]) => [k, { ...v }])}),
         ...(graph.autoLeakCorrections?.size && {autoLeakCorrections:serializeAutoLeakCorrections(graph)}),
         ...(graph.coexistBackdrops?.size ? (() => { const rows = serializeCoexistBackdrops(graph); return rows ? { coexistBackdrops: rows } : {}; })() : {}),
+        ...(graph.floorSummaries?.size ? (() => { const rows = serializeFloorSummaries(graph); return rows ? { floorSummaries: rows } : {}; })() : {}),
         ...(graph.recallLog.size ? {
             recallLog: Array.from(graph.recallLog.entries()).map(([floor, npcMap]) => [
                 floor,
@@ -91,6 +221,10 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
                     ...(snap.beliefObservations?.length && { beliefObservations: copyBeliefs(snap.beliefObservations) }),
                     covered: snap.covered,
                     ...(Array.isArray(snap.coveredPairs) ? { coveredPairs: snap.coveredPairs } : {}),
+                    ...(snap.floorSummary ? (() => {
+                        const fs = normalizeFloorSummaryRecord(snap.floorSummary, { floor: Number(floor), defaultUpdatedAt: 0 });
+                        return fs ? { floorSummary: fs } : {};
+                    })() : {}),
                     ...(snap.profileEdits?.length && {profileEdits:snap.profileEdits}),
                     ...receiptSnapshot(snap,floor), ...feedbackSnapshot(snap.contributions,floor),
                     ...(Array.isArray(snap.recallLog) && snap.recallLog.length ? { recallLog: snap.recallLog } : {}),
@@ -290,6 +424,7 @@ export function deserialize(graph, data) {
     }
     graph.autoLeakCorrections = deserializeAutoLeakCorrections(data.autoLeakCorrections);
     graph.coexistBackdrops = deserializeCoexistBackdrops(data.coexistBackdrops);
+    graph.floorSummaries = deserializeFloorSummaries(data.floorSummaries);
     graph.recallLog = new Map();
     if (Array.isArray(data.recallLog)) {
         for (const [floorRaw, npcArr] of data.recallLog) {
@@ -341,6 +476,12 @@ export function deserialize(graph, data) {
                 covered: snap.covered,
                 ...(Array.isArray(snap.coveredPairs)
                     ? { coveredPairs: snap.coveredPairs.map(([pIdx, pStamp]) => [Number(pIdx), pStamp]) }
+                    : {}),
+                ...(snap.floorSummary && typeof snap.floorSummary === 'object'
+                    ? (() => {
+                        const fs = normalizeFloorSummaryRecord(snap.floorSummary, { floor: Number(floor), defaultUpdatedAt: 0 });
+                        return fs ? { floorSummary: fs } : {};
+                    })()
                     : {}),
                 ...(Array.isArray(snap.profileEdits) && {profileEdits:snap.profileEdits.filter(r=>Array.isArray(r)&&r[1]?.floor===Number(floor))}),
                 ...receiptSnapshot(snap,Number(floor)), ...feedbackSnapshot(snap.contributions,Number(floor)),

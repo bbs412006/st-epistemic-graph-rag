@@ -25,8 +25,9 @@ import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIO
 import { resolveLatestObservedPresence, writingPerspective } from './writing_context.js';
 import { buildSilentTurnExtractionMessages, collectCharacterLoreEntries, indexedLoreCatalog, parseSilentTurnDeltaResponse } from './lore_profile_sync.js';
 import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
+import { DEFAULT_CHRONICLE_PROMPT_RULES, buildCombinedChronicleInstruction, parseChronicleOutput } from './floor_chronicles.js';
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
-import { archiveState, buildState, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { archiveState, buildState, chronicleHooks, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { checkReplyConsistency, invalidateGuardRecords, storeGuardRecord } from './consistency_guard.js';
 import { apiDiagnosticLines, apiFlowFields, beginLiveOp, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
@@ -34,6 +35,22 @@ import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentF
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
 import { reconcileTransamSyncState } from './transam_sync_state.js';
+
+function hasNonTavernChronicleApi(settings) {
+    if (!settings || settings.enabled === false) return false;
+    const ready = cfg => {
+        if (!cfg || !cfg.mode || cfg.mode === 'tavern' || cfg.mode === 'inherit') return false;
+        if (cfg.mode === 'profile') return Boolean(String(cfg.profileId || '').trim());
+        if (cfg.mode === 'openai-compatible') return Boolean(String(cfg.baseUrl || '').trim() && String(cfg.model || '').trim());
+        return false;
+    };
+    return ready(settings.analysisApi) || ready(settings.summaryApi);
+}
+
+function isTransAmAutoChronicleCoordinated(ctx, settings) {
+    if (settings?.transamWindowOwner === 'haro') return false;
+    return Boolean(detectTransAmPresence(ctx, globalThis).live);
+}
 
 // Legacy facts can omit an excerpt. A supplied excerpt must be in this
 // exact scene. Retain a rejected row's slot to preserve the partial result
@@ -308,6 +325,19 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         if (gaps.length) rules.push('仅补指定缺项。秘密仅可补具名当事人 ACTOR，须有完整原句。已有事实沿用给出的 factId，只补 grants 或 commitments，勿重建。漏掉的事实 content 与 quote 均逐字照录本段简短完整原句。present 列真实在场者，所有授权及约定逐项附原句。无原文依据时留空。');
         if (parts.length > 1) rules.push(`本轮第 ${part.partIndex + 1}/${parts.length} 段，前后可能重叠。仅据当前段提取，每条事实附 quoteIds 或 quote 照录原句，使用段内唯一编号。`);
         if (!part.assistantText) rules.push('本段仅为前置用户输入。不得推断在场和知情，不得生成事实或授权。仍须返回 facts:[] 和 grants:[]，可摘录已公开说出的带引号原句到 spoken 数组，禁止提取旁白、动机或心理活动。');
+        const nc = settings?.nativeChronicle || {};
+        const wantCombinedChronicle = Boolean(
+            nc.enabled &&
+            nc.writeMode !== 'relay' &&
+            !isTransAmAutoChronicleCoordinated(ctx, settings) &&
+            !gaps.length &&
+            parts.length === 1 &&
+            part.assistantText
+        );
+        if (wantCombinedChronicle) {
+            const chronicleRules = resolveCustomPrompt(settings?.customPrompts, 'floorChronicle', DEFAULT_CHRONICLE_PROMPT_RULES);
+            rules.push(buildCombinedChronicleInstruction(chronicleRules, { targetMinChars: nc.targetMinChars || 500 }));
+        }
         const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
             mode:settings.summaryApi?.mode || 'tavern',customSystemPrefix:settings.summaryApi?.customSystemPrefix || ''
         });
@@ -352,12 +382,39 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
             if (!active()) return null;
             job.stage = 'validate';
             diagnostics.responseChars = typeof output === 'string' ? output.length : 0;
-            parsed = parseSilentTurnDeltaResponse(output, { targeted:part.targeted });
+            const storyTimeSeed = presetCalendar ? readTransAmCalendar(raw) : (anchor?.currentLabel || anchor?.baseLabel || '');
+            const chronicleParsed = (wantCombinedChronicle || (typeof output === 'string' && /<haro_chronicle\b/i.test(output)))
+                ? parseChronicleOutput(output, {
+                    floor,
+                    storyTime: '',
+                    location: '',
+                    sourceStamp: job.stamp || '',
+                    swipeId: job.swipe ?? 0,
+                    source: 'combined'
+                })
+                : null;
+            const graphOutput = chronicleParsed ? chronicleParsed.graphText : output;
+            parsed = parseSilentTurnDeltaResponse(graphOutput, { targeted:part.targeted });
             if (!parsed || (parsed.facts !== undefined &&
                 (!Array.isArray(parsed.facts) || !parsed.facts.every(validSilentFact)))) {
                 diagnostics.result = parsed ? '事实字段不合规，请核对内容和能力列表'
-                    : !String(output).includes('{') ? '未找到 JSON 对象' : 'JSON 不完整或缺少有效建图字段';
+                    : !String(graphOutput).includes('{') ? '未找到 JSON 对象' : 'JSON 不完整或缺少有效建图字段';
                 throw Object.assign(Error('无有效增量'), {code:'SILENT_INVALID'});
+            }
+            if (chronicleParsed && wantCombinedChronicle) {
+                if (chronicleParsed.chronicle) {
+                    if (!chronicleParsed.chronicle.storyTime) {
+                        const turnTime = typeof parsed.storyTime === 'string' ? parsed.storyTime.trim() : '';
+                        chronicleParsed.chronicle.storyTime = turnTime || storyTimeSeed || '';
+                    }
+                    if (!chronicleParsed.chronicle.location && typeof parsed.location === 'string' && parsed.location.trim()) {
+                        chronicleParsed.chronicle.location = parsed.location.trim();
+                    }
+                    if (chronicleParsed.truncated) {
+                        chronicleParsed.chronicle.source = 'combined_truncated';
+                    }
+                }
+                job.chronicleResult = chronicleParsed;
             }
             if (sentenceIdx) parsed = hydrateSentenceAnchors(parsed, sentenceIdx);
             if (!part.assistantText) {
@@ -587,6 +644,21 @@ async function _geCommitSilentExtractResult({
         if (!parsed.incompleteExtraction && ok !== 'duplicate' && !patching && messageIndex >= 30 && graph.facts.size >= 60 && typeof graph.compactTransientMemories === 'function') {
             graph.compactTransientMemories({ currentFloor: messageIndex, minAgeFloors: 24, minFactsThreshold: 60, maxCompactPerRun: 8 });
         }
+        let chronicleCommitted = false;
+        const chronicleResult = !patching ? job.chronicleResult : null;
+        if (!patching && ok !== 'duplicate' && chronicleResult?.chronicle && typeof graph.setFloorSummary === 'function') {
+            const committedEv = realtimeEventAt(graph, messageIndex);
+            const savedChronicle = graph.setFloorSummary(messageIndex, {
+                ...chronicleResult.chronicle,
+                floor: messageIndex,
+                sourceStamp: state.expectedStamp,
+                swipeId: state.source?.swipe ?? (liveMsg.swipe_id ?? 0),
+                storyTime: chronicleResult.chronicle.storyTime || committedEv?.timestamp || '',
+                location: chronicleResult.chronicle.location || committedEv?.location || ''
+            });
+            chronicleCommitted = Boolean(savedChronicle) || graph.getFloorSummary?.(messageIndex)?.manualEdited === true;
+            if (savedChronicle) report.chronicleSaved = true;
+        }
         job.stage = 'save';
         if (!await persistCurrentGraph(chatId)) {
             report.saved=false;
@@ -596,6 +668,27 @@ async function _geCommitSilentExtractResult({
         if (!parsed.incompleteExtraction) for (const id of job.pieces||[]) buildState.fragmentCache.delete(id);
         if (ok === 'duplicate') return;
         recoveryHooks.scheduleTurnVectors(messageIndex);
+        if (!patching && !parsed.incompleteExtraction) {
+            const liveSettings = getSettings();
+            const nc = liveSettings?.nativeChronicle || {};
+            const isRelay = nc.writeMode === 'relay';
+            const truncatedCombined = Boolean(chronicleResult?.truncated);
+            const needChronicleRetry = !chronicleCommitted || truncatedCombined;
+            if (nc.enabled && !isTransAmAutoChronicleCoordinated(liveCtx, liveSettings) &&
+                (isRelay || (nc.autoRetryMissing !== false && needChronicleRetry)) && hasNonTavernChronicleApi(liveSettings)) {
+                const existingSummary = graph.getFloorSummary?.(messageIndex);
+                const manualLocked = existingSummary?.manualEdited === true;
+                const alreadyValid = !truncatedCombined && graph.hasValidFloorSummary?.(messageIndex, liveMsg);
+                if (!manualLocked && !alreadyValid) {
+                    try {
+                        chronicleHooks.scheduleFloor?.(chatId, messageIndex, {
+                            source: isRelay ? 'relay' : 'retry',
+                            retryTruncated: truncatedCombined
+                        });
+                    } catch { /* non-blocking */ }
+                }
+            }
+        }
         report.partial = Boolean(parsed.incompleteExtraction);
         report.followUp = !!followUp;
         traceFlow(report.partial ? 'partial' : patching ? (report.reviewGaps || report.refusedGrants ? 'preserved' : 'repaired'):'built',messageIndex,
@@ -771,6 +864,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
             job.calls = [];
             job.rejectedFacts = 0;
             job.patching = patching;
+            job.chronicleResult = null;
             job.writeAudit = createWriteAudit((patching ? '后台补缺' : '后台建图') +
                 (job.swipe>0 ? ' 第'+(job.swipe+1)+'个回复' : ''));
             job.received = false;
@@ -1089,6 +1183,35 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             }
             if (!event.reviewPending && messageId >= 30 && targetGraph.facts.size >= 60 && typeof targetGraph.compactTransientMemories === 'function') {
                 targetGraph.compactTransientMemories({ currentFloor: messageId, minAgeFloors: 24, minFactsThreshold: 60, maxCompactPerRun: 8 });
+            }
+        }
+        const liveMsg = options.rawChat?.[messageId];
+        if (liveMsg && /<haro_chronicle\b/i.test(messageText) && typeof targetGraph.setFloorSummary === 'function') {
+            const inlineChron = parseChronicleOutput(messageText, {
+                floor: messageId,
+                storyTime: event?.timestamp || '',
+                location: event?.location || '',
+                sourceStamp: floorStamp(liveMsg),
+                swipeId: liveMsg.swipe_id ?? 0,
+                source: 'inline'
+            });
+            if (inlineChron.chronicle) {
+                targetGraph.setFloorSummary(messageId, inlineChron.chronicle);
+            }
+        }
+        if (targetGraph === graph && !options.silent && liveMsg) {
+            const liveSettings = getSettings();
+            const nc = liveSettings?.nativeChronicle || {};
+            if (nc.enabled && !isTransAmAutoChronicleCoordinated(getContext(), liveSettings) &&
+                (nc.writeMode === 'relay' || nc.autoRetryMissing !== false) && hasNonTavernChronicleApi(liveSettings)) {
+                const existingSummary = targetGraph.getFloorSummary?.(messageId);
+                if (existingSummary?.manualEdited !== true && !targetGraph.hasValidFloorSummary?.(messageId, liveMsg)) {
+                    try {
+                        chronicleHooks.scheduleFloor?.(currentChatId(), messageId, {
+                            source: nc.writeMode === 'relay' ? 'relay' : 'retry'
+                        });
+                    } catch { /* non-blocking */ }
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
 // Haro runtime · Task admission, cancellation and settlement for one chat.
 import { getContext } from '../../../extensions.js';
 import { analysisRoute, currentChatId, getSettings, log } from './runtime_config.js';
-import { taskRegistry, archiveState, buildState, jobState, recoveryHooks, scoreHooks, scoreState, storeState } from './runtime_state.js';
+import { taskRegistry, archiveState, buildState, chronicleHooks, jobState, recoveryHooks, scoreHooks, scoreState, storeState } from './runtime_state.js';
 import { setTurnActivity, traceFlow } from './diagnostics.js';
 import { dispatchTurns, runOnce, taskPriority } from './task_scheduler.js';
 import { graph } from './runtime_session.js';
@@ -49,6 +49,7 @@ export function resetTurnQueue() {
     if (jobState.externalRead && typeof clearTimeout==='function') clearTimeout(jobState.externalRead.timer);
     jobState.externalRead=null;
     scoreHooks.clearDeferredAutoJudge();
+    try { chronicleHooks.abortJobs?.(); } catch { /* ignore */ }
     for (const token of [...jobState.linkedStages.values()]) token.close();
     buildState.openingWork = null;
     if (jobState.vectorTimer!=null && typeof clearTimeout==='function') clearTimeout(jobState.vectorTimer);

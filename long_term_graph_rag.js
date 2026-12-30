@@ -86,6 +86,17 @@ export class LongTermEpistemicGraph {
         this.commitments = new Map();      // commitmentId -> { id, content, knowers[], withNpcs[], triggerLocation, triggerTime, triggerItems[], status, createdAtMsg, resolvedAtMsg, factId }
         this.commitmentSeq = 0;            // 单调递增承诺序号（防模型复用短 ID 覆盖旧约定）
         this.coexistBackdrops = new Map(); // sourceKey -> { sourceStamp, factsDigest, clean, publicBackdrop, gatedDetails[], model, updatedAt }
+        this.floorSummaries = new Map();   // floorIndex -> { floor, codeIndex, sourceStamp, swipeId, storyTime, location, overview, segments[], totalChars, manualEdited, updatedAt, source }
+    }
+
+    clear() {
+        this.deserialize({});
+        this.floorSummaries.clear();
+        this.commitmentSeq = 0;
+    }
+
+    reset() {
+        this.clear();
     }
 
     bindPersona(ctx, options) { return bindPersona(this, ctx, options); }
@@ -686,6 +697,137 @@ export class LongTermEpistemicGraph {
         const owner=source.is_user && sourceChat[floor+1] && !sourceChat[floor+1].is_user ? floor+1 : floor;
         return !this.floorEvidence(owner).preserve;
     }
+
+    // Native per-floor chronicles (v4.0): CRUD, source-stamp validation and floor rebasing.
+    setFloorSummary(floor, record, { force = false } = {}) {
+        if (!Number.isInteger(floor) || floor < 0 || !record || typeof record !== 'object' || Array.isArray(record)) {
+            return null;
+        }
+        if (!(this.floorSummaries instanceof Map)) this.floorSummaries = new Map();
+        const existing = this.floorSummaries.get(floor);
+        if (existing?.manualEdited === true && !force && record.manualEdited !== true) {
+            return null;
+        }
+        const normalized = graphSnapshot.normalizeFloorSummaryRecord(record, {
+            floor,
+            defaultUpdatedAt: Date.now()
+        });
+        if (!normalized) return null;
+        this.floorSummaries.set(floor, normalized);
+        this.graphVersion++;
+        this._episodeCache?.clear?.();
+        return graphSnapshot.cloneFloorSummaryRecord(normalized);
+    }
+
+    getFloorSummary(floor) {
+        if (!Number.isInteger(floor) || floor < 0 || !(this.floorSummaries instanceof Map)) return null;
+        const rec = this.floorSummaries.get(floor);
+        return rec ? graphSnapshot.cloneFloorSummaryRecord(rec) : null;
+    }
+
+    hasValidFloorSummary(floor, msg = null) {
+        if (!Number.isInteger(floor) || floor < 0 || !(this.floorSummaries instanceof Map)) return false;
+        const rec = this.floorSummaries.get(floor);
+        if (!rec || !Array.isArray(rec.segments) || rec.segments.length === 0) return false;
+        if (!rec.segments.some(seg => typeof seg?.text === 'string' && seg.text.trim().length > 0)) return false;
+        if (msg != null && rec.sourceStamp) {
+            if (rec.manualEdited === true) return true;
+            const expected = typeof msg === 'string' ? msg : floorStamp(msg);
+            if (rec.sourceStamp !== expected) return false;
+        }
+        return true;
+    }
+
+    deleteFloorSummary(floor) {
+        if (!Number.isInteger(floor) || floor < 0 || !(this.floorSummaries instanceof Map)) return false;
+        if (!this.floorSummaries.has(floor)) return false;
+        this.floorSummaries.delete(floor);
+        this.graphVersion++;
+        this._episodeCache?.clear?.();
+        return true;
+    }
+
+    listFloorSummaries({ minFloor = 0, maxFloor = Infinity } = {}) {
+        if (!(this.floorSummaries instanceof Map) || !this.floorSummaries.size) return [];
+        const min = Number.isFinite(Number(minFloor)) ? Number(minFloor) : 0;
+        const max = Number.isFinite(Number(maxFloor)) ? Number(maxFloor) : Infinity;
+        return [...this.floorSummaries.entries()]
+            .filter(([fl, rec]) => Number.isInteger(fl) && fl >= min && fl <= max && rec)
+            .sort((a, b) => a[0] - b[0])
+            .map(([, rec]) => graphSnapshot.cloneFloorSummaryRecord(rec));
+    }
+
+    rebaseFloorSummaries(keepFloorsOrMap) {
+        if (!(this.floorSummaries instanceof Map) || !this.floorSummaries.size) {
+            return { changed: false, kept: 0, removed: 0, shifted: 0 };
+        }
+        let resolveNextFloor = null;
+        if (typeof keepFloorsOrMap === 'function') {
+            resolveNextFloor = (oldFloor, rec) => keepFloorsOrMap(oldFloor, rec);
+        } else if (keepFloorsOrMap instanceof Map) {
+            resolveNextFloor = (oldFloor) => keepFloorsOrMap.has(oldFloor) ? keepFloorsOrMap.get(oldFloor) : null;
+        } else if (keepFloorsOrMap instanceof Set) {
+            resolveNextFloor = (oldFloor) => keepFloorsOrMap.has(oldFloor) ? oldFloor : null;
+        } else if (Array.isArray(keepFloorsOrMap)) {
+            const lookup = new Map();
+            const isPairs = keepFloorsOrMap.length > 0 && Array.isArray(keepFloorsOrMap[0]);
+            if (isPairs) {
+                for (const pair of keepFloorsOrMap) {
+                    if (!Array.isArray(pair) || pair.length < 2) continue;
+                    const oldFl = Number(pair[0]);
+                    const newFl = Number(pair[1]);
+                    if (Number.isInteger(oldFl) && oldFl >= 0 && Number.isInteger(newFl) && newFl >= 0) {
+                        lookup.set(oldFl, newFl);
+                    }
+                }
+            } else {
+                for (let newIdx = 0; newIdx < keepFloorsOrMap.length; newIdx++) {
+                    const oldFl = Number(keepFloorsOrMap[newIdx]);
+                    if (Number.isInteger(oldFl) && oldFl >= 0 && !lookup.has(oldFl)) {
+                        lookup.set(oldFl, newIdx);
+                    }
+                }
+            }
+            resolveNextFloor = (oldFloor) => lookup.has(oldFloor) ? lookup.get(oldFloor) : null;
+        } else if (keepFloorsOrMap && typeof keepFloorsOrMap === 'object') {
+            resolveNextFloor = (oldFloor) => (
+                Object.hasOwn(keepFloorsOrMap, String(oldFloor)) ? keepFloorsOrMap[String(oldFloor)] : null
+            );
+        } else {
+            return { changed: false, kept: this.floorSummaries.size, removed: 0, shifted: 0 };
+        }
+
+        const next = new Map();
+        let kept = 0;
+        let removed = 0;
+        let shifted = 0;
+        for (const [oldFloor, rec] of [...this.floorSummaries.entries()].sort((a, b) => a[0] - b[0])) {
+            const mapped = resolveNextFloor(oldFloor, rec);
+            const newFloor = mapped === null || mapped === undefined ? -1 : Number(mapped);
+            if (!Number.isInteger(newFloor) || newFloor < 0) {
+                removed++;
+                continue;
+            }
+            const cloned = graphSnapshot.cloneFloorSummaryRecord(rec);
+            if (newFloor !== oldFloor) {
+                cloned.floor = newFloor;
+                cloned.codeIndex = graphSnapshot.formatFloorSummaryCodeIndex(newFloor);
+                shifted++;
+            } else if (!cloned.codeIndex) {
+                cloned.codeIndex = graphSnapshot.formatFloorSummaryCodeIndex(newFloor);
+            }
+            next.set(newFloor, cloned);
+            kept++;
+        }
+        const changed = removed > 0 || shifted > 0 || next.size !== this.floorSummaries.size;
+        if (changed) {
+            this.floorSummaries = next;
+            this.graphVersion++;
+            this._episodeCache?.clear?.();
+        }
+        return { changed, kept, removed, shifted };
+    }
+
     sanitizeChatHistoryForNpc(...args) { return sceneVisibility.sanitizeChatHistoryForNpc(this, ...args); }
 
     // Rollback, selection of a swipe, deletion, truncation and dependent evidence.

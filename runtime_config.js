@@ -13,6 +13,16 @@ export const BUILD_PROMPT_TAG = 'epistemic_graph_rag_build';
 export const PERSPECTIVE_TAG = 'epistemic_graph_perspective';
 export const ASSISTANT_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
 
+export const DEFAULT_NATIVE_CHRONICLE_SETTINGS = Object.freeze({
+    enabled: true,
+    writeMode: 'combined', // 'combined' | 'relay'
+    keepRecentRawFloors: 5, // 2..50: number of recent raw prose floors kept when older floors have valid chronicles
+    recallMaxCount: 6,      // 1..20: max recalled historical floor chronicles
+    recallMaxChars: 16000,  // 1500..40000: independent char budget for recalled chronicles
+    targetMinChars: 500,    // 200..1500: target detail length for normal narrative floors
+    autoRetryMissing: true  // auto retry missing chronicle without re-running graph extraction
+});
+
 const defaultSettings = {
     enabled: true,
     speakerMode: 'follow',
@@ -66,7 +76,8 @@ const defaultSettings = {
     vectorApi: { mode: 'disabled' },
     rerankApi: { mode: 'rerank-api', baseUrl: '', model: '' },
     providerProfiles: [],
-    customPrompts: {}
+    customPrompts: {},
+    nativeChronicle: { ...DEFAULT_NATIVE_CHRONICLE_SETTINGS }
 };
 // Only in-memory tickets hold routing identity. Never persist provider URLs or credentials.
 export function analysisRoute(s=getSettings()) {
@@ -161,7 +172,42 @@ export function normalizeRerankMinScore(value) {
 
 export function normalizeRecentWindowSize(value) {
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.min(64, Math.max(4, Math.round(n))) : 16;
+    return Number.isFinite(n) && n > 0 ? Math.min(64, Math.max(2, Math.round(n))) : 16;
+}
+
+function normalizeChronicleBool(value, fallback = true) {
+    if (typeof value === 'boolean') return value;
+    if (value === null || value === undefined || value === '') return fallback;
+    if (value === 0 || value === '0') return false;
+    if (value === 1 || value === '1') return true;
+    if (typeof value === 'string') {
+        const lower = value.trim().toLowerCase();
+        if (lower === 'false') return false;
+        if (lower === 'true') return true;
+    }
+    return fallback;
+}
+
+function normalizeChronicleInt(value, min, max, fallback) {
+    if (value === '' || value === null || value === undefined || typeof value === 'boolean') return fallback;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+export function normalizeNativeChronicleSettings(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ...DEFAULT_NATIVE_CHRONICLE_SETTINGS };
+    }
+    return {
+        enabled: normalizeChronicleBool(raw.enabled, DEFAULT_NATIVE_CHRONICLE_SETTINGS.enabled),
+        writeMode: ['combined', 'relay'].includes(raw.writeMode) ? raw.writeMode : DEFAULT_NATIVE_CHRONICLE_SETTINGS.writeMode,
+        keepRecentRawFloors: normalizeChronicleInt(raw.keepRecentRawFloors, 2, 50, DEFAULT_NATIVE_CHRONICLE_SETTINGS.keepRecentRawFloors),
+        recallMaxCount: normalizeChronicleInt(raw.recallMaxCount, 1, 20, DEFAULT_NATIVE_CHRONICLE_SETTINGS.recallMaxCount),
+        recallMaxChars: normalizeChronicleInt(raw.recallMaxChars, 1500, 40000, DEFAULT_NATIVE_CHRONICLE_SETTINGS.recallMaxChars),
+        targetMinChars: normalizeChronicleInt(raw.targetMinChars, 200, 1500, DEFAULT_NATIVE_CHRONICLE_SETTINGS.targetMinChars),
+        autoRetryMissing: normalizeChronicleBool(raw.autoRetryMissing, DEFAULT_NATIVE_CHRONICLE_SETTINGS.autoRetryMissing)
+    };
 }
 
 export function normalizeMaxPromptChars(value) {
@@ -229,6 +275,7 @@ export function getSettings() {
     settings.backfillBatchTokens = normalizeBackfillBatchTokens(settings.backfillBatchTokens);
     settings.vectorTimeoutMs = normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
     settings.customPrompts = normalizeCustomPrompts(settings.customPrompts);
+    settings.nativeChronicle = normalizeNativeChronicleSettings(settings.nativeChronicle);
     return settings;
 }
 

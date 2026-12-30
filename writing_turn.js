@@ -29,6 +29,78 @@ import { applyGhostHideToFloors, computeSteppedHideTargets } from './ghost_hide.
 import { setDomMessageGhost } from './ghost_tasks.js';
 import { recallWindow, dedupSceneRunnerUps } from './recall_pipeline.js';
 import { refreshMemoryPanel } from './memory_panel.js';
+import { selectFloorChroniclesForRecall } from './floor_chronicles.js';
+
+function _wtNativeChronicleState(graph, s) {
+    const nc = s?.nativeChronicle;
+    const enabled = Boolean(nc && nc.enabled !== false);
+    const hasChronicles = Boolean(graph?.floorSummaries instanceof Map && graph.floorSummaries.size > 0);
+    const active = enabled && hasChronicles;
+    const keepRecentRaw = Math.min(50, Math.max(2, Math.trunc(Number(nc?.keepRecentRawFloors)) || 5));
+    const recallMaxCount = Math.min(20, Math.max(1, Math.trunc(Number(nc?.recallMaxCount)) || 6));
+    const recallMaxChars = Math.min(40000, Math.max(1500, Math.trunc(Number(nc?.recallMaxChars)) || 16000));
+    return { active, enabled, hasChronicles, keepRecentRaw, recallMaxCount, recallMaxChars };
+}
+
+function _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, keepRecentRaw) {
+    const trimmable = new Set();
+    if (!Array.isArray(chat) || !chat.length || typeof graph?.hasValidFloorSummary !== 'function') return trimmable;
+    const visibleIndices = [];
+    for (let i = 0; i < chat.length; i++) {
+        const row = chat[i];
+        const fl = precomputedFloors[i];
+        if (!row || row.is_system || (Number.isInteger(fl) && rawChat?.[fl]?.is_system)) continue;
+        visibleIndices.push(i);
+    }
+    const olderCount = Math.max(0, visibleIndices.length - keepRecentRaw);
+    for (let k = 0; k < olderCount; k++) {
+        const idx = visibleIndices[k];
+        const fl = precomputedFloors[idx];
+        if (!Number.isInteger(fl) || fl < 0) continue;
+        // Pass 1 (fail-closed): trim older floors that directly have a verified valid chronicle.
+        if (graph.hasValidFloorSummary(fl, rawChat?.[fl] ?? chat[idx])) {
+            trimmable.add(fl);
+        }
+    }
+    // Pass 2: in alternating SillyTavern chats, chronicles live on assistant floors and embed the
+    // preceding user input. Trim an older user floor when its immediately following assistant floor
+    // (fl + 1) is already in trimmable, preserving fail-closed if fl has an explicit stale summary
+    // or a mismatched coveredFloors stamp.
+    for (let k = 0; k < olderCount; k++) {
+        const idx = visibleIndices[k];
+        const fl = precomputedFloors[idx];
+        if (!Number.isInteger(fl) || fl < 0 || trimmable.has(fl)) continue;
+        const row = rawChat?.[fl] ?? chat[idx];
+        if (!row?.is_user) continue;
+        if (graph.floorSummaries?.has?.(fl)) continue;
+        const nextRow = rawChat?.[fl + 1] ?? (precomputedFloors[idx + 1] === fl + 1 ? chat[idx + 1] : null);
+        if (!nextRow || nextRow.is_user || nextRow.is_system) continue;
+        if (!trimmable.has(fl + 1)) continue;
+        if (graph.coveredFloors?.has?.(fl) && graph.coveredFloors.get(fl) !== floorStamp(row)) continue;
+        trimmable.add(fl);
+    }
+    return trimmable;
+}
+
+function _wtBuildFactScoreByFloor(graph, groups = []) {
+    const map = new Map();
+    for (const group of groups) {
+        if (!Array.isArray(group)) continue;
+        for (const item of group) {
+            if (!item || typeof item !== 'object') continue;
+            const fact = item.factId ? graph?.facts?.get?.(item.factId) : null;
+            const fl = Number.isInteger(fact?.messageId)
+                ? fact.messageId
+                : (Number.isInteger(item.messageId) ? item.messageId : null);
+            if (fl === null || fl < 0) continue;
+            const score = Number(item.score);
+            if (!Number.isFinite(score) || score <= 0) continue;
+            const clamped = Math.min(1, score);
+            if (clamped > (map.get(fl) || 0)) map.set(fl, clamped);
+        }
+    }
+    return map;
+}
 
 function _wtApplySceneProjectionAndMasking({
     chat, rawChat, precomputedFloors, graph, context, s, type, historyType, replacing, targetFloor,
@@ -67,7 +139,7 @@ function _wtApplySceneProjectionAndMasking({
     // K7: 协调模式下采用三红历史窗口楼层数作为遮蔽/缓存参考边界
     const effectiveWindow = (coordinated && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
         ? taPresence.historyFloors
-        : Math.max(4, Number(s.recentWindowSize) || 16);
+        : Math.max(2, Number(s.recentWindowSize) || 16);
     const recentWindow = effectiveWindow;
     const rawCutoff = Math.max(0, totalMessages - recentWindow);
     // In a joint session use only the preset's actual raw floor IDs. The older
@@ -306,7 +378,8 @@ function _wtInjectMemoryAndTrimHistory({
     injectedFactsByNpc, emittedHistoricalIds, emittedReminders, focusLines, presetCalendar,
     compactRules, visibleFullFloors, hiddenFloorCeiling, queryText, usedPresentNpcs,
     currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors,
-    startChatId, sceneAudience, outReunionAnchors, outGuardCalibration
+    startChatId, sceneAudience, outReunionAnchors, outGuardCalibration,
+    recalledChronicles = null, chronicleMeta = null, nativeChronicleActive = false, chronicleTrimmableFloors = null
 }) {
     let injectedMemoryText = '';
     if (skipOpeningRecall) {
@@ -329,6 +402,8 @@ function _wtInjectMemoryAndTrimHistory({
             outCommitmentReminders: emittedReminders,
             outReunionAnchors,
             outFocusLines: focusLines,
+            outMeta: chronicleMeta,
+            recalledChronicles,
             presetCalendar,
             compactRules,
             customPrompts: s.customPrompts,
@@ -347,7 +422,7 @@ function _wtInjectMemoryAndTrimHistory({
         }
         injectedMemoryText = resolveHostExtensionPrompt(stripPrivatePanels(prompt), context);
         if (s.debugLog) {
-            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + injectedMemoryText);
+            console.log(MODULE, `注入 | 角色=${resolvedNpc} | 召回=${activeFacts.length} | 实际注入=${emittedFacts.length} | 纪要=${chronicleMeta?.chronicleCount || 0} | 楼层=${totalMessages} | 裁剪=${cutoff}\n` + injectedMemoryText);
         }
     }
     if (!skipOpeningRecall && s.consistencyGuard !== false) {
@@ -387,7 +462,8 @@ function _wtInjectMemoryAndTrimHistory({
         }
     }
 
-    if (!coordinated && (!taPresence.detected || s.transamWindowOwner === 'haro') &&
+    // Native Per-Floor Chronicles NEVER mutate msg.is_system; chat rows stay 100% visible in SillyTavern.
+    if (!nativeChronicleActive && !coordinated && (!taPresence.detected || s.transamWindowOwner === 'haro') &&
         s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === storeState.activeGraphChatId) {
         const hideSource = replacing && tailIsAssistant ? rawChat.slice(0, targetFloor) : rawChat;
         const targets = computeSteppedHideTargets(hideSource, graph, {
@@ -401,10 +477,14 @@ function _wtInjectMemoryAndTrimHistory({
         }
     }
 
-    // #3: 必须先按原始 precomputedFloors 完成已覆盖旧楼裁剪，再合并连续不在场占位，防止下标错位误删未覆盖楼层
-    if (cutoff > 0 && !coordinated) {
-        for (let i = Math.min(cutoff, chat.length) - 1; i >= 0; i--) {
-            if (graph.isCoveredFloor(precomputedFloors[i], chat[i], rawChat)) {
+    // #3: 必须先按原始 precomputedFloors 完成已覆盖旧楼裁剪（含原生纪要非隐藏出站裁剪），再合并连续不在场占位，防止下标错位误删未覆盖楼层
+    if (!coordinated && (cutoff > 0 || (chronicleTrimmableFloors && chronicleTrimmableFloors.size > 0))) {
+        const legacyLimit = Math.min(Math.max(0, cutoff), chat.length);
+        for (let i = chat.length - 1; i >= 0; i--) {
+            const fl = precomputedFloors[i];
+            const trimByChronicle = Boolean(chronicleTrimmableFloors?.has(fl));
+            const trimByLegacy = i < legacyLimit && graph.isCoveredFloor(fl, chat[i], rawChat);
+            if (trimByChronicle || trimByLegacy) {
                 chat.splice(i, 1);
             }
         }
@@ -434,7 +514,7 @@ function _wtRecordTurnReceipt({
     targetFloor, retrievalMsgId, beforeFloorStamp, usedPresentNpcs, queryText, turnText,
     skipOpeningRecall, recallElapsedMs, sceneRecallDetails, sceneMergedItems, injectedFactsByNpc,
     activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders,
-    reunionAnchors = [], guardCalibration = null
+    reunionAnchors = [], guardCalibration = null, chronicleMeta = null
 }) {
     const postMaskChars = chat.reduce((sum, m) => sum + (typeof m?.mes === 'string' ? m.mes.length : 0), 0);
     const maskedSavedChars = Math.max(0, preMaskChars - postMaskChars);
@@ -463,6 +543,12 @@ function _wtRecordTurnReceipt({
         triggerType: type, focusLines, maxPromptChars,
         memoryTokens: estimateTokens(injectedMemoryText),
         buildRulesTokens: estimateTokens(injectedBuildText),
+        ...(chronicleMeta?.chronicleCount > 0 ? {
+            chronicleCount: chronicleMeta.chronicleCount,
+            chronicleChars: chronicleMeta.chronicleChars,
+            chronicleFloors: chronicleMeta.chronicleFloors,
+            chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0
+        } : {}),
         updatedAt: Date.now()
     };
     let recordedRecallLogId = '';
@@ -562,7 +648,13 @@ function _wtRecordTurnReceipt({
             items: logItems,
             runnerUpCandidates,
             ...(reunionAnchors?.length ? { reunionAnchors } : {}),
-            ...(guardCalibration?.text ? { guardCalibration } : {})
+            ...(guardCalibration?.text ? { guardCalibration } : {}),
+            ...(chronicleMeta?.chronicleCount > 0 ? {
+                chronicleCount: chronicleMeta.chronicleCount,
+                chronicleChars: chronicleMeta.chronicleChars,
+                chronicleFloors: chronicleMeta.chronicleFloors,
+                chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0
+            } : {})
         });
         recordedRecallLogId = logged?.id || '';
         promptState.lastInterceptorSnapshot.recallLogId = recordedRecallLogId;
@@ -773,17 +865,36 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const coordinatedPre = transamWindowCoordinated(context, s);
     const preWindow = (coordinatedPre && Number.isInteger(taPresence.historyFloors) && taPresence.historyFloors > 0)
         ? taPresence.historyFloors
-        : Math.max(4, Number(s.recentWindowSize) || 16);
+        : Math.max(2, Number(s.recentWindowSize) || 16);
     const preRawCutoff = Math.max(0, totalMessages - preWindow);
     const preCutoff = s.steppedWindow ? Math.floor(preRawCutoff / 6) * 6 : preRawCutoff;
     const preFirstNarrative = recentNarrativeStart(taPresence, rawChat, historyType, s);
     const effectivePreCutoff = preFirstNarrative !== null
         ? (() => { const idx = precomputedFloors.findIndex(fl => Number.isInteger(fl) && fl >= preFirstNarrative); return idx < 0 ? totalMessages : idx; })()
         : preCutoff;
-    const hiddenFloorCeiling = effectivePreCutoff > 0 && Number.isInteger(precomputedFloors[effectivePreCutoff - 1])
+    let hiddenFloorCeiling = effectivePreCutoff > 0 && Number.isInteger(precomputedFloors[effectivePreCutoff - 1])
         ? precomputedFloors[effectivePreCutoff - 1]
         : null;
     const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, effectivePreCutoff, resolvedNpc, isSceneMode, s, graph, preFirstNarrative);
+
+    const ncState = _wtNativeChronicleState(graph, s);
+    const chronicleTrimmableFloors = (ncState.active && !coordinatedPre)
+        ? _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, ncState.keepRecentRaw)
+        : new Set();
+    if (chronicleTrimmableFloors.size > 0) {
+        let maxTrimmed = hiddenFloorCeiling ?? -Infinity;
+        for (const fl of chronicleTrimmableFloors) {
+            visibleFullFloors.delete(fl);
+            if (fl > maxTrimmed) maxTrimmed = fl;
+        }
+        if (Number.isFinite(maxTrimmed)) hiddenFloorCeiling = maxTrimmed;
+    }
+    const chronicleCutoff = Number.isInteger(targetFloor)
+        ? targetFloor
+        : (Number.isFinite(retrievalMsgId) ? retrievalMsgId + 1 : Infinity);
+    let recalledChronicles = null;
+    const chronicleMeta = {};
+
     const hasNarratorFacts = graph.hasEnabledNarration();
     let recallElapsedMs = 0;
     const viewVersion = graph.graphVersion;
@@ -826,7 +937,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     sceneFocusNpcs = scenePick.focusNpcs;
                     usedPresentNpcs = observedPresent;
                 }
-                if (sceneNpcs.length || hasNarratorFacts) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
+                if (sceneNpcs.length || hasNarratorFacts || ncState.active) scenePrompt = await graph.buildSceneEpistemicPrompt(sceneNpcs, retrievalMsgId, queryText, {
                     turnText, readVoiceSource,
                     querySegments, queryRows,
                     rerankCandidates: llmRerankCb,
@@ -843,6 +954,14 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     outFocusLines: focusLines,
                     outRecallDetails: sceneRecallDetails,
                     outSceneMerged: sceneMergedItems,
+                    outMeta: chronicleMeta,
+                    chronicleRecall: ncState.active ? {
+                        enabled: true,
+                        querySegments,
+                        cutoff: chronicleCutoff,
+                        maxCount: ncState.recallMaxCount,
+                        maxChars: ncState.recallMaxChars
+                    } : null,
                     presetCalendar,
                     compactRules,
                     customPrompts: s.customPrompts,
@@ -871,6 +990,21 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 activeFacts = res.activeFacts;
                 coreFacts = Array.isArray(res.coreFacts) ? res.coreFacts : [];
                 historicalFacts = res.historicalFacts;
+                if (ncState.active) {
+                    const factScoreByFloor = _wtBuildFactScoreByFloor(graph, [activeFacts, coreFacts, historicalFacts]);
+                    recalledChronicles = selectFloorChroniclesForRecall(graph, {
+                        queryText,
+                        querySegments,
+                        activeId: resolvedNpc,
+                        sceneAudience: null,
+                        isSceneMode: false,
+                        visibleFullFloors,
+                        cutoff: chronicleCutoff,
+                        factScoreByFloor,
+                        maxCount: ncState.recallMaxCount,
+                        maxChars: ncState.recallMaxChars
+                    });
+                }
             }
             enterGenerationPhase(trace, 'compose');
             recallElapsedMs = Math.max(0, trace.since - recallStartMs);
@@ -909,6 +1043,9 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         chat, rawChat, precomputedFloors, graph, context, s, type, historyType, replacing, targetFloor,
         tailIsAssistant, totalMessages, isSceneMode, resolvedNpc, sceneNpcs, usedPresentNpcs, taPresence, firstNarrative
     });
+    if (!coordinated && chronicleTrimmableFloors.size > 0 && windowFloors instanceof Set) {
+        for (const fl of chronicleTrimmableFloors) windowFloors.delete(fl);
+    }
 
     const { injectedBuildText, buildRows, promiseFacts } = _wtComposeBuildRulesAndConsolidation({
         graph, context, s, type, replacing, targetFloor, retrievalMsgId, rawChat, activeNpc, resolvedNpc,
@@ -923,8 +1060,12 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         injectedFactsByNpc, emittedHistoricalIds, emittedReminders, focusLines, presetCalendar,
         compactRules, visibleFullFloors, hiddenFloorCeiling, queryText, usedPresentNpcs,
         currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors,
-        startChatId, sceneAudience, outReunionAnchors: reunionAnchors, outGuardCalibration: guardCalibration
+        startChatId, sceneAudience, outReunionAnchors: reunionAnchors, outGuardCalibration: guardCalibration,
+        recalledChronicles, chronicleMeta, nativeChronicleActive: ncState.active, chronicleTrimmableFloors
     });
+    if (singleMeta && chronicleMeta.chronicleCount > 0) {
+        Object.assign(singleMeta, chronicleMeta);
+    }
 
     _wtRecordTurnReceipt({
         startChatId, trace, graph, rawChat, chat, expectedPersona, resolvedNpc, myEpoch, isSceneMode,
@@ -934,6 +1075,6 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         targetFloor, retrievalMsgId, beforeFloorStamp, usedPresentNpcs, queryText, turnText,
         skipOpeningRecall, recallElapsedMs, sceneRecallDetails, sceneMergedItems, injectedFactsByNpc,
         activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders,
-        reunionAnchors, guardCalibration
+        reunionAnchors, guardCalibration, chronicleMeta
     });
 }

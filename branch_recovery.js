@@ -13,6 +13,24 @@ import { receiptSnapshot } from './recall_counts.js';
 import { appendCommitment, normalizeCommitment, rebaseCommitment, snapshotCommitments } from './commitment_history.js';
 import { reconcileConsolidatedEpisodes, unconsolidateEpisodesTouching } from './episode_consolidation.js';
 
+function formatSummaryCode(floor) {
+    return 'H' + String(Math.max(0, Number.isInteger(floor) ? floor : 0)).padStart(4, '0');
+}
+
+function cloneSummary(rec) {
+    if (!rec || typeof rec !== 'object') return null;
+    return {
+        ...rec,
+        segments: Array.isArray(rec.segments)
+            ? rec.segments.map(seg => ({
+                ...seg,
+                participants: Array.isArray(seg?.participants) ? [...seg.participants] : [],
+                factIds: Array.isArray(seg?.factIds) ? [...seg.factIds] : []
+            }))
+            : []
+    };
+}
+
 
 /**
  * D5 / #10：三红某大总结批次因删楼失效后，保留已转换记忆记录供面板审计并标记 sourceDeleted（停用召回/注入），
@@ -74,7 +92,19 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
         }
     }
     let releasedCoverage = 0;
+    let invalidatedSummaries = 0;
     for (const f of restoredSet) {
+        if (graph.floorSummaries instanceof Map && graph.floorSummaries.has(f)) {
+            const rec = graph.floorSummaries.get(f);
+            if (rec && !rec.manualEdited && (currentStamp !== null || currentSwipe != null)) {
+                const stampMismatch = currentStamp !== null && rec.sourceStamp !== currentStamp;
+                const swipeMismatch = currentSwipe != null && Number.isInteger(rec.swipeId) && rec.swipeId !== Number(currentSwipe);
+                if (stampMismatch || swipeMismatch) {
+                    graph.floorSummaries.delete(f);
+                    invalidatedSummaries++;
+                }
+            }
+        }
         if (currentStamp !== null && graph.coveredFloors.get(f) === currentStamp) {
             // An equal-text swipe invalidates its old receipt, but must not
             // remove independent coverage from the newly selected candidate.
@@ -84,11 +114,11 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
         if (graph.coveredFloors.delete(f)) releasedCoverage++;
         graph.invalidateChaptersAtFloor(f);
     }
-    if (markedEvents > 0 || releasedCoverage > 0) {
+    if (markedEvents > 0 || releasedCoverage > 0 || invalidatedSummaries > 0) {
         graph.graphVersion++;
         graph._episodeCache?.clear?.();
     }
-    return { markedEvents, releasedCoverage };
+    return { markedEvents, releasedCoverage, ...(invalidatedSummaries ? { invalidatedSummaries } : {}) };
 }
 
 export function rebuildDerivedIndexes(graph) {
@@ -152,7 +182,7 @@ function pruneAddressCandidates(graph, mapFloor) {
     }
 }
 
-export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false, pruneRelationFacts = false } = {}) {
+export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false, pruneRelationFacts = false, keepManualFloorSummary = true } = {}) {
     unconsolidateEpisodesTouching(graph, { floorIndex });
     const touchedNpcs = new Set();
     const removedEventIds = new Set();
@@ -214,6 +244,12 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
     }
     graph.messagePresence.delete(floorIndex);
     graph.coveredFloors.delete(floorIndex);
+    if (graph.floorSummaries instanceof Map && graph.floorSummaries.has(floorIndex)) {
+        const existingSummary = graph.floorSummaries.get(floorIndex);
+        if (!keepManualFloorSummary || existingSummary?.manualEdited !== true) {
+            graph.floorSummaries.delete(floorIndex);
+        }
+    }
     for (const pIdx of pairedFloorsToClear) {
         graph.coveredFloors.delete(pIdx);
     }
@@ -320,6 +356,9 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     const snapPresence = graph.messagePresence.has(floorIndex) ? new Set(graph.messagePresence.get(floorIndex)) : null;
     if (snapPresence) for (const nid of snapPresence) snapNpcIds.add(nid);
     const snapCovered = graph.coveredFloors.has(floorIndex) ? graph.coveredFloors.get(floorIndex) : undefined;
+    const snapFloorSummary = graph.floorSummaries instanceof Map && graph.floorSummaries.has(floorIndex)
+        ? cloneSummary(graph.floorSummaries.get(floorIndex))
+        : null;
     const receipts = [...graph.verifiedRecalls.values()].filter(row => row.floor === floorIndex);
     const snapRecallLog = graph.recallLog.has(floorIndex)
         ? Array.from(graph.recallLog.get(floorIndex).entries()).map(([nid, set]) => [nid, Array.from(set)])
@@ -411,6 +450,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         ...(snapBeliefs.length && { beliefObservations: copyBeliefs(snapBeliefs) }),
         covered: snapCovered,
         ...(snapCoveredPairs.length ? { coveredPairs: snapCoveredPairs } : {}),
+        ...(snapFloorSummary ? { floorSummary: snapFloorSummary } : {}),
         ...feedbackSnapshot([...graph.judgeFeedback],floorIndex),
         ...receiptSnapshot({verifiedRecalls:receipts,recallStamp:previousStamp},floorIndex),
         ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
@@ -484,6 +524,16 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
             if (Number.isInteger(pIdx)) {
                 graph.coveredFloors.set(pIdx, pStamp);
             }
+        }
+    }
+    if (targetSnap.floorSummary && graph.floorSummaries instanceof Map) {
+        const curSummary = graph.floorSummaries.get(floorIndex);
+        if (!curSummary?.manualEdited || targetSnap.floorSummary.manualEdited) {
+            graph.floorSummaries.set(floorIndex, cloneSummary({
+                ...targetSnap.floorSummary,
+                floor: floorIndex,
+                codeIndex: formatSummaryCode(floorIndex)
+            }));
         }
     }
     if (Array.isArray(targetSnap.recallLog) && targetSnap.recallLog.length) {
@@ -582,7 +632,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     // even when no TRANS-AM invalidation event follows the splice.
     graph.markTransamBatchInvalidated('', [deletedIndex]);
     const preRollbackFactIds = new Set(graph.facts.keys());
-    graph.rollbackFloor(deletedIndex, { pruneRelationFacts: true });
+    graph.rollbackFloor(deletedIndex, { pruneRelationFacts: true, keepManualFloorSummary: false });
     const deletedFactIds = new Set();
     for (const fId of preRollbackFactIds) {
         if (!graph.facts.has(fId)) deletedFactIds.add(fId);
@@ -685,6 +735,20 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     graph._personaCache = null;
     graph.messagePresence = shiftMapKeys(graph.messagePresence);
     graph.coveredFloors = shiftMapKeys(graph.coveredFloors);
+    if (graph.floorSummaries instanceof Map && graph.floorSummaries.size) {
+        const nextSummaries = new Map();
+        for (const [k, rec] of graph.floorSummaries) {
+            if (k === deletedIndex || !rec) continue;
+            const nextFloor = k > deletedIndex ? k - 1 : k;
+            const cloned = cloneSummary(rec);
+            if (nextFloor !== k) {
+                cloned.floor = nextFloor;
+                cloned.codeIndex = formatSummaryCode(nextFloor);
+            }
+            nextSummaries.set(nextFloor, cloned);
+        }
+        graph.floorSummaries = nextSummaries;
+    }
     graph.recallLog = shiftMapKeys(graph.recallLog);
     removeFeedback(graph,r=>r.floor===deletedIndex);
     for (const r of graph.judgeFeedback.values()) if (r.floor>deletedIndex) r.floor--;
@@ -712,6 +776,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
     const shiftIdx = (idx) => (typeof idx === 'number' && idx > deletedIndex ? idx - 1 : idx);
     const rebaseSwipeSnap = (snap) => {
         if (!snap || typeof snap !== 'object') return snap;
+        const { floorSummary: rawFloorSummary, ...snapRest } = snap;
         const nextEvents = (Array.isArray(snap.events) ? snap.events : []).map(([evId, ev]) => {
             const nextEv = { ...ev };
             if (typeof nextEv.messageId === 'number') nextEv.messageId = shiftIdx(nextEv.messageId);
@@ -757,6 +822,18 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
                 .filter(([pIdx]) => pIdx !== deletedIndex)
                 .map(([pIdx, pStamp]) => [shiftIdx(pIdx), pStamp])
             : undefined;
+        const nextFloorSummary = rawFloorSummary && typeof rawFloorSummary === 'object'
+            ? (() => {
+                const oldFl = Number(rawFloorSummary.floor);
+                if (oldFl === deletedIndex) return undefined;
+                const cloned = cloneSummary(rawFloorSummary);
+                if (Number.isInteger(oldFl) && oldFl > deletedIndex) {
+                    cloned.floor = oldFl - 1;
+                    cloned.codeIndex = formatSummaryCode(oldFl - 1);
+                }
+                return cloned;
+            })()
+            : undefined;
         const nextProfileOps = Array.isArray(snap.profileOps)
             ? snap.profileOps.map(([nid, op]) => [nid, { ...op, floor: shiftIdx(op.floor) }])
             : undefined;
@@ -780,13 +857,14 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
         const nextCommitmentsResolved = snap.commitmentsResolved?.map(r=>({...r,floor:shiftIdx(r.floor),
             ...(r.version && {version:{...r.version,floor:shiftIdx(r.version.floor)}})}));
         return {
-            ...snap,
+            ...snapRest,
             events: nextEvents,
             facts: nextFacts,
             edges: nextEdges,
             ...(snap.rumors && { rumors: snap.rumors.map(([npc, id, rumor]) =>
                 [npc, id, { ...rumor, learnedAtMsg: shiftIdx(rumor.learnedAtMsg) }]) }),
             ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
+            ...(nextFloorSummary ? { floorSummary: nextFloorSummary } : {}),
             ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
             ...(nextNpcMetaOps ? { npcMetaOps: nextNpcMetaOps } : {}),
             ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
@@ -902,6 +980,11 @@ export function truncateFromFloor(graph, minFloor) {
     }
     for (const k of [...graph.coveredFloors.keys()]) {
         if (k >= minFloor || pairedFloorsToClear.has(k)) graph.coveredFloors.delete(k);
+    }
+    if (graph.floorSummaries instanceof Map) {
+        for (const k of [...graph.floorSummaries.keys()]) {
+            if (k >= minFloor) graph.floorSummaries.delete(k);
+        }
     }
     for (const [floor, branches] of graph.swipeBranches) {
         if (floor >= minFloor) {

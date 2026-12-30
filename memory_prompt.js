@@ -16,6 +16,98 @@ import { computeReunionAnchor } from './reunion_anchor.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { relationPolarityLabel } from './relation_history.js';
 import { computeAddressUsage, formatAddressWithVariants } from './address_usage.js';
+import { formatChronicleInjectionBlock, selectFloorChroniclesForRecall } from './floor_chronicles.js';
+
+export function buildFactScoreByFloor(graph, factGroups = []) {
+    const scoreByFloor = new Map();
+    if (!Array.isArray(factGroups)) return scoreByFloor;
+    for (const group of factGroups) {
+        if (!group) continue;
+        for (const raw of group) {
+            if (!raw || typeof raw !== 'object') continue;
+            const item = raw.sample || raw.item || raw;
+            const factId = item.factId || raw.factId || '';
+            const fact = raw.fact || (factId ? graph?.facts?.get?.(factId) : null);
+            const floor = Number.isInteger(fact?.messageId)
+                ? fact.messageId
+                : (Number.isInteger(item.messageId) ? item.messageId : null);
+            if (floor === null || floor < 0) continue;
+            const rawScore = Number(raw.score ?? item.score);
+            if (!Number.isFinite(rawScore) || rawScore <= 0) continue;
+            const score = Math.min(1, rawScore);
+            const prev = scoreByFloor.get(floor) || 0;
+            if (score > prev) scoreByFloor.set(floor, score);
+        }
+    }
+    return scoreByFloor;
+}
+
+function collectActiveCommitmentFactIds(graph, extraCommitments = []) {
+    const ids = new Set();
+    if (graph?.commitments instanceof Map) {
+        for (const c of graph.commitments.values()) {
+            if (!c || !c.factId) continue;
+            if (['fulfilled', 'cancelled', 'breached'].includes(c.status)) continue;
+            ids.add(c.factId);
+        }
+    }
+    for (const hit of Array.isArray(extraCommitments) ? extraCommitments : []) {
+        const fid = hit?.commitment?.factId || hit?.factId;
+        if (fid) ids.add(fid);
+    }
+    return ids;
+}
+
+function prepareChronicleDedupContext(graph, recalledChronicles, extraCommitments = []) {
+    const selected = Array.isArray(recalledChronicles?.selected) ? recalledChronicles.selected : [];
+    if (!selected.length) return null;
+    const expandedFloors = recalledChronicles.expandedFloors instanceof Set
+        ? recalledChronicles.expandedFloors
+        : new Set(selected.map(it => it?.floor).filter(fl => Number.isInteger(fl) && fl >= 0));
+    if (!expandedFloors.size) return null;
+    const coveredFactIds = recalledChronicles.coveredFactIds instanceof Set
+        ? recalledChronicles.coveredFactIds
+        : new Set(selected.flatMap(it => Array.isArray(it?.factIdsCovered) ? it.factIdsCovered : []));
+    const publicChronicleFloors = new Set();
+    for (const it of selected) {
+        if (!Number.isInteger(it?.floor)) continue;
+        const segs = Array.isArray(it.visibleSegments) ? it.visibleSegments : null;
+        if (!segs || segs.some(s => s?.visibility !== 'private')) {
+            publicChronicleFloors.add(it.floor);
+        }
+    }
+    const commitmentFactIds = collectActiveCommitmentFactIds(graph, extraCommitments);
+    return { selected, expandedFloors, coveredFactIds, publicChronicleFloors, commitmentFactIds };
+}
+
+function shouldSuppressExpandedFloorFact(item, fact, edge, dedupCtx, { isCore = false } = {}) {
+    if (!dedupCtx) return false;
+    const floor = Number.isInteger(fact?.messageId)
+        ? fact.messageId
+        : (Number.isInteger(item?.messageId) ? item.messageId : null);
+    if (floor === null || !dedupCtx.expandedFloors.has(floor)) return false;
+
+    // Always preserve core facts, explicit multi-hop focus paths, secrets/sensitive details,
+    // distorted/rumor/inferred beliefs, and commitment-linked facts.
+    if (isCore || item?.isCore || fact?.importance === 'milestone') return false;
+    if (item?.scoreBreakdown?.focusedPath) return false;
+    if (fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length || fact?.inferenceTarget) return false;
+    if (edge?.distortedContent || item?.conflictRumor || edge?.conflictRumor) return false;
+    if (item?.sourceType === 'RUMOR_FALSE' || item?.sourceType === 'INFERRED') return false;
+
+    const factId = fact?.id || item?.factId || '';
+    if (factId && dedupCtx.commitmentFactIds.has(factId)) return false;
+
+    return dedupCtx.publicChronicleFloors.has(floor) || (Boolean(factId) && dedupCtx.coveredFactIds.has(factId));
+}
+
+function writeChronicleTelemetry(outMeta, selected, chronicleBlock, dedupedCount) {
+    if (!outMeta || typeof outMeta !== 'object') return;
+    outMeta.chronicleCount = selected.length;
+    outMeta.chronicleChars = chronicleBlock.length;
+    outMeta.chronicleFloors = selected.map(it => it.floor);
+    outMeta.chronicleExpandedDedupedFacts = dedupedCount;
+}
 
 function formatRelationBrief(graph, r) {
     const kind = typeof r?.kind === 'string' ? r.kind.trim() : '';
@@ -280,7 +372,7 @@ export function _liveRecall(graph, npc, item, floor) {
 /**
  * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
  */
-export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, outReunionAnchors = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
+export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, outReunionAnchors = null, outMeta = null, recalledChronicles = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (graph.archivedNpcs.has(resolvedNpc)) return '';
@@ -311,7 +403,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     }
     const coreIdSet = new Set(coreById.keys());
     const sortedCore = [...coreById.values()].map(enrichForSort).sort(compareFactsChronologically);
-    const sortedActive = activeFacts.filter(item => !coreIdSet.has(item?.factId) && isLiveItem(item)).map(enrichForSort).sort(compareFactsChronologically);
+    const rawSortedActive = activeFacts.filter(item => !coreIdSet.has(item?.factId) && isLiveItem(item)).map(enrichForSort).sort(compareFactsChronologically);
     const sortedHist = historicalFacts.filter(isLiveItem).map(enrichForSort).sort(compareFactsChronologically);
 
     const formatSource = (f) => {
@@ -365,6 +457,23 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     });
     const reminders = wokenCommitments.map(hit=>graph._commitmentHint(resolvedNpc,hit));
     rawSupplemental.unshift(...reminders.map(r=>r.line));
+
+    const chronicleDedupCtx = prepareChronicleDedupContext(graph, recalledChronicles, wokenCommitments);
+    const chronicleBlock = chronicleDedupCtx ? formatChronicleInjectionBlock(chronicleDedupCtx.selected) : '';
+    let chronicleExpandedDedupedFacts = 0;
+    const sortedActive = chronicleDedupCtx
+        ? rawSortedActive.filter(entry => {
+            if (shouldSuppressExpandedFloorFact(entry.item, entry.fact, entry.edge, chronicleDedupCtx)) {
+                chronicleExpandedDedupedFacts++;
+                return false;
+            }
+            return true;
+        })
+        : rawSortedActive;
+    if (outMeta && (recalledChronicles || chronicleDedupCtx)) {
+        writeChronicleTelemetry(outMeta, chronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts);
+    }
+
     const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff, readVoiceSource);
     const activeProtag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
     const priorityTargets = activeProtag ? [activeProtag.id, activeProtag.name].filter(Boolean) : [];
@@ -444,13 +553,14 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
             `</epistemic_long_term_memory>`
         ]).join('\n');
 
+    const factsSectionTitle = `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`;
     const makeHeader = supplements => [
         `[HARO CHARACTER KNOWLEDGE]`,
         `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
         `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
         ...supplements,
         ...(timelineHeader ? [timelineHeader] : []),
-        `【${escapeXmlCloseTags(resolvedNpc)} 的当前有效认知子图（按事件发生先后从早到晚排列，越靠后越新）】：`
+        factsSectionTitle
     ].join('\n');
     const baseOverhead = makeHeader([]).length + footer.length + 28;
     if (baseOverhead > maxPromptChars) return '';
@@ -539,7 +649,9 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     }
 
     const coreBlock = selectedCore.length ? `${coreTitle}\n${selectedCore.join('\n')}` : '';
-    const activeBlock = selectedActive.length ? selectedActive.join('\n') : (selectedCore.length ? '' : '（暂无与当前话题相关的已知事实）');
+    const activeBlock = selectedActive.length
+        ? selectedActive.join('\n')
+        : (selectedCore.length || chronicleBlock ? '' : '（暂无与当前话题相关的已知事实）');
     const historyBlock = selectedHist.length ? `${histTitle}\n${selectedHist.join('\n')}` : '';
     const narratorQuery = typeof queryText === 'string' && queryText.trim()
         ? queryText
@@ -552,14 +664,39 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     // Decide once after perspective checks and budgeting. Voice-only roles
     // may have context even when the current turn recalls no individual fact.
     if (skipEmpty && !profileLines.length && !selectedCore.length && !selectedActive.length &&
-        !selectedHist.length && !narratorBlock) return '';
-    const prompt = [header, coreBlock, activeBlock, historyBlock, narratorBlock, footer].filter(Boolean).join('\n');
+        !selectedHist.length && !narratorBlock && !chronicleBlock) return '';
+
+    let prompt;
+    if (chronicleBlock) {
+        // Place chronicles right after character profiles/relations and BEFORE commitments/atomic facts/secrets,
+        // using their independent recallMaxChars budget (never subtracted from maxPromptChars).
+        const reminderLineSet = new Set(reminders.map(r => r.line));
+        const preChronicleLines = profileLines.filter(line => !reminderLineSet.has(line));
+        const commitmentLines = profileLines.filter(line => reminderLineSet.has(line));
+        const hasAtomicSection = Boolean(coreBlock || activeBlock || historyBlock);
+        const headerBeforeChronicles = [
+            `[HARO CHARACTER KNOWLEDGE]`,
+            `<epistemic_long_term_memory character="${escapeXmlCloseTags(resolvedNpc)}">`,
+            `【当前发言角色】：${escapeXmlCloseTags(resolvedNpc)}`,
+            ...preChronicleLines,
+            ...(timelineHeader ? [timelineHeader] : [])
+        ].join('\n');
+        const postChronicleHeader = [
+            ...commitmentLines,
+            ...(hasAtomicSection ? [factsSectionTitle] : [])
+        ].join('\n');
+        prompt = [headerBeforeChronicles, chronicleBlock, postChronicleHeader, coreBlock, activeBlock, historyBlock, narratorBlock, footer].filter(Boolean).join('\n');
+    } else {
+        prompt = [header, coreBlock, activeBlock, historyBlock, narratorBlock, footer].filter(Boolean).join('\n');
+    }
+
     const path = picked.filter(({item}) => item.scoreBreakdown?.focusedPath)
         .sort((a,b) => a.item.scoreBreakdown.focusedPath - b.item.scoreBreakdown.focusedPath)
         .map(({item, fact}) => item.shortId || fact.shortId || item.factId);
     if (path.length !== 3 || !path.every(id => activeBlock.includes('| id=' + id + ']'))) return prompt;
+    const reminderBudget = chronicleBlock ? maxPromptChars + chronicleBlock.length + 1 : maxPromptChars;
     return addMemoryReminder(prompt, '【本轮追溯】相关记录依次为 ' + path.join(' → ') +
-        '。请结合三条线索作答，别遗漏末条的发现。', maxPromptChars);
+        '。请结合三条线索作答，别遗漏末条的发现。', reminderBudget);
 }
 
 export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMsgId, queryText = '', options = {}) {
@@ -571,6 +708,9 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         outRecallDetails = null,
         outSceneMerged = null,
         outReunionAnchors = null,
+        outMeta = null,
+        recalledChronicles = null,
+        chronicleRecall = null,
         presentNpcs = null,
         focusNpcs = null,
         rerankCandidates = null,
@@ -585,13 +725,32 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const safeQueryText = typeof queryText === 'string' ? queryText : '';
     if (!npcs.length) {
         const narratorOnly = graph.buildNarratorBlock(safeQueryText, currentMsgId ?? Infinity, Math.max(0, maxPromptChars - 220), { presetCalendar, visibleFullFloors });
-        if (!narratorOnly) return '';
+        let fallbackChronicles = recalledChronicles;
+        if (!fallbackChronicles && chronicleRecall?.enabled && graph.floorSummaries?.size > 0) {
+            fallbackChronicles = selectFloorChroniclesForRecall(graph, {
+                queryText: safeQueryText,
+                querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
+                isSceneMode: true,
+                sceneAudience: null,
+                visibleFullFloors,
+                cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
+                maxCount: chronicleRecall.maxCount,
+                maxChars: chronicleRecall.maxChars
+            });
+        }
+        const fallbackChronicleBlock = fallbackChronicles?.selected?.length
+            ? formatChronicleInjectionBlock(fallbackChronicles.selected)
+            : '';
+        if (outMeta && (recalledChronicles || chronicleRecall)) {
+            writeChronicleTelemetry(outMeta, fallbackChronicles?.selected || [], fallbackChronicleBlock, 0);
+        }
+        if (!narratorOnly && !fallbackChronicleBlock) return '';
         const nHeader = [
             `[HARO CHARACTER KNOWLEDGE]`,
             `<epistemic_long_term_memory scene_npcs="">`
         ].join('\n');
         const nFooter = `</epistemic_long_term_memory>`;
-        return [nHeader, narratorOnly, nFooter].join('\n');
+        return [nHeader, fallbackChronicleBlock, narratorOnly, nFooter].filter(Boolean).join('\n');
     }
 
     // Codex #3 修复：把“需要渲染记忆的角色列表 (npcs)”与“当前观测到的真实同场人员 (observedPresent)”分离
@@ -751,9 +910,66 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         }
         if (suppItems.length) rawPrivateSuppByNpc.set(npc, suppItems);
     }
+
+    let resolvedChronicles = recalledChronicles;
+    if (!resolvedChronicles && chronicleRecall?.enabled && graph.floorSummaries?.size > 0) {
+        const factScoreByFloor = buildFactScoreByFloor(graph, [
+            sharedEntries,
+            ...privateEntriesByNpc.values(),
+            ...rawByNpc.flatMap(r => [r.activeFacts, r.historicalFacts])
+        ]);
+        const chronicleAudience = Array.isArray(chronicleRecall.sceneAudience) && chronicleRecall.sceneAudience.length
+            ? chronicleRecall.sceneAudience
+            : [...new Set([...npcs, ...observedPresent])];
+        resolvedChronicles = selectFloorChroniclesForRecall(graph, {
+            queryText: safeQueryText,
+            querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
+            activeId: '',
+            sceneAudience: chronicleAudience,
+            isSceneMode: true,
+            visibleFullFloors,
+            cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
+            factScoreByFloor,
+            maxCount: chronicleRecall.maxCount,
+            maxChars: chronicleRecall.maxChars
+        });
+    }
+    const sceneChronicleDedupCtx = prepareChronicleDedupContext(graph, resolvedChronicles);
+    const chronicleBlock = sceneChronicleDedupCtx ? formatChronicleInjectionBlock(sceneChronicleDedupCtx.selected) : '';
+    let chronicleExpandedDedupedFacts = 0;
+    const activeSharedEntries = sceneChronicleDedupCtx
+        ? sharedEntries.filter(se => {
+            if (shouldSuppressExpandedFloorFact(se.sample, se.fact, se.edge, sceneChronicleDedupCtx, { isCore: se.isCore })) {
+                chronicleExpandedDedupedFacts++;
+                return false;
+            }
+            return true;
+        })
+        : sharedEntries;
+    const activePrivateEntriesByNpc = sceneChronicleDedupCtx
+        ? (() => {
+            const next = new Map();
+            for (const [npc, entries] of privateEntriesByNpc) {
+                const kept = [];
+                for (const pe of entries) {
+                    if (shouldSuppressExpandedFloorFact(pe.item, pe.fact, pe.edge, sceneChronicleDedupCtx, { isCore: pe.isCore })) {
+                        chronicleExpandedDedupedFacts++;
+                        continue;
+                    }
+                    kept.push(pe);
+                }
+                if (kept.length) next.set(npc, kept);
+            }
+            return next;
+        })()
+        : privateEntriesByNpc;
+    if (outMeta && (recalledChronicles || chronicleRecall || sceneChronicleDedupCtx)) {
+        writeChronicleTelemetry(outMeta, sceneChronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts);
+    }
+
     const hasAnySceneProfile = rawPrivateSuppByNpc.size > 0;
     const hasNarratorCandidates = graph.hasEnabledNarration();
-    if (!sharedEntries.length && !privateEntriesByNpc.size && !hasAnySceneProfile && !hasNarratorCandidates) return '';
+    if (!activeSharedEntries.length && !activePrivateEntriesByNpc.size && !hasAnySceneProfile && !hasNarratorCandidates && !chronicleBlock) return '';
 
     const currentStoryTime = graph.timeAnchor?.currentLabel || graph.timeAnchor?.baseLabel || '';
     const currentFloor = Number.isInteger(graph.timeAnchor?.currentFloor) ? graph.timeAnchor.currentFloor : null;
@@ -829,8 +1045,8 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             if (!opened.has(key)) { opened.add(key); total += overhead; }
             total += len + 1;
         };
-        for (const se of sharedEntries) add('__shared__', SHARED_HEADER.length + 2, formatSharedLine(se).length);
-        for (const [npc, entries] of privateEntriesByNpc) {
+        for (const se of activeSharedEntries) add('__shared__', SHARED_HEADER.length + 2, formatSharedLine(se).length);
+        for (const [npc, entries] of activePrivateEntriesByNpc) {
             const ov = `<private_memory of="${escapeXmlCloseTags(npc)}">`.length + `</private_memory>`.length + 3;
             for (const pe of entries) add(npc, ov, formatPrivateLine(pe).length);
         }
@@ -954,8 +1170,8 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const shouldCluster = estimateRawCost() > budget && budget >= 180;
     const maxClusterLineLen = Math.min(360, Math.max(120, Math.floor(budget * 0.45)));
     const formattedShared = shouldCluster
-        ? clusterSceneGroup(sharedEntries, 'shared', maxClusterLineLen)
-        : sharedEntries.map(se => ({ entry: se, line: formatSharedLine(se) }));
+        ? clusterSceneGroup(activeSharedEntries, 'shared', maxClusterLineLen)
+        : activeSharedEntries.map(se => ({ entry: se, line: formatSharedLine(se) }));
 
     // 阶段 A：共知事实 + 私有事实 + 私有补充区块（内在底细/约定/关系/结晶）全部在同一 budget 池内按优先级竞争
     const budgetCandidates = [];
@@ -969,7 +1185,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             priority: (se.score || 0) + (se.hasFocus ? 0.16 : 0) + 0.02
         });
     }
-    for (const [npc, entries] of privateEntriesByNpc) {
+    for (const [npc, entries] of activePrivateEntriesByNpc) {
         const tagOpen = `<private_memory of="${escapeXmlCloseTags(npc)}">`;
         const tagClose = `</private_memory>`;
         const wrapperOverhead = tagOpen.length + tagClose.length + 3;
@@ -1159,16 +1375,17 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
     const narratorBlock = graph.buildNarratorBlock(safeQueryText, currentMsgId ?? Infinity, Math.min(budget, maxPromptChars - occupied - 1), { presetCalendar, visibleFullFloors });
     if (narratorBlock) bodyParts.push(narratorBlock);
 
-    if (!bodyParts.length) return '';
-    const prompt = [header, ...bodyParts, footer].filter(Boolean).join('\n');
+    if (!bodyParts.length && !chronicleBlock) return '';
+    const prompt = [header, chronicleBlock, ...bodyParts, footer].filter(Boolean).join('\n');
     if (!prompt.includes('<private_memory of=')) return prompt;
     const sharedOnly = npcs.filter(id => !selectedPrivateByNpc.get(id)?.length &&
         !selectedPrivateSuppByNpc.get(id)?.length && !selectedShared.some(entry =>
             entry.line.startsWith('<private_memory ') && entry.holders.has(id)));
     if (!sharedOnly.length) return prompt;
     const names = sharedOnly.join('、');
+    const reminderBudget = chronicleBlock ? maxPromptChars + chronicleBlock.length + 1 : maxPromptChars;
     return addMemoryReminder(prompt, '【视角提醒】' + names + '只能使用自己的亲历和署名共知，其他人的私有记忆对' +
-        names + '不可见。可以根据本人可感知的迹象试探，别猜中未公开的细节。', maxPromptChars);
+        names + '不可见。可以根据本人可感知的迹象试探，别猜中未公开的细节。', reminderBudget);
 }
 
 // Retain the evidence version of each emitted row across the host's asynchronous

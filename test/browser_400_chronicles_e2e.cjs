@@ -1,0 +1,680 @@
+// Real Chromium E2E test for Haro v4.0 Native Per-Floor Chronicles:
+// Verifies across desktop (1280px midnight-indigo dark & paper-light), mobile (375px), and narrow mobile (320px):
+// 1. Settings UI (`[data-state="nativeChronicleCard"]`):
+//    - Toggle `ncEnabled`, switch `ncWriteMode` (`combined` <-> `relay`), set `ncKeepRecentRawFloors`
+//      (min 2 + clamp + 5), set `ncRecallMaxCount` (max 20 + clamp), adjust `ncRecallMaxChars`,
+//      `ncTargetMinChars`, `ncAutoRetryMissing`, verify `recentWindowSize` min 2,
+//      verify `[data-prompt-editor="floorChronicle"]` default, edit/save & reset, verify persistence.
+// 2. No-Hiding + Unified Recall + Zero-Spoiler + Dedup (`epistemicGraphInterceptor`):
+//    - Realistic 12-floor alternating SillyTavern chat with valid floor summaries (public + private segments + XSS + facts).
+//    - Verify `rawChat` messages NEVER have `is_system === true` even when `autoHideCoveredFloors: true`.
+//    - Verify older floors beyond `keepRecentRawFloors = 5` are trimmed from outgoing `chat` (zero orphaned user turns)
+//      while recent 5 raw floors stay intact.
+//    - Verify recalled `<haro_chronicles>` lists older chronicles chronologically, hides private segment from
+//      unknowing NPC, reveals private segment to knowing NPC, and dedups ordinary public facts on expanded floors
+//      while preserving core/milestone facts and secrets.
+// 3. Persisted Data Explorer (`data` -> `chronicles`):
+//    - Section tab count badge, live search (`codeIndex` / `overview` / segment `text`), card expansion showing
+//      public/private badges & knowers/factIds, inline edit + save (`manualEdited` badge & persistence),
+//      `regenerateFloorChronicle` (mocked custom endpoint fetch), `backfillMissingChronicles` (fills missing floor
+//      without overwriting manual edit), `exportChroniclesWorldbook` (public-only, read-only, zero graph mutation),
+//      and `deleteFloorChronicle`.
+// 4. Zero XSS (`window.__xssTriggered === 0`), zero console/page errors, zero horizontal overflow (`<= 2px`).
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { chromium } = require('playwright');
+const { shell, css, modules, bootstrap } = require('./browser_170.cjs');
+
+async function checkNoOverflow(page, label) {
+    const metrics = await page.evaluate(() => {
+        const panel = document.querySelector('#eg-memory-panel');
+        const body = panel?.querySelector('.egm-body');
+        const tabs = panel?.querySelector('.egm-tabs');
+        const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const bodyOverflow = body ? body.scrollWidth - body.clientWidth : 0;
+        const tabsOverflow = tabs ? tabs.scrollWidth - tabs.clientWidth : 0;
+        return { docOverflow, bodyOverflow, tabsOverflow };
+    });
+    assert.ok(metrics.docOverflow <= 2, `${label}: doc overflow ${metrics.docOverflow}px`);
+    assert.ok(metrics.bodyOverflow <= 2, `${label}: body overflow ${metrics.bodyOverflow}px`);
+    assert.ok(metrics.tabsOverflow <= 2, `${label}: tabs overflow ${metrics.tabsOverflow}px`);
+}
+
+async function setNumberConfigField(panel, field, value) {
+    const input = panel.locator(`[data-config-field="${field}"]`);
+    await input.waitFor({ state: 'visible' });
+    await input.fill(String(value));
+    await input.dispatchEvent('change');
+    await panel.page().waitForTimeout(60);
+}
+
+async function selectCustomChoice(page, panel, field, optionText) {
+    const trigger = panel.locator(`[data-choice="${field}"]`);
+    await trigger.waitFor({ state: 'visible' });
+    await trigger.click();
+    const opt = page.locator('[role="listbox"] [role="option"]', { hasText: optionText }).first();
+    await opt.waitFor({ state: 'visible' });
+    await opt.click();
+    await page.waitForTimeout(70);
+}
+
+async function runViewport(browser, width, theme) {
+    // Do NOT pass offline: true on browser.newPage
+    const page = await browser.newPage({
+        viewport: { width, height: 880 },
+        hasTouch: width < 600,
+        isMobile: width < 600
+    });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+    page.setDefaultTimeout(12000);
+
+    const tag = `${width}px/${theme}`;
+
+    try {
+        await page.setContent(shell);
+        await page.addStyleTag({ content: css });
+        await page.evaluate(bootstrap, { sources: modules });
+
+        // Seed 12-floor realistic alternating SillyTavern chat + chronicles + facts + mocked custom endpoint
+        await page.evaluate(async ({ uiTheme, vpWidth }) => {
+            window.__xssTriggered = 0;
+            window.__chronicleFetchCalls = [];
+            window.__exportedWorldbook = null;
+            const xss = '<img src=x onerror="window.__xssTriggered++">';
+            const { ctx, handlers, g, ui } = window.story;
+            const { floorStamp } = await import('haro/floor_source.js');
+            const { normalizeFloorChronicle } = await import('haro/floor_chronicles.js');
+
+            window.host.eventSource.removeListener = () => {};
+            window.fetch = async (url, init = {}) => {
+                const u = String(url || '');
+                if (u === '/api/settings/get') {
+                    return Response.json({ settings: { extension_settings: window.host.extension_settings } });
+                }
+                if (u.includes('mock-chronicle.invalid')) {
+                    const body = init.body ? JSON.parse(init.body) : {};
+                    const userPrompt = String(body?.messages?.find(m => m.role === 'user')?.content || '');
+                    const flMatch = userPrompt.match(/FLOOR:\s*#(\d+)/);
+                    const targetFl = flMatch ? Number(flMatch[1]) : -1;
+                    window.__chronicleFetchCalls.push({ url: u, floor: targetFl });
+                    const xml = [
+                        '<haro_chronicle>',
+                        `overview: 第${targetFl}楼接口生成纪要`,
+                        '---public---',
+                        `第${targetFl}楼通过自定义副接口生成的详尽公开纪要正文：沈星与林舟在北港码头核验货轮航次并记录时间线，同时确认后续联络暗号 ${xss}。`,
+                        '</haro_chronicle>'
+                    ].join('\n');
+                    return Response.json({
+                        choices: [{
+                            message: { role: 'assistant', content: xml },
+                            finish_reason: 'stop'
+                        }]
+                    });
+                }
+                return Response.json({ ok: true });
+            };
+
+            Object.assign(window.host.extension_settings['st-epistemic-graph-rag'], {
+                uiTheme,
+                enabled: true,
+                speakerMode: 'manual',
+                activeSpeaker: '林晚',
+                recentWindowSize: 16,
+                autoHideCoveredFloors: true,
+                autoSeedProfileFromLore: false,
+                autoJudgeRecall: false,
+                vectorApi: { mode: 'disabled' },
+                analysisApi: { mode: 'inherit' },
+                summaryApi: {
+                    mode: 'openai-compatible',
+                    baseUrl: 'https://mock-chronicle.invalid/v1',
+                    model: 'mock-chronicle-model',
+                    stream: false
+                }
+            });
+
+            // 12-floor realistic alternating SillyTavern chat (0=assistant greeting ... 11=latest user input)
+            const chat = [
+                { is_user: false, is_system: false, name: '沈星', swipe_id: 0, extra: {}, mes: '第0楼开场：雾港雨夜，钟楼铁钟敲响三声，沈星在码头灯塔下等待来客。' },
+                { is_user: true,  is_system: false, name: '林舟', swipe_id: 0, extra: {}, mes: '第1楼玩家：我冒雨走上栈桥，询问北港码头今晚的货船安排。' },
+                { is_user: false, is_system: false, name: '沈星', swipe_id: 0, extra: {}, mes: '第2楼剧情：沈星在北港码头与林舟清点并签署了公开货单，随后转身暗中将黄金虎符藏入钟楼暗格。' },
+                { is_user: true,  is_system: false, name: '林舟', swipe_id: 0, extra: {}, mes: '第3楼玩家：我把签署好的货单折好收起，约定明早再去船厂验船。' },
+                { is_user: false, is_system: false, name: '沈星', swipe_id: 0, extra: {}, mes: '第4楼剧情：次日清晨，众人在北港旧船厂检查龙骨修补记录并记录进港登记簿。' },
+                { is_user: true,  is_system: false, name: '林舟', swipe_id: 0, extra: {}, mes: '第5楼玩家：我翻看进港登记簿，核对上月沉船打捞清单。' },
+                { is_user: false, is_system: false, name: '沈星', swipe_id: 0, extra: {}, mes: '第6楼剧情：午后茶馆议事，沈星宣布北闸夜间封锁令并分发巡逻口令。' },
+                { is_user: true,  is_system: false, name: '林舟', swipe_id: 0, extra: {}, mes: '第7楼玩家（近5楼内）：我接过巡逻口令牌，准备前往东岸瞭望台。' },
+                { is_user: false, is_system: false, name: '沈星', swipe_id: 0, extra: {}, mes: '第8楼剧情（近5楼内）：东岸瞭望台大雾弥漫，沈星校准信号灯并记录潮汐时刻。' },
+                { is_user: true,  is_system: false, name: '林舟', swipe_id: 0, extra: {}, mes: '第9楼玩家（近5楼内）：我询问今晚雾势会不会影响货轮靠岸。' },
+                { is_user: false, is_system: false, name: '沈星', swipe_id: 0, extra: {}, mes: '第10楼剧情（近5楼内·缺失纪要待补齐）：沈星与林晚约定明晚去旧档案馆核对《雾港航志》残卷。' },
+                { is_user: true,  is_system: false, name: '林舟', swipe_id: 0, extra: {}, mes: '第11楼玩家（最新）：你还记得北港码头公开货单、钟楼暗格以及之前各楼的经过吗？' }
+            ];
+
+            Object.assign(ctx, {
+                chatId: `v400-chronicles-e2e-${vpWidth}-${uiTheme}`,
+                name1: '林舟',
+                name2: '沈星',
+                characterId: 0,
+                characters: [{ name: '沈星', data: {} }],
+                chatMetadata: {},
+                chat,
+                async saveWorldInfo(bookName, worldbook) {
+                    window.__exportedWorldbook = { bookName, worldbook };
+                }
+            });
+            await handlers.get('CHAT_CHANGED')();
+
+            const { id: protagId } = g.bindPersona(ctx);
+            g.registerNpc('沈星');
+            g.registerNpc('林晚');
+
+            // Ingest facts on Floor 2 (ordinary public fact + core milestone fact + secret fact) and Floor 10
+            await g.ingestEvent({
+                event: { id: 'ev_f2', messageId: 2, location: '北港码头', timestamp: '10月14日 20:00', participants: ['沈星', '林晚', protagId] },
+                facts: [
+                    {
+                        id: 'f_pub_2',
+                        shortId: 'f1',
+                        content: '沈星与林舟在北港码头清点并签署了公开货单。',
+                        entities: ['沈星', '林舟', '北港码头', '公开货单'],
+                        keywords: ['北港码头', '公开货单'],
+                        isSecret: false
+                    },
+                    {
+                        id: 'f_core_2',
+                        shortId: 'f2',
+                        content: '沈星正式接任北港守夜人一职。',
+                        entities: ['沈星', '北港守夜人'],
+                        keywords: ['北港守夜人'],
+                        importance: 'milestone',
+                        memoryTier: 'core',
+                        isSecret: false
+                    },
+                    {
+                        id: 'f_priv_2',
+                        shortId: 'f3',
+                        content: '沈星将黄金虎符藏进了钟楼暗格。',
+                        entities: ['沈星', '黄金虎符', '钟楼暗格'],
+                        keywords: ['黄金虎符', '钟楼暗格'],
+                        isSecret: true
+                    }
+                ],
+                epistemicGrants: [
+                    { npcId: '沈星', factId: 'f_pub_2', sourceType: 'ACTOR', learnedAtMsg: 2 },
+                    { npcId: '林晚', factId: 'f_pub_2', sourceType: 'WITNESS', learnedAtMsg: 2 },
+                    { npcId: '沈星', factId: 'f_core_2', sourceType: 'ACTOR', learnedAtMsg: 2 },
+                    { npcId: '林晚', factId: 'f_core_2', sourceType: 'WITNESS', learnedAtMsg: 2 },
+                    { npcId: '沈星', factId: 'f_priv_2', sourceType: 'ACTOR', learnedAtMsg: 2 }
+                ]
+            }, { skipEmbedding: true });
+
+            await g.ingestEvent({
+                event: { id: 'ev_f10', messageId: 10, location: '东岸瞭望台', timestamp: '10月15日 21:00', participants: ['沈星', '林晚'] },
+                facts: [
+                    {
+                        id: 'f_pub_10',
+                        shortId: 'f4',
+                        content: '沈星与林晚约定明晚去旧档案馆核对《雾港航志》残卷。',
+                        entities: ['沈星', '林晚', '旧档案馆'],
+                        keywords: ['旧档案馆', '雾港航志'],
+                        isSecret: false
+                    }
+                ],
+                epistemicGrants: [
+                    { npcId: '沈星', factId: 'f_pub_10', sourceType: 'ACTOR', learnedAtMsg: 10 },
+                    { npcId: '林晚', factId: 'f_pub_10', sourceType: 'ACTOR', learnedAtMsg: 10 }
+                ]
+            }, { skipEmbedding: true });
+
+            // Seed valid floor chronicles on assistant floors 0, 2, 4, 6 (older) and 8 (inside keepRecentRaw=5).
+            // Intentionally omit Floor 10 so backfillMissingChronicles fills it later.
+            const seedChronicles = [
+                {
+                    floor: 0,
+                    storyTime: '10月14日 19:30',
+                    location: `码头灯塔 ${xss}`,
+                    overview: `雾港雨夜灯塔初遇 ${xss}`,
+                    segments: [{
+                        id: 'seg_1',
+                        visibility: 'public',
+                        participants: [],
+                        factIds: [],
+                        text: `10月14日 19:30，雾港大雨倾盆，钟楼敲响三声铁钟，沈星独自伫立码头灯塔下静候来客 ${xss}。`
+                    }]
+                },
+                {
+                    floor: 2,
+                    storyTime: '10月14日 20:00',
+                    location: '北港码头',
+                    overview: '北港码头公开交接货单',
+                    segments: [
+                        {
+                            id: 'seg_1',
+                            visibility: 'public',
+                            participants: [],
+                            factIds: ['f_pub_2'],
+                            text: `10月14日 20:00，林舟冒雨走上栈桥询问货船安排，沈星与林舟在北港码头公开清点并签署货单，确认三箱海图归档流程 ${xss}。`
+                        },
+                        {
+                            id: 'seg_2',
+                            visibility: 'private',
+                            participants: ['沈星'],
+                            factIds: ['f_priv_2'],
+                            text: `私密密谋：沈星支开旁人后独自检查钟楼铁窗，将真正的黄金虎符藏入钟楼暗格，未向林晚透露半字 ${xss}。`
+                        }
+                    ]
+                },
+                {
+                    floor: 4,
+                    storyTime: '10月15日 08:00',
+                    location: '北港旧船厂',
+                    overview: '旧船厂查验龙骨与登记簿',
+                    segments: [{
+                        id: 'seg_1',
+                        visibility: 'public',
+                        participants: [],
+                        factIds: [],
+                        text: '10月15日清晨，沈星与林舟前往北港旧船厂查验龙骨修补记录，逐页比对进港登记簿上的货船编号。'
+                    }]
+                },
+                {
+                    floor: 6,
+                    storyTime: '10月15日 14:00',
+                    location: '码头茶馆',
+                    overview: '茶馆宣布北闸夜间封锁令',
+                    segments: [{
+                        id: 'seg_1',
+                        visibility: 'public',
+                        participants: [],
+                        factIds: [],
+                        text: '10月15日午后，沈星在码头茶馆宣布北闸夜间封锁令，并当场向值守人员分发铜制巡逻口令牌。'
+                    }]
+                },
+                {
+                    floor: 8,
+                    storyTime: '10月15日 19:00',
+                    location: '东岸瞭望台',
+                    overview: '东岸瞭望台校准信号灯',
+                    segments: [{
+                        id: 'seg_1',
+                        visibility: 'public',
+                        participants: [],
+                        factIds: [],
+                        text: '10月15日晚间，东岸瞭望台大雾弥漫，沈星校准信号灯并记录潮汐涨落时刻。'
+                    }]
+                }
+            ];
+
+            for (const rec of seedChronicles) {
+                g.setFloorSummary(rec.floor, normalizeFloorChronicle({
+                    ...rec,
+                    sourceStamp: floorStamp(chat[rec.floor]),
+                    swipeId: 0,
+                    source: 'combined'
+                }));
+            }
+            // Mark older floors covered as well to ensure autoHideCoveredFloors would have fired if not disabled for chronicles
+            for (let fl = 0; fl <= 6; fl++) {
+                g.coveredFloors.set(fl, floorStamp(chat[fl]));
+            }
+
+            ui.openMemoryCenter('settings');
+        }, { uiTheme: theme, vpWidth: width });
+
+        const panel = page.locator('#eg-memory-panel');
+        await panel.waitFor({ state: 'visible' });
+        await page.waitForTimeout(100);
+
+        // =========================================================================
+        // 1. Settings UI (`[data-state="nativeChronicleCard"]` + `floorChronicle` prompt)
+        // =========================================================================
+        const ncCard = panel.locator('[data-state="nativeChronicleCard"]');
+        await ncCard.waitFor({ state: 'visible' });
+        await checkNoOverflow(page, `${tag}/settings-initial`);
+
+        // Verify recentWindowSize min is 2
+        const recentWindowMin = await panel.locator('[data-config-field="recentWindowSize"]').getAttribute('min');
+        assert.equal(recentWindowMin, '2', `${tag}: recentWindowSize min must be 2`);
+
+        // Toggle ncEnabled OFF -> dependent rows hidden & persisted
+        const ncEnabledBox = ncCard.locator('[data-config-field="ncEnabled"]');
+        assert.equal(await ncEnabledBox.isChecked(), true, `${tag}: ncEnabled should be checked by default`);
+        await ncEnabledBox.uncheck();
+        await page.waitForTimeout(70);
+        assert.equal(await ncCard.locator('[data-config="ncWriteMode"]').isHidden(), true, `${tag}: ncWriteMode row must hide when ncEnabled=false`);
+        assert.equal(await ncCard.locator('[data-config="ncKeepRecentRawFloors"]').isHidden(), true, `${tag}: ncKeepRecentRawFloors row must hide when ncEnabled=false`);
+        let persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.enabled, false, `${tag}: ncEnabled=false must persist`);
+
+        // Toggle ncEnabled back ON
+        await ncEnabledBox.check();
+        await page.waitForTimeout(70);
+        assert.equal(await ncCard.locator('[data-config="ncWriteMode"]').isVisible(), true, `${tag}: ncWriteMode row must reappear when ncEnabled=true`);
+
+        // Switch ncWriteMode: combined -> relay -> combined via real custom choice trigger
+        await selectCustomChoice(page, panel, 'ncWriteMode', '建图后接力');
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.writeMode, 'relay', `${tag}: ncWriteMode=relay must persist`);
+        await selectCustomChoice(page, panel, 'ncWriteMode', '合体单次');
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.writeMode, 'combined', `${tag}: ncWriteMode=combined must persist`);
+
+        // Set ncKeepRecentRawFloors: verify min 2 works (and clamp below 2 -> 2), then set to 5
+        await setNumberConfigField(panel, 'ncKeepRecentRawFloors', 1);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.keepRecentRawFloors, 2, `${tag}: ncKeepRecentRawFloors must clamp min to 2`);
+        await setNumberConfigField(panel, 'ncKeepRecentRawFloors', 2);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.keepRecentRawFloors, 2, `${tag}: ncKeepRecentRawFloors=2 must work and persist`);
+        await setNumberConfigField(panel, 'ncKeepRecentRawFloors', 5);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.keepRecentRawFloors, 5, `${tag}: ncKeepRecentRawFloors=5 must persist`);
+
+        // Set ncRecallMaxCount: verify max 20 works (and clamp above 20 -> 20)
+        await setNumberConfigField(panel, 'ncRecallMaxCount', 25);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.recallMaxCount, 20, `${tag}: ncRecallMaxCount must clamp max to 20`);
+        await setNumberConfigField(panel, 'ncRecallMaxCount', 20);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.recallMaxCount, 20, `${tag}: ncRecallMaxCount=20 must work and persist`);
+
+        // Adjust ncRecallMaxChars, ncTargetMinChars, ncAutoRetryMissing
+        await setNumberConfigField(panel, 'ncRecallMaxChars', 18500);
+        await setNumberConfigField(panel, 'ncTargetMinChars', 600);
+        const autoRetryBox = ncCard.locator('[data-config-field="ncAutoRetryMissing"]');
+        await autoRetryBox.uncheck();
+        await page.waitForTimeout(70);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.recallMaxChars, 18500, `${tag}: ncRecallMaxChars=18500 must persist`);
+        assert.equal(persistedNc.targetMinChars, 600, `${tag}: ncTargetMinChars=600 must persist`);
+        assert.equal(persistedNc.autoRetryMissing, false, `${tag}: ncAutoRetryMissing=false must persist`);
+        await autoRetryBox.check();
+        await page.waitForTimeout(70);
+
+        // Prompt editor: [data-prompt-editor="floorChronicle"] default, edit/save, reset
+        const promptFold = ncCard.locator('[data-prompt-group="chronicle"]');
+        await promptFold.locator('summary').click();
+        await page.waitForTimeout(60);
+        const promptEditor = ncCard.locator('[data-prompt-editor="floorChronicle"]');
+        await promptEditor.waitFor({ state: 'visible' });
+        const defaultPromptText = await promptEditor.inputValue();
+        assert.ok(defaultPromptText.includes('<haro_chronicle>'), `${tag}: default floorChronicle prompt must include <haro_chronicle>`);
+        assert.ok(defaultPromptText.includes('{{targetMinChars}}'), `${tag}: default floorChronicle prompt must include {{targetMinChars}}`);
+        await checkNoOverflow(page, `${tag}/settings-prompt-open`);
+
+        const customPromptText = '自定义每楼纪要规范（{{targetMinChars}}字） <img src=x onerror="window.__xssTriggered++">\n<haro_chronicle>\noverview: 概览\n---public---\n正文\n</haro_chronicle>';
+        await promptEditor.fill(customPromptText);
+        await promptEditor.dispatchEvent('input');
+        await ncCard.locator('[data-action="savePrompt"][data-prompt-key="floorChronicle"]').click();
+        await page.waitForTimeout(80);
+        assert.equal(
+            await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].customPrompts?.floorChronicle),
+            customPromptText,
+            `${tag}: custom floorChronicle prompt must persist`
+        );
+        assert.equal(
+            (await ncCard.locator('[data-prompt-status="floorChronicle"]').first().textContent()).trim(),
+            '已自定义',
+            `${tag}: floorChronicle status pill must show 已自定义`
+        );
+
+        await ncCard.locator('[data-action="resetPrompt"][data-prompt-key="floorChronicle"]').click();
+        await page.waitForTimeout(80);
+        assert.equal(await promptEditor.inputValue(), defaultPromptText, `${tag}: resetPrompt must restore default floorChronicle template`);
+        assert.equal(
+            await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].customPrompts?.floorChronicle ?? null),
+            null,
+            `${tag}: resetPrompt must clear customPrompts.floorChronicle`
+        );
+        assert.equal(
+            (await ncCard.locator('[data-prompt-status="floorChronicle"]').first().textContent()).trim(),
+            '默认',
+            `${tag}: floorChronicle status pill must return to 默认`
+        );
+
+        // Verify settings persistence across full panel close + reopen
+        await panel.locator('.egm-close').click();
+        await panel.waitFor({ state: 'hidden' });
+        await page.evaluate(() => window.story.ui.openMemoryCenter('settings'));
+        await panel.waitFor({ state: 'visible' });
+        await page.waitForTimeout(80);
+        assert.equal(await panel.locator('[data-config-field="ncKeepRecentRawFloors"]').inputValue(), '5', `${tag}: ncKeepRecentRawFloors=5 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncRecallMaxCount"]').inputValue(), '20', `${tag}: ncRecallMaxCount=20 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncRecallMaxChars"]').inputValue(), '18500', `${tag}: ncRecallMaxChars=18500 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncTargetMinChars"]').inputValue(), '600', `${tag}: ncTargetMinChars=600 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncAutoRetryMissing"]').isChecked(), true, `${tag}: ncAutoRetryMissing=true must persist across reopen`);
+        await checkNoOverflow(page, `${tag}/settings-reopened`);
+
+        // =========================================================================
+        // 2. No-Hiding + Unified Recall + Zero-Spoiler + Dedup (`epistemicGraphInterceptor`)
+        // =========================================================================
+        const interceptorResult = await page.evaluate(async () => {
+            const { ctx, prompts } = window.story;
+            const cfg = window.host.extension_settings['st-epistemic-graph-rag'];
+
+            // Pass A: unknowing NPC 林晚
+            cfg.speakerMode = 'manual';
+            cfg.activeSpeaker = '林晚';
+            const outboundUnknowing = structuredClone(ctx.chat);
+            await window.epistemicGraphInterceptor(outboundUnknowing, 8192, () => {}, 'normal');
+            const promptUnknowing = prompts.get('epistemic_graph_rag') || '';
+            const rawHiddenAfterUnknowing = ctx.chat.filter(m => m.is_system === true).length;
+
+            // Pass B: knowing NPC 沈星
+            cfg.activeSpeaker = '沈星';
+            const outboundKnowing = structuredClone(ctx.chat);
+            await window.epistemicGraphInterceptor(outboundKnowing, 8192, () => {}, 'normal');
+            const promptKnowing = prompts.get('epistemic_graph_rag') || '';
+            const rawHiddenAfterKnowing = ctx.chat.filter(m => m.is_system === true).length;
+
+            return {
+                rawHiddenAfterUnknowing,
+                rawHiddenAfterKnowing,
+                outboundUnknowingLen: outboundUnknowing.length,
+                outboundUnknowingMes: outboundUnknowing.map(m => m.mes),
+                outboundKnowingLen: outboundKnowing.length,
+                promptUnknowing,
+                promptKnowing
+            };
+        });
+
+        // Zero hiding on rawChat (even with autoHideCoveredFloors: true!)
+        assert.equal(interceptorResult.rawHiddenAfterUnknowing, 0, `${tag}: rawChat MUST NEVER set is_system=true (unknowing)`);
+        assert.equal(interceptorResult.rawHiddenAfterKnowing, 0, `${tag}: rawChat MUST NEVER set is_system=true (knowing)`);
+
+        // Older floors 0..6 trimmed while recent 5 raw floors (7..11) stay intact
+        assert.equal(interceptorResult.outboundUnknowingLen, 5, `${tag}: outgoing chat must keep exactly keepRecentRawFloors=5 raw floors (got ${interceptorResult.outboundUnknowingLen}: ${interceptorResult.outboundUnknowingMes.join(' | ')})`);
+        assert.equal(interceptorResult.outboundKnowingLen, 5, `${tag}: knowing outgoing chat must keep 5 raw floors`);
+        for (const recentTag of ['第7楼', '第8楼', '第9楼', '第10楼', '第11楼']) {
+            assert.ok(
+                interceptorResult.outboundUnknowingMes.some(m => m.includes(recentTag)),
+                `${tag}: recent raw floor ${recentTag} must remain intact in outgoing chat`
+            );
+        }
+
+        // Chronological <haro_chronicles> block for unknowing NPC 林晚
+        const pUnk = interceptorResult.promptUnknowing;
+        assert.ok(pUnk.includes('<haro_chronicles'), `${tag}: unknowing NPC prompt must contain <haro_chronicles>`);
+        const idx0 = pUnk.indexOf('[H0000] #0');
+        const idx2 = pUnk.indexOf('[H0002] #2');
+        const idx4 = pUnk.indexOf('[H0004] #4');
+        const idx6 = pUnk.indexOf('[H0006] #6');
+        assert.ok(idx0 > 0 && idx2 > idx0 && idx4 > idx2 && idx6 > idx4, `${tag}: chronicles must be injected in chronological ascending order`);
+        assert.ok(!pUnk.includes('[H0008] #8'), `${tag}: recent raw floor #8 inside keepRecentRawFloors=5 must NOT be duplicated in <haro_chronicles>`);
+
+        // Zero-spoiler: unknowing NPC 林晚 sees public segment, NEVER private segment
+        assert.ok(pUnk.includes('北港码头公开交接货单'), `${tag}: unknowing NPC must receive public chronicle of floor 2`);
+        assert.ok(!pUnk.includes('黄金虎符'), `${tag}: ZERO-SPOILER VIOLATION — unknowing NPC saw 黄金虎符`);
+        assert.ok(!pUnk.includes('钟楼暗格'), `${tag}: ZERO-SPOILER VIOLATION — unknowing NPC saw 钟楼暗格`);
+
+        // Dedup: ordinary public fact f_pub_2 on expanded floor #2 is deduped from atomic facts, while core fact f_core_2 stays intact
+        assert.ok(!pUnk.includes('沈星与林舟在北港码头清点并签署了公开货单。'), `${tag}: ordinary public fact f_pub_2 on expanded floor #2 must be deduped from atomic facts`);
+        assert.ok(pUnk.includes('沈星正式接任北港守夜人一职'), `${tag}: core/milestone fact f_core_2 on expanded floor #2 must NOT be suppressed`);
+
+        // Knowing NPC 沈星: sees public + private segment + secret fact
+        const pKnow = interceptorResult.promptKnowing;
+        assert.ok(pKnow.includes('<haro_chronicles'), `${tag}: knowing NPC prompt must contain <haro_chronicles>`);
+        assert.ok(pKnow.includes('北港码头公开交接货单'), `${tag}: knowing NPC must see public segment`);
+        assert.ok(pKnow.includes('黄金虎符') && pKnow.includes('钟楼暗格'), `${tag}: knowing NPC 沈星 must see private chronicle segment`);
+        assert.ok(pKnow.includes('沈星将黄金虎符藏进了钟楼暗格'), `${tag}: secret fact f_priv_2 must stay intact for knowing NPC 沈星`);
+
+        // =========================================================================
+        // 3. Persisted Data Explorer (`data` -> `chronicles`)
+        // =========================================================================
+        await panel.locator('.egm-tab[data-tab="data"]').click();
+        await page.waitForTimeout(100);
+        const chronTabBtn = panel.locator('[data-action="setDataSection"][data-data-section="chronicles"]').first();
+        await chronTabBtn.waitFor({ state: 'visible' });
+        assert.match((await chronTabBtn.innerText()).trim(), /每楼纪要[\s\S]*5/, `${tag}: chronicles section tab badge must show count 5`);
+
+        await chronTabBtn.click();
+        await page.waitForTimeout(80);
+        await checkNoOverflow(page, `${tag}/data-chronicles-list`);
+        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 5, `${tag}: should render 5 chronicle cards initially`);
+
+        // Search by codeIndex (`H0002`), overview (`封锁令`), and segment text (`黄金虎符`)
+        const searchInput = panel.locator('[data-data="search"]');
+        await searchInput.fill('H0002');
+        await page.waitForTimeout(60);
+        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 1, `${tag}: search by codeIndex H0002 should match 1 card`);
+        assert.equal(await panel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: search H0002 must match floor 2`);
+
+        await searchInput.fill('封锁令');
+        await page.waitForTimeout(60);
+        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 1, `${tag}: search by overview 封锁令 should match 1 card`);
+        assert.equal(await panel.locator('[data-chronicle-floor="6"]').count(), 1, `${tag}: search 封锁令 must match floor 6`);
+
+        await searchInput.fill('黄金虎符');
+        await page.waitForTimeout(60);
+        assert.equal(await panel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: search by private text 黄金虎符 must match floor 2`);
+
+        await searchInput.fill('');
+        await page.waitForTimeout(60);
+        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 5, `${tag}: clearing search must restore all 5 cards`);
+
+        // Expand Floor 2 card -> verify public/private badges, knowers, factIds
+        const card2 = panel.locator('[data-chronicle-floor="2"]');
+        await card2.locator('[data-chronicle-details="2"] > summary').click();
+        await page.waitForTimeout(60);
+        await card2.locator('.egm-chronicle-seg.is-public').waitFor({ state: 'visible' });
+        await card2.locator('.egm-chronicle-seg.is-private').waitFor({ state: 'visible' });
+        const card2Text = await card2.innerText();
+        assert.ok(card2Text.includes('公开纪要'), `${tag}: expanded card must display 公开纪要 badge`);
+        assert.ok(card2Text.includes('私密段'), `${tag}: expanded card must display 私密段 badge`);
+        assert.ok(card2Text.includes('知情: 沈星'), `${tag}: expanded card must display private segment knower 沈星`);
+        assert.ok(card2Text.includes('f_priv_2'), `${tag}: expanded card must display private segment factId`);
+        await checkNoOverflow(page, `${tag}/data-chronicles-expanded`);
+
+        // Inline edit Floor 2 + save -> sets manualEdited badge & persists
+        await card2.locator('[data-action="toggleChronicleEdit"][data-floor="2"]').click();
+        await page.waitForTimeout(80);
+        const editor2 = panel.locator('[data-chronicle-editor="2"]');
+        await editor2.waitFor({ state: 'visible' });
+        await checkNoOverflow(page, `${tag}/data-chronicles-editor`);
+
+        await editor2.locator('[data-chronicle-edit="overview"]').fill('人工修订：码头货单交接');
+        await editor2.locator('[data-chronicle-edit="location"]').fill('北港一号栈桥');
+        await editor2.locator('[data-chronicle-seg-vis="public"] [data-chronicle-edit="text"]').fill(
+            '人工修订正文：林舟与沈星在一号栈桥逐箱核对海图与货单并签字留档 <img src=x onerror="window.__xssTriggered++">。'
+        );
+        await editor2.locator('[data-action="saveFloorChronicle"][data-floor="2"]').click();
+        await page.waitForTimeout(100);
+
+        const updatedCard2Text = await panel.locator('[data-chronicle-floor="2"]').innerText();
+        assert.ok(updatedCard2Text.includes('已人工编辑'), `${tag}: saving inline edit must show 已人工编辑 badge`);
+        assert.ok(updatedCard2Text.includes('人工修订：码头货单交接'), `${tag}: updated overview must render`);
+        assert.ok(updatedCard2Text.includes('北港一号栈桥'), `${tag}: updated location must render`);
+        assert.ok(updatedCard2Text.includes('逐箱核对海图与货单'), `${tag}: updated public text must render`);
+        const savedFloor2 = await page.evaluate(() => window.story.g.getFloorSummary(2));
+        assert.equal(savedFloor2?.manualEdited, true, `${tag}: g.getFloorSummary(2).manualEdited must persist as true`);
+        assert.equal(savedFloor2?.overview, '人工修订：码头货单交接', `${tag}: edited overview must persist in graph`);
+        await checkNoOverflow(page, `${tag}/data-chronicles-after-save`);
+
+        // Click regenerateFloorChronicle on Floor 4 (with mocked custom endpoint fetch)
+        const card4 = panel.locator('[data-chronicle-floor="4"]');
+        await card4.locator('[data-chronicle-details="4"] > summary').click();
+        await page.waitForTimeout(60);
+        await card4.locator('[data-action="regenerateFloorChronicle"][data-floor="4"]').click();
+        await page.waitForFunction(() => window.__chronicleFetchCalls.some(c => c.floor === 4), { timeout: 6000 });
+        await page.waitForTimeout(120);
+        const regenCard4Text = await panel.locator('[data-chronicle-floor="4"]').innerText();
+        assert.ok(regenCard4Text.includes('第4楼接口生成纪要'), `${tag}: regenerated Floor 4 overview must update in UI`);
+        assert.ok(regenCard4Text.includes('通过自定义副接口生成的详尽公开纪要正文'), `${tag}: regenerated Floor 4 body must update in UI`);
+
+        // Click backfillMissingChronicles -> fills missing assistant Floor 10, preserves manual Floor 2
+        await panel.locator('[data-action="backfillMissingChronicles"]').click();
+        await page.waitForFunction(() => window.story.g.getFloorSummary(10) != null, { timeout: 6000 });
+        await page.waitForTimeout(150);
+        assert.equal(await panel.locator('[data-chronicle-floor="10"]').count(), 1, `${tag}: backfill must generate missing Floor 10 card`);
+        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 6, `${tag}: total chronicle cards must increase from 5 to 6`);
+        assert.match((await chronTabBtn.innerText()).trim(), /每楼纪要[\s\S]*6/, `${tag}: tab badge must update to 6 after backfill`);
+        const floor2AfterBackfill = await page.evaluate(() => window.story.g.getFloorSummary(2));
+        assert.equal(floor2AfterBackfill?.overview, '人工修订：码头货单交接', `${tag}: backfill must never overwrite manualEdited Floor 2`);
+        await checkNoOverflow(page, `${tag}/data-chronicles-after-backfill`);
+
+        // Click exportChroniclesWorldbook -> public-only, read-only, ZERO graph mutation!
+        const beforeExportSnap = await page.evaluate(() => ({
+            version: window.story.g.graphVersion,
+            count: window.story.g.floorSummaries.size,
+            serialized: JSON.stringify(window.story.g.serialize({ includeEmbeddings: false }))
+        }));
+        await panel.locator('[data-action="exportChroniclesWorldbook"]').click();
+        await page.waitForFunction(() => window.__exportedWorldbook !== null, { timeout: 5000 });
+        await page.waitForTimeout(80);
+        const afterExport = await page.evaluate(() => ({
+            version: window.story.g.graphVersion,
+            count: window.story.g.floorSummaries.size,
+            serialized: JSON.stringify(window.story.g.serialize({ includeEmbeddings: false })),
+            exported: window.__exportedWorldbook
+        }));
+        assert.equal(afterExport.version, beforeExportSnap.version, `${tag}: exportChroniclesWorldbook must NOT bump graphVersion`);
+        assert.equal(afterExport.count, beforeExportSnap.count, `${tag}: exportChroniclesWorldbook must NOT mutate floorSummaries count`);
+        assert.equal(afterExport.serialized, beforeExportSnap.serialized, `${tag}: exportChroniclesWorldbook must cause ZERO graph mutation`);
+        const exportedJsonStr = JSON.stringify(afterExport.exported?.worldbook || {});
+        assert.ok(exportedJsonStr.includes('逐箱核对海图与货单'), `${tag}: exported worldbook must include public chronicle content`);
+        assert.ok(!exportedJsonStr.includes('黄金虎符'), `${tag}: exported worldbook MUST strip private segment 黄金虎符`);
+        assert.ok(!exportedJsonStr.includes('钟楼暗格'), `${tag}: exported worldbook MUST strip private segment 钟楼暗格`);
+
+        // Click deleteFloorChronicle on Floor 6
+        const card6 = panel.locator('[data-chronicle-floor="6"]');
+        await card6.locator('[data-chronicle-details="6"] > summary').click();
+        await page.waitForTimeout(60);
+        await card6.locator('[data-action="deleteFloorChronicle"][data-floor="6"]').click();
+        await page.waitForTimeout(120);
+        assert.equal(await panel.locator('[data-chronicle-floor="6"]').count(), 0, `${tag}: Floor 6 card must be removed after delete`);
+        assert.equal(await page.evaluate(() => window.story.g.getFloorSummary(6)), null, `${tag}: Floor 6 must be deleted from graph`);
+        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 5, `${tag}: card count must decrement to 5 after delete`);
+        assert.match((await chronTabBtn.innerText()).trim(), /每楼纪要[\s\S]*5/, `${tag}: tab badge must decrement to 5 after delete`);
+        await checkNoOverflow(page, `${tag}/data-chronicles-after-delete`);
+
+        // =========================================================================
+        // 4. Zero XSS & zero console/page errors
+        // =========================================================================
+        assert.equal(await page.evaluate(() => window.__xssTriggered), 0, `${tag}: XSS triggered`);
+        assert.deepEqual(errors, [], `${tag}: console/page errors: ${errors.join(' | ')}`);
+        console.log(`PASS browser_400_chronicles_e2e (${tag})`);
+    } finally {
+        await page.close();
+    }
+}
+
+(async () => {
+    const executablePath = process.env.CHROMIUM_PATH || (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
+    const browser = await chromium.launch({
+        headless: true,
+        ...(executablePath ? { executablePath } : {})
+    });
+    try {
+        await runViewport(browser, 1280, 'midnight-indigo');
+        await runViewport(browser, 1280, 'paper-light');
+        await runViewport(browser, 375, 'midnight-indigo');
+        await runViewport(browser, 320, 'paper-light');
+        console.log('PASS browser_400_chronicles_e2e (1280 dark/light + 375 mobile + 320 overflow)');
+    } finally {
+        await browser.close();
+    }
+})().catch(err => {
+    console.error(err);
+    process.exit(1);
+});

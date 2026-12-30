@@ -12,6 +12,7 @@ import { mergePersonas, migrateTargets, plainPersonaName } from './persona_ident
 import { readPersonaEdge } from './persona_knowledge.js';
 import { normalizeCommitment } from './commitment_history.js';
 import { mapReceipts } from './recall_counts.js';
+import { deserializeFloorSummaries } from './graph_snapshot.js';
 
 // 0 是首个分支，null 表示本楼没有配对的用户消息，旧备份缺少字段则保持缺省。
 function revisionFields(ev) {
@@ -454,6 +455,17 @@ function prepareImport(payload, graph, incomingShortIds) {
         if (personaIds.size && Array.isArray(entry) && entry[0]) entry[0] = personaId(entry[0]);
         for (const row of list(entry?.[1])) row[1] = list(row[1]).map(factId);
     }
+    for (const entry of list(copy.floorSummaries)) {
+        const rec = Array.isArray(entry) ? entry[1] : entry;
+        if (!rec || typeof rec !== 'object') continue;
+        for (const seg of list(rec.segments)) {
+            if (!seg || typeof seg !== 'object') continue;
+            if (Array.isArray(seg.factIds)) seg.factIds = [...new Set(seg.factIds.map(factId))];
+            if (personaIds.size && Array.isArray(seg.participants)) {
+                seg.participants = [...new Set(seg.participants.map(personaId))];
+            }
+        }
+    }
     if (Array.isArray(copy.verifiedRecalls)) {
         // A dangling ID can coincide with a freshly allocated replacement.
         copy.verifiedRecalls = mapReceipts(copy.verifiedRecalls, {
@@ -634,7 +646,8 @@ export async function importGraphJson(text, targetGraph) {
     const personas = Array.isArray(payload.personas) ? payload.personas.filter(p => p?.id && p?.name) : [];
     const events = Array.isArray(payload.events) ? payload.events : [];
     const commitments = Array.isArray(payload.commitments) ? payload.commitments : [];
-    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !payload.archivedNpcs?.length && !commitments.length && !personas.length) throw new Error('JSON 里没有 npcs 或 events');
+    const floorSummaries = Array.isArray(payload.floorSummaries) ? payload.floorSummaries : [];
+    if (!npcs.length && !events.length && !payload.excludedNpcs?.length && !payload.archivedNpcs?.length && !commitments.length && !personas.length && !floorSummaries.length) throw new Error('JSON 里没有 npcs 或 events');
 
     let personaIdMap = new Map();
     if (personas.length) {
@@ -974,6 +987,20 @@ export async function importGraphJson(text, targetGraph) {
             }
         }
     }
+    let importedSummaries = 0;
+    if (floorSummaries.length) {
+        const parsedSummaries = deserializeFloorSummaries(floorSummaries);
+        for (const [floor, rec] of parsedSummaries) {
+            if (typeof targetGraph.setFloorSummary === 'function') {
+                const saved = targetGraph.setFloorSummary(floor, rec);
+                if (saved) importedSummaries++;
+            } else if (targetGraph.floorSummaries instanceof Map) {
+                targetGraph.floorSummaries.set(floor, rec);
+                if (typeof targetGraph.graphVersion === 'number') targetGraph.graphVersion++;
+                importedSummaries++;
+            }
+        }
+    }
     if (receiptPairs.size) {
         // Recheck the actual historical grant after all testimony and author
         // revocations have been restored. No transcript or prompt is imported.
@@ -994,6 +1021,7 @@ export async function importGraphJson(text, targetGraph) {
         events: events.length,
         facts: factCount,
         edges,
+        ...(importedSummaries ? { floorSummaries: importedSummaries } : {}),
         warnings
     };
 }
@@ -1118,6 +1146,7 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
         ...(Array.isArray(data.commitments) && data.commitments.length ? { commitments: data.commitments.map(([, c]) => c) } : {}),
         ...(data.timeAnchor ? { timeAnchor: data.timeAnchor } : {}),
         ...(data.coveredFloors?.length && { coveredFloors: data.coveredFloors }),
+        ...(data.floorSummaries?.length ? { floorSummaries: data.floorSummaries.map(([, rec]) => rec) } : {}),
         verifiedRecalls: data.verifiedRecalls || [],
         ...(data.recallLog?.length && { recallLog: data.recallLog })
     }, null, 2);

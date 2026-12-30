@@ -35,3 +35,4 @@ export * from '../recall_explain.js';
 export { buildDynamicStateAnchors } from '../turn_local.js';
 export * from '../coexist_backdrop.js';
 export * from '../persisted_data_view.js';
+export * from '../floor_chronicles.js';

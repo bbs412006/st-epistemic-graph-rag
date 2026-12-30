@@ -11,7 +11,7 @@ import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 import { relationPolarityLabel } from './relation_history.js';
 
-const PANEL_VERSION = '3.3.7';
+const PANEL_VERSION = '4.0.0';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -126,7 +126,8 @@ const PROMPT_GROUP_META = {
     loreProfile: { title: '世界书建档提示词', keys: ['loreProfileSync'] },
     chapter: { title: '主观阶段结晶提示词', keys: ['chapterConsolidate'] },
     npcRepair: { title: '单人物智能补缺提示词', keys: ['npcRepair'] },
-    judge: { title: '召回 AI 评分提示词', keys: ['recallJudge'] }
+    judge: { title: '召回 AI 评分提示词', keys: ['recallJudge'] },
+    chronicle: { title: '每楼纪要提示词', keys: ['floorChronicle'] }
 };
 
 function getPromptEntryMap(state) {
@@ -266,6 +267,8 @@ let dataPageIdx = 0;
 let dataDbInventory = null;
 let dataDbLoading = false;
 let dataRenderedChatId = '';
+const chronicleExpandedFloors = new Set();
+let chronicleEditingFloor = null;
 
 const isApiDirty = () => apiKinds.some(kind=>apiDirty[kind]);
 const graphApiDirty = () => apiDirty.summary || apiDirty.vector;
@@ -2032,7 +2035,7 @@ function dataTabHtml() {
         <div class="egm-data-toolbar">
           <label class="egm-lookup egm-data-search-wrap">
             ${egIcon('search')}
-            <input class="text_pole egm-search-input" type="search" data-data="search" aria-label="搜索全部落地数据" placeholder="搜角色、事实、f编号、#楼层、约定、底稿、代称…" value="">
+            <input class="text_pole egm-search-input" type="search" data-data="search" aria-label="搜索全部落地数据" placeholder="搜角色、事实、f编号、H编号、#楼层、纪要、约定、底稿…" value="">
           </label>
           <div class="egm-actions egm-data-actions">
             <button class="menu_button egm-btn-sm" type="button" data-action="refreshDataView">${egIcon('history')}刷新</button>
@@ -2310,6 +2313,14 @@ function settingsTabHtml(state = {}) {
     const mergeAbsentPlaceholders = s.mergeAbsentPlaceholders !== false;
     const autoHideFabWithTransam = s.autoHideFabWithTransam !== false;
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
+    const ncRaw = s.nativeChronicle && typeof s.nativeChronicle === 'object' ? s.nativeChronicle : {};
+    const ncEnabled = ncRaw.enabled !== false;
+    const ncWriteMode = ncRaw.writeMode === 'relay' ? 'relay' : 'combined';
+    const ncKeepRecentRawFloors = Number.isFinite(Number(ncRaw.keepRecentRawFloors)) ? Math.min(50, Math.max(2, Math.round(Number(ncRaw.keepRecentRawFloors)))) : 5;
+    const ncRecallMaxCount = Number.isFinite(Number(ncRaw.recallMaxCount)) ? Math.min(20, Math.max(1, Math.round(Number(ncRaw.recallMaxCount)))) : 6;
+    const ncRecallMaxChars = Number.isFinite(Number(ncRaw.recallMaxChars)) ? Math.min(40000, Math.max(1500, Math.round(Number(ncRaw.recallMaxChars)))) : 16000;
+    const ncTargetMinChars = Number.isFinite(Number(ncRaw.targetMinChars)) ? Math.min(1500, Math.max(200, Math.round(Number(ncRaw.targetMinChars)))) : 500;
+    const ncAutoRetryMissing = ncRaw.autoRetryMissing !== false;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
       <section class="egm-settings-card egm-pair-card" data-state="snapshotReview" hidden></section>
@@ -2430,6 +2441,42 @@ function settingsTabHtml(state = {}) {
         </details>
       </section>
 
+      ${settingsHeading('每楼原生纪要（4.0）', 'book', helpDotHtml('为每楼生成带公开/私密分段的详尽剧情纪要，远期对话按需精准召回且绝不隐藏原聊天楼层；复用现有建图/分析接口，无需新增 API。', '每楼原生纪要（4.0）'))}
+      <section class="egm-settings-card egm-pref-list egm-chronicle-settings-card" data-state="nativeChronicleCard">
+        <label class="egm-pref-row">
+          <span>启用每楼原生纪要${helpDotHtml('开启后为每楼沉淀原生纪要，并将超过保留窗口的旧楼按需召回注入，零剧透且不隐藏原聊天楼层。', '启用每楼原生纪要')}</span>
+          <input type="checkbox" data-config-field="ncEnabled" ${ncEnabled ? 'checked' : ''}>
+        </label>
+        <div class="egm-pref-row" data-config="ncWriteMode" ${ncEnabled ? '' : 'hidden'}>
+          <span>写入模式${helpDotHtml('合体单次：建图同轮顺带输出纪要块，零额外请求；建图后接力：建图落库后再独立接力生成纪要，更稳妥且适合较弱模型。', '写入模式')}</span>
+          <select class="text_pole" data-config-field="ncWriteMode" aria-label="每楼纪要写入模式">
+            <option value="combined" ${ncWriteMode !== 'relay' ? 'selected' : ''} data-icon="stack" data-description="建图同轮附带输出每楼纪要，零额外 API 请求（截断时自动保底图谱）。">合体单次</option>
+            <option value="relay" ${ncWriteMode === 'relay' ? 'selected' : ''} data-icon="forward" data-description="建图落库后独立接力生成每楼纪要，复用现有副接口，容错更高。">建图后接力</option>
+          </select>
+        </div>
+        <div class="egm-pref-row" data-config="ncKeepRecentRawFloors" ${ncEnabled ? '' : 'hidden'}>
+          <span>保留最近原文楼数${helpDotHtml('发送给主模型时完整保留的最近原文楼数（2–50，默认 5）；更早楼层仅在已有有效纪要时才折叠为按需召回，绝不隐藏聊天界面。', '保留最近原文楼数')}</span>
+          ${configStepper('ncKeepRecentRawFloors', '保留最近原文楼数', ncKeepRecentRawFloors, 2, 50, 1)}
+        </div>
+        <div class="egm-pref-row" data-config="ncRecallMaxCount" ${ncEnabled ? '' : 'hidden'}>
+          <span>远期纪要召回条数${helpDotHtml('每轮最多召回的历史每楼纪要条数（1–20，默认 6），始终按时间顺序注入；符合条件条数不超过上限时直接直通。', '远期纪要召回条数')}</span>
+          ${configStepper('ncRecallMaxCount', '远期纪要召回条数', ncRecallMaxCount, 1, 20, 1)}
+        </div>
+        <div class="egm-pref-row" data-config="ncRecallMaxChars" ${ncEnabled ? '' : 'hidden'}>
+          <span>纪要独立字数上限${helpDotHtml('每楼纪要专属注入字数预算（1500–40000，默认 16000），独立于「注入字数上限」，绝不挤占角色档案、关系或秘密记忆。', '纪要独立字数上限')}</span>
+          ${configStepper('ncRecallMaxChars', '纪要独立字数上限', ncRecallMaxChars, 1500, 40000, 500)}
+        </div>
+        <div class="egm-pref-row" data-config="ncTargetMinChars" ${ncEnabled ? '' : 'hidden'}>
+          <span>单楼目标字数${helpDotHtml('常规长楼纪要的详尽度目标下限（200–1500，默认 500）；若本楼原文较短则按实记录、绝不脑补凑字。', '单楼目标字数')}</span>
+          ${configStepper('ncTargetMinChars', '单楼目标字数', ncTargetMinChars, 200, 1500, 50)}
+        </div>
+        <label class="egm-pref-row" data-config="ncAutoRetryMissing" ${ncEnabled ? '' : 'hidden'}>
+          <span>缺纪要自动静默补齐${helpDotHtml('当合体输出遗漏/截断纪要块，或内联建图完成后，自动用已配置的副接口后台静默补齐该楼纪要，不重复建图。', '缺纪要自动静默补齐')}</span>
+          <input type="checkbox" data-config-field="ncAutoRetryMissing" ${ncAutoRetryMissing ? 'checked' : ''}>
+        </label>
+        ${promptGroupFoldHtml('chronicle', state)}
+      </section>
+
       ${settingsHeading('模型接口设置', 'adjust', helpDotHtml('酒馆主模型负责正文和内联建图；下方 4 项按需展开配置、各自独立保存，点击「测试连接」会真实发起一次检测请求。', '模型接口设置'))}
       <div class="egm-api-group">
         <div class="egm-apis">
@@ -2444,7 +2491,7 @@ function settingsTabHtml(state = {}) {
       <section class="egm-settings-card egm-pref-list egm-history-card" data-state="historyControls">
         <div class="egm-pref-row" data-state="localWindow" hidden>
           <span>最近正文楼数</span>
-          ${configStepper('recentWindowSize', '最近正文楼数', recentWindowSize, 4, 64, 1, true)}
+          ${configStepper('recentWindowSize', '最近正文楼数', recentWindowSize, 2, 64, 1, true)}
         </div>
         <div aria-live="polite" class="egm-history-summary">
           <strong data-state="historyTitle"></strong>
@@ -4469,7 +4516,7 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const recentWindowInput = panel.querySelector('[data-config-field="recentWindowSize"]');
     const topKInput = panel.querySelector('[data-config-field="topK"]');
     const maxPromptCharsInput = panel.querySelector('[data-config-field="maxPromptChars"]');
-    const recentWindowSize = Math.min(64, Math.max(4, Math.round(Number(recentWindowInput?.value) || 16)));
+    const recentWindowSize = Math.min(64, Math.max(2, Math.round(Number(recentWindowInput?.value) || 16)));
     const topK = Math.min(24, Math.max(1, Math.round(Number(topKInput?.value) || 8)));
     const maxPromptChars = Math.min(32000, Math.max(400, Math.round(Number(maxPromptCharsInput?.value) || 3200)));
     if (recentWindowInput) recentWindowInput.value = String(recentWindowSize);
@@ -4545,6 +4592,44 @@ async function saveSettingsFromPanel(sourceEl = null) {
         if (el) { rv2Patch[k] = Boolean(el.checked); hasRv2El = true; }
     }
     if (hasRv2El) patch.recallV2 = rv2Patch;
+    const ncEnabledEl = panel.querySelector('[data-config-field="ncEnabled"]');
+    const ncWriteModeEl = panel.querySelector('[data-config-field="ncWriteMode"]');
+    const ncKeepEl = panel.querySelector('[data-config-field="ncKeepRecentRawFloors"]');
+    const ncMaxCountEl = panel.querySelector('[data-config-field="ncRecallMaxCount"]');
+    const ncMaxCharsEl = panel.querySelector('[data-config-field="ncRecallMaxChars"]');
+    const ncTargetMinEl = panel.querySelector('[data-config-field="ncTargetMinChars"]');
+    const ncAutoRetryEl = panel.querySelector('[data-config-field="ncAutoRetryMissing"]');
+    if (ncEnabledEl || ncWriteModeEl || ncKeepEl || ncMaxCountEl || ncMaxCharsEl || ncTargetMinEl || ncAutoRetryEl) {
+        const clampNcInt = (el, min, max, fallback) => {
+            const raw = String(el?.value ?? '').trim();
+            const n = raw === '' ? NaN : Number(raw);
+            return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+        };
+        const ncEnabled = ncEnabledEl ? Boolean(ncEnabledEl.checked) : true;
+        const ncWriteMode = ncWriteModeEl?.value === 'relay' ? 'relay' : 'combined';
+        const ncKeepRecentRawFloors = clampNcInt(ncKeepEl, 2, 50, 5);
+        const ncRecallMaxCount = clampNcInt(ncMaxCountEl, 1, 20, 6);
+        const ncRecallMaxChars = clampNcInt(ncMaxCharsEl, 1500, 40000, 16000);
+        const ncTargetMinChars = clampNcInt(ncTargetMinEl, 200, 1500, 500);
+        const ncAutoRetryMissing = ncAutoRetryEl ? Boolean(ncAutoRetryEl.checked) : true;
+        if (ncKeepEl) ncKeepEl.value = String(ncKeepRecentRawFloors);
+        if (ncMaxCountEl) ncMaxCountEl.value = String(ncRecallMaxCount);
+        if (ncMaxCharsEl) ncMaxCharsEl.value = String(ncRecallMaxChars);
+        if (ncTargetMinEl) ncTargetMinEl.value = String(ncTargetMinChars);
+        for (const key of ['ncWriteMode', 'ncKeepRecentRawFloors', 'ncRecallMaxCount', 'ncRecallMaxChars', 'ncTargetMinChars', 'ncAutoRetryMissing']) {
+            const row = panel.querySelector(`[data-config="${key}"]`);
+            if (row) row.hidden = !ncEnabled;
+        }
+        patch.nativeChronicle = {
+            enabled: ncEnabled,
+            writeMode: ncWriteMode,
+            keepRecentRawFloors: ncKeepRecentRawFloors,
+            recallMaxCount: ncRecallMaxCount,
+            recallMaxChars: ncRecallMaxChars,
+            targetMinChars: ncTargetMinChars,
+            autoRetryMissing: ncAutoRetryMissing
+        };
+    }
     const llmRerankEl = panel.querySelector('[data-config-field="llmRerank"]');
     if (llmRerankEl) {
         patch.llmRerank = Boolean(llmRerankEl.checked);
@@ -6940,6 +7025,176 @@ async function handleDataExplorerAction({ action, button }) {
         setNotice(copied ? '✓ 已复制落地数据摘要（已脱敏，不含密钥）' : '复制失败，请手动导出备份', copied ? 'ok' : 'warn');
         return ACTION_HANDLED;
     }
+    if (action === 'toggleChronicleEdit') {
+        const floor = Number(button.dataset.floor);
+        if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
+        chronicleEditingFloor = chronicleEditingFloor === floor ? null : floor;
+        chronicleExpandedFloors.add(floor);
+        await renderDataTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'saveFloorChronicle') {
+        const floor = Number(button.dataset.floor);
+        if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
+        if (!actions?.saveFloorChronicle) {
+            setNotice('当前版本暂不支持保存每楼纪要', 'warn');
+            return ACTION_HANDLED;
+        }
+        const editor = button.closest('[data-chronicle-editor]') || root()?.querySelector(`[data-chronicle-editor="${floor}"]`);
+        if (!editor) return ACTION_HANDLED;
+        const overview = String(editor.querySelector('[data-chronicle-edit="overview"]')?.value || '').trim();
+        const storyTime = String(editor.querySelector('[data-chronicle-edit="storyTime"]')?.value || '').trim();
+        const location = String(editor.querySelector('[data-chronicle-edit="location"]')?.value || '').trim();
+        const segments = [];
+        editor.querySelectorAll('[data-chronicle-seg-idx]').forEach((segEl, idx) => {
+            const text = String(segEl.querySelector('[data-chronicle-edit="text"]')?.value || '').trim();
+            if (!text) return;
+            const visibility = segEl.dataset.chronicleSegVis === 'private' ? 'private' : 'public';
+            const id = String(segEl.dataset.chronicleSegId || `seg_${idx + 1}`).trim();
+            const participantsRaw = segEl.querySelector('[data-chronicle-edit="participants"]')?.value || '';
+            const factIdsRaw = segEl.querySelector('[data-chronicle-edit="factIds"]')?.value || '';
+            segments.push({
+                id,
+                visibility,
+                participants: visibility === 'private'
+                    ? String(participantsRaw).split(/[,，、;；]+/u).map(s => s.trim()).filter(Boolean)
+                    : [],
+                factIds: String(factIdsRaw).split(/[,，、;；\s]+/u).map(s => s.trim()).filter(Boolean),
+                text
+            });
+        });
+        if (!segments.length) {
+            setNotice('纪要正文不能为空', 'warn');
+            return ACTION_HANDLED;
+        }
+        button.disabled = true;
+        try {
+            await actions.saveFloorChronicle(floor, { overview, storyTime, location, segments });
+            chronicleEditingFloor = null;
+            chronicleExpandedFloors.add(floor);
+            setNotice(`✓ 已保存 #${floor} 楼纪要（已标记人工编辑）`, 'ok');
+            await renderDataTab();
+        } catch (err) {
+            setNotice(err?.message || String(err), 'error', 0);
+        } finally {
+            if (button.isConnected) button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'deleteFloorChronicle') {
+        const floor = Number(button.dataset.floor);
+        if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
+        if (!actions?.deleteFloorChronicle) {
+            setNotice('当前版本暂不支持删除每楼纪要', 'warn');
+            return ACTION_HANDLED;
+        }
+        button.disabled = true;
+        try {
+            const ok = await actions.deleteFloorChronicle(floor);
+            chronicleExpandedFloors.delete(floor);
+            if (chronicleEditingFloor === floor) chronicleEditingFloor = null;
+            setNotice(ok ? `✓ 已删除 #${floor} 楼纪要` : `未找到 #${floor} 楼纪要`, ok ? 'ok' : 'warn');
+            await renderDataTab();
+        } catch (err) {
+            setNotice(err?.message || String(err), 'error', 0);
+        } finally {
+            if (button.isConnected) button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'regenerateFloorChronicle') {
+        const floor = Number(button.dataset.floor);
+        if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
+        if (!actions?.regenerateFloorChronicle) {
+            setNotice('当前版本暂不支持重跑每楼纪要', 'warn');
+            return ACTION_HANDLED;
+        }
+        button.disabled = true;
+        const prevText = button.textContent;
+        button.textContent = '重跑中…';
+        try {
+            const res = await actions.regenerateFloorChronicle(floor);
+            if (chronicleEditingFloor === floor) chronicleEditingFloor = null;
+            chronicleExpandedFloors.add(floor);
+            const ok = Boolean(res && res.ok !== false && !res.error);
+            setNotice(res?.message || res?.error || (ok ? `✓ 已重跑 #${floor} 楼纪要` : `#${floor} 楼纪要未更新`), ok ? 'ok' : 'warn');
+            await renderDataTab();
+        } catch (err) {
+            setNotice(err?.message || String(err), 'error', 0);
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = prevText;
+            }
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'backfillMissingChronicles') {
+        if (!actions?.backfillMissingChronicles) {
+            setNotice('当前版本暂不支持补齐缺失纪要', 'warn');
+            return ACTION_HANDLED;
+        }
+        button.disabled = true;
+        const prevText = button.textContent;
+        button.textContent = '补齐中…';
+        try {
+            const res = await actions.backfillMissingChronicles();
+            const completed = Number(res?.completed ?? res?.processed ?? 0);
+            const failed = Number(res?.failed ?? 0);
+            const firstErr = res?.error || (Array.isArray(res?.errors) && res.errors[0]
+                ? (typeof res.errors[0] === 'string' ? res.errors[0] : (res.errors[0].error || res.errors[0].message || ''))
+                : '');
+            const blocked = res?.ok === false || res?.aborted === true;
+            const msg = res?.message
+                || (blocked && !completed && !failed ? (firstErr || (res?.aborted ? '已中止缺失纪要补齐' : '未能补齐缺失纪要，请检查接口配置')) : '')
+                || (completed > 0
+                    ? `✓ 已补齐 ${completed} 楼纪要${failed > 0 ? `（失败 ${failed} 楼${firstErr ? `：${firstErr}` : ''}）` : ''}`
+                    : (failed > 0
+                        ? `补齐未完成：失败 ${failed} 楼${firstErr ? `（${firstErr}）` : ''}`
+                        : '当前没有待补齐的缺失纪要'));
+            setNotice(msg, (blocked || failed > 0) ? 'warn' : 'ok');
+            await renderDataTab();
+        } catch (err) {
+            setNotice(err?.message || String(err), 'error', 0);
+        } finally {
+            if (button.isConnected) {
+                button.disabled = false;
+                button.textContent = prevText;
+            }
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'exportChroniclesWorldbook') {
+        if (!actions?.exportChroniclesWorldbook) {
+            setNotice('当前版本暂不支持导出世界书', 'warn');
+            return ACTION_HANDLED;
+        }
+        button.disabled = true;
+        try {
+            const res = await actions.exportChroniclesWorldbook();
+            if (res?.ok) {
+                setNotice(`✓ ${res.message || `已导出 ${res.count || 0} 条纯净每楼纪要到世界书`}`, 'ok');
+            } else if (res?.fallbackDownload && res.json) {
+                let exported = false;
+                try {
+                    triggerJsonDownload(res.filename, res.json);
+                    exported = true;
+                } catch {
+                    exported = await copyPlainText(res.json);
+                }
+                setNotice(exported
+                    ? `✓ 已导出纯净版世界书 JSON（${res.count || 0} 条公开纪要，已剔除私密段）`
+                    : (res.message || '导出失败，请重试'), exported ? 'ok' : 'warn');
+            } else {
+                setNotice(res?.message || '当前没有可导出的公开每楼纪要', 'warn');
+            }
+        } catch (err) {
+            setNotice(err?.message || String(err), 'error', 0);
+        } finally {
+            if (button.isConnected) button.disabled = false;
+        }
+        return ACTION_HANDLED;
+    }
     return null;
 }
 
@@ -7002,7 +7257,9 @@ const PANEL_ACTION_GROUPS = [
     ]],
     ['dataExplorer', handleDataExplorerAction, [
         'gotoData', 'setDataSection', 'setDataFactFilter', 'dataPage', 'refreshDataView',
-        'dataOpenNpc', 'copyDataSummary'
+        'dataOpenNpc', 'copyDataSummary',
+        'backfillMissingChronicles', 'exportChroniclesWorldbook',
+        'toggleChronicleEdit', 'saveFloorChronicle', 'regenerateFloorChronicle', 'deleteFloorChronicle'
     ]],
     ['logs', handleLogsAndJudgeAction, [
         'applyLogFeedback', 'compareLogRecall', 'applyTuningTip', 'removeLearnedAlias',
@@ -8056,6 +8313,7 @@ function formatPersistedDataTextSummary(snap) {
         `事实与事件：有效事实 ${snap.factsAndEvents?.activeFacts || 0}（总 ${snap.factsAndEvents?.totalFacts || 0}，秘密 ${snap.factsAndEvents?.secretCount || 0}）· 事件 ${snap.factsAndEvents?.totalEvents || 0} · 实体 ${snap.factsAndEvents?.totalEntities || 0}`,
         `知情与认知：有效知情边 ${snap.epistemic?.activeEdgeCount || 0} · 遗忘/撤权 ${snap.epistemic?.forgottenEdgeCount || 0} · 二阶认知 ${snap.epistemic?.beliefCount || 0} · 越界纠错 ${snap.epistemic?.leakCorrectionCount || 0}`,
         `约定与底稿：约定 ${snap.commitments?.total || 0}（进行中 ${snap.commitments?.activeCount || 0}）· 协同宏观底稿 ${snap.backdrops?.total || 0}`,
+        `每楼纪要：已沉淀 ${snap.chronicles?.totalChronicles || 0} 楼（共 ${snap.chronicles?.totalChars || 0} 字 · 人工编辑 ${snap.chronicles?.manualEditedCount || 0} · 待补 ${snap.chronicles?.missingAssistantFloors || 0} 楼）`,
         `自学习与召回：习得代称 ${snap.learning?.aliasCount || 0} · 评分反馈 ${snap.learning?.feedbackCount || 0} · 核实召回 ${snap.learning?.verifiedRecallCount || 0}`,
         `楼层与分支：覆盖 ${snap.floors?.coveredCount || 0} 楼 · 在场记录 ${snap.floors?.presenceFloorCount || 0} 楼 · 重摇分支 ${snap.floors?.swipeBranchCount || 0}`
     ];
@@ -8163,6 +8421,7 @@ function renderDataAllSection(snap, q) {
         ['facts', 'book', '事实与事件库', `${snap.factsAndEvents.activeFacts} 事实 · ${snap.factsAndEvents.totalEvents} 事件 · ${snap.factsAndEvents.totalEntities} 实体`, '所有落地事实、重要度层级、秘密标记、向量状态与实体索引'],
         ['epistemic', 'seal', '知情权与认知演变', `${snap.epistemic.activeEdgeCount} 知情边 · ${snap.epistemic.beliefCount} 二阶认知 · ${snap.epistemic.leakCorrectionCount} 纠错`, '谁通过何种途径在几楼获知、传闻失真与自动越界纠错台账'],
         ['commitments', 'pin', '约定与伏笔账本', `${snap.commitments.total} 条约定（${snap.commitments.activeCount} 进行中）`, '承诺内容、知情者、地点/时间/物品/前置事实触发条件'],
+        ['chronicles', 'book', '每楼原生纪要（4.0）', `${snap.chronicles?.totalChronicles || 0} 楼纪要 · ${snap.chronicles?.totalChars || 0} 字${snap.chronicles?.missingAssistantFloors ? ` · 待补 ${snap.chronicles.missingAssistantFloors} 楼` : ''}`, '逐楼详尽剧情纪要、公开/私密视角分段、在线编辑、单楼重跑与纯净世界书导出'],
         ['backdrops', 'stack', '协同共存宏观底稿', `${snap.backdrops.total} 条缓存（${snap.backdrops.splitCount} 脱敏 / ${snap.backdrops.cleanCount} 纯净）`, '三红大总结拆分后的纯净宏观底稿与受控私密子句缓存'],
         ['learning', 'star', '自学习与召回沉淀', `${snap.learning.aliasCount} 代称 · ${snap.learning.feedbackCount} 反馈 · ${snap.learning.verifiedRecallCount} 核实`, 'AI 评分习得代称词典、分支绑定权重反馈与召回提及回执'],
         ['floors', 'clock', '楼层、时间轴与分支', `${snap.floors.coveredCount} 覆盖楼 · ${snap.floors.swipeBranchCount} 分支快照`, '剧情时间锚点、各楼在场角色表、重摇回退分支与冷却键']
@@ -8254,6 +8513,7 @@ function renderDataAllSection(snap, q) {
         <span class="egm-ta-pill">一致性守卫：${st.consistencyGuard ? '开' : '关'}</span>
         <span class="egm-ta-pill">AI 召回评分：${st.autoJudgeRecall ? '开' : '关'}</span>
         <span class="egm-ta-pill">LLM 精排：${st.llmRerank ? '开' : '关'}</span>
+        <span class="egm-ta-pill ${st.nativeChronicle?.enabled !== false ? 'is-ok' : ''}">每楼纪要：${st.nativeChronicle?.enabled !== false ? `${st.nativeChronicle?.writeMode === 'relay' ? '接力' : '合体'} · 留${st.nativeChronicle?.keepRecentRawFloors || 5}楼` : '关'}</span>
       </div>
       <div class="egm-data-api-grid">
         ${(st.apis || []).map(a => `
@@ -8634,6 +8894,175 @@ function renderDataFloorsSection(snap, q) {
     return anchorHtml + floorsHtml + branchHtml;
 }
 
+function chronicleSourceLabel(source) {
+    const map = {
+        combined: '合体单次',
+        combined_truncated: '合体截断恢复',
+        relay: '建图后接力',
+        retry: '自动补齐',
+        inline: '内联生成',
+        standalone: '独立补齐',
+        backfill: '批量补齐',
+        regenerate: '手动重跑',
+        manual_regen: '手动重跑',
+        manual: '人工编辑'
+    };
+    return map[source] || source || '合体单次';
+}
+
+function syncExpandedChronicleDetailsFromDom(panel) {
+    if (!panel || dataSection !== 'chronicles') return;
+    const nodes = panel.querySelectorAll('[data-chronicle-details]');
+    if (!nodes.length) return;
+    for (const el of nodes) {
+        const fl = Number(el.dataset.chronicleDetails);
+        if (!Number.isInteger(fl) || fl < 0) continue;
+        if (el.open) chronicleExpandedFloors.add(fl);
+        else if (chronicleEditingFloor !== fl) chronicleExpandedFloors.delete(fl);
+    }
+}
+
+function renderDataChroniclesSection(snap, q) {
+    const ch = snap.chronicles || {};
+    const allItems = Array.isArray(ch.items) ? ch.items : [];
+    const missingCount = Number(ch.missingAssistantFloors) || 0;
+
+    const actionBar = `<section class="egm-settings-card egm-chronicle-toolbar">
+      <div class="egm-chronicle-toolbar-stats">
+        <span class="egm-ta-pill is-info">已沉淀 ${ch.totalChronicles || 0} 楼</span>
+        <span class="egm-ta-pill">共 ${ch.totalChars || 0} 字</span>
+        ${missingCount > 0
+            ? `<span class="egm-ta-pill is-warn">待补 ${missingCount} 楼</span>`
+            : (ch.totalChronicles > 0 ? '<span class="egm-ta-pill is-ok">当前已全覆盖</span>' : '')}
+        ${ch.manualEditedCount > 0 ? `<span class="egm-ta-pill is-accent">人工编辑 ${ch.manualEditedCount}</span>` : ''}
+      </div>
+      <div class="egm-actions egm-chronicle-toolbar-actions">
+        <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="backfillMissingChronicles" ${!snap.hasChat ? 'disabled' : ''}>${egIcon('play')}补齐缺失纪要${missingCount > 0 ? ` (${missingCount})` : ''}</button>
+        <button class="menu_button egm-btn-sm" type="button" data-action="exportChroniclesWorldbook" ${!(ch.totalChronicles > 0) ? 'disabled' : ''} title="仅导出公开纪要段（自动剔除私密段与秘密词条），绝不修改当前图谱">${egIcon('book')}导出纯净版到世界书</button>
+      </div>
+    </section>`;
+
+    const items = allItems.filter(item => dataMatchQuery(
+        q,
+        item.codeIndex,
+        `#${item.floor}`,
+        String(item.floor),
+        item.overview,
+        item.storyTime,
+        item.location,
+        (item.segments || []).map(s => s.text),
+        (item.segments || []).flatMap(s => s.participants || []),
+        (item.segments || []).flatMap(s => s.factIds || [])
+    ));
+
+    if (!items.length) {
+        const emptyText = allItems.length
+            ? '暂无匹配的每楼纪要（可搜 H编号、#楼号、概览、地点、人物或正文关键词）。'
+            : (missingCount > 0
+                ? `当前聊天共有 ${missingCount} 个助手楼层尚未生成每楼纪要，可点击上方「补齐缺失纪要」一键补齐（直接锚定已有图谱，不重复建图）。`
+                : '当前聊天尚未生成每楼原生纪要。开启设置中的「每楼原生纪要（4.0）」后，后续建图会自动沉淀每楼详尽纪要。');
+        return actionBar + `<div class="egm-empty">${escapeHtml(emptyText)}</div>`;
+    }
+
+    const PAGE = 20;
+    const page = Math.min(dataPageIdx, Math.max(0, Math.ceil(items.length / PAGE) - 1));
+    const slice = items.slice(page * PAGE, (page + 1) * PAGE);
+
+    const cardsHtml = slice.map(item => {
+        const isEditing = chronicleEditingFloor === item.floor;
+        const isOpen = isEditing || chronicleExpandedFloors.has(item.floor);
+        const segs = Array.isArray(item.segments) && item.segments.length
+            ? item.segments
+            : [{ id: 'seg_1', visibility: 'public', participants: [], factIds: [], text: '' }];
+
+        const bodyContent = isEditing
+            ? `<div class="egm-chronicle-editor" data-chronicle-editor="${item.floor}">
+                <label class="egm-field">
+                  <span>一句话概览（≤30字，勿剧透私密段）</span>
+                  <input class="text_pole" type="text" data-chronicle-edit="overview" maxlength="80" value="${escapeHtml(item.overview || '')}" placeholder="本楼公开主线概览">
+                </label>
+                <div class="egm-chronicle-meta-grid">
+                  <label class="egm-field">
+                    <span>故事时间</span>
+                    <input class="text_pole" type="text" data-chronicle-edit="storyTime" maxlength="120" value="${escapeHtml(item.storyTime || '')}" placeholder="如：10月14日 14:00—14:20">
+                  </label>
+                  <label class="egm-field">
+                    <span>地点</span>
+                    <input class="text_pole" type="text" data-chronicle-edit="location" maxlength="120" value="${escapeHtml(item.location || '')}" placeholder="如：城南书局">
+                  </label>
+                </div>
+                <div class="egm-chronicle-edit-segs">
+                  ${segs.map((seg, idx) => {
+                      const isPriv = seg.visibility === 'private';
+                      return `<div class="egm-chronicle-edit-seg ${isPriv ? 'is-private' : 'is-public'}" data-chronicle-seg-idx="${idx}" data-chronicle-seg-vis="${isPriv ? 'private' : 'public'}" data-chronicle-seg-id="${escapeHtml(seg.id || `seg_${idx + 1}`)}">
+                        <div class="egm-chronicle-seg-head">
+                          <span class="egm-ta-pill ${isPriv ? 'is-warn' : 'is-ok'}">${isPriv ? `${egIcon('lock')}私密段` : '公开纪要'}</span>
+                          ${isPriv ? `<input class="text_pole egm-chronicle-inline-input" type="text" data-chronicle-edit="participants" value="${escapeHtml((seg.participants || []).join(', '))}" placeholder="知情角色（逗号分隔）" aria-label="私密段知情者">` : ''}
+                          <input class="text_pole egm-chronicle-inline-input" type="text" data-chronicle-edit="factIds" value="${escapeHtml((seg.factIds || []).join(', '))}" placeholder="关联事实（如 f12, f13）" aria-label="关联事实编号">
+                        </div>
+                        <textarea class="text_pole egm-chronicle-textarea" rows="6" data-chronicle-edit="text" aria-label="${isPriv ? '私密段正文' : '公开纪要正文'}">${escapeHtml(seg.text || '')}</textarea>
+                      </div>`;
+                  }).join('')}
+                </div>
+                <div class="egm-actions egm-chronicle-edit-actions">
+                  <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveFloorChronicle" data-floor="${item.floor}">${egIcon('ok')}保存</button>
+                  <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleEdit" data-floor="${item.floor}">取消</button>
+                </div>
+              </div>`
+            : `<div class="egm-chronicle-segments">
+                ${segs.map(seg => {
+                    const isPriv = seg.visibility === 'private';
+                    const headerMeta = [];
+                    if (isPriv) {
+                        headerMeta.push(seg.participants?.length
+                            ? `知情: ${seg.participants.join(', ')}`
+                            : '知情: 未标注');
+                    }
+                    if (seg.factIds?.length) {
+                        headerMeta.push(`关联 ${seg.factIds.join(', ')}`);
+                    }
+                    return `<div class="egm-chronicle-seg ${isPriv ? 'is-private' : 'is-public'}">
+                      <div class="egm-chronicle-seg-head">
+                        <span class="egm-ta-pill ${isPriv ? 'is-warn' : 'is-ok'}">${isPriv ? `${egIcon('lock')}私密段` : '公开纪要'}</span>
+                        ${headerMeta.length ? `<span class="egm-chronicle-seg-meta">${escapeHtml(headerMeta.join(' · '))}</span>` : ''}
+                      </div>
+                      <div class="egm-chronicle-seg-text">${escapeHtml(seg.text || '')}</div>
+                    </div>`;
+                }).join('')}
+              </div>
+              <div class="egm-chronicle-foot">
+                <span class="egm-data-muted">来源：${escapeHtml(chronicleSourceLabel(item.source))} · ${escapeHtml(formatDataTimestamp(item.updatedAt))}</span>
+                <div class="egm-actions egm-chronicle-card-actions">
+                  <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleEdit" data-floor="${item.floor}">${egIcon('edit')}编辑</button>
+                  <button class="menu_button egm-btn-sm" type="button" data-action="regenerateFloorChronicle" data-floor="${item.floor}">${egIcon('history')}重跑</button>
+                  <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteFloorChronicle" data-floor="${item.floor}">${egIcon('trash')}删除</button>
+                </div>
+              </div>`;
+
+        return `<article class="egm-chronicle-card${isEditing ? ' is-editing' : ''}" data-chronicle-floor="${item.floor}">
+          <details class="egm-chronicle-details" data-chronicle-details="${item.floor}" ${isOpen ? 'open' : ''}>
+            <summary class="egm-chronicle-head">
+              <div class="egm-chronicle-head-main">
+                <span class="egm-ta-pill is-info">#${item.floor}</span>
+                <span class="egm-ta-pill is-accent egm-chronicle-code">${escapeHtml(item.codeIndex)}</span>
+                <strong class="egm-chronicle-overview">${escapeHtml(item.overview || '（无概览）')}</strong>
+              </div>
+              <div class="egm-chronicle-head-meta">
+                ${item.storyTime ? `<span class="egm-data-muted">${escapeHtml(item.storyTime)}</span>` : ''}
+                ${item.location ? `<span class="egm-data-muted">${escapeHtml(item.location)}</span>` : ''}
+                <span class="egm-ta-pill">${item.totalChars}字</span>
+                ${item.manualEdited ? '<span class="egm-ta-pill is-ok">已人工编辑</span>' : ''}
+                ${item.privateCount > 0 ? `<span class="egm-ta-pill is-warn">含私密段</span>` : ''}
+              </div>
+            </summary>
+            <div class="egm-chronicle-body">${bodyContent}</div>
+          </details>
+        </article>`;
+    }).join('');
+
+    return actionBar + `<div class="egm-data-list egm-chronicle-list">${cardsHtml}</div>` + dataPagerHtml(items.length, PAGE);
+}
+
 async function renderDataTab({ loadInventory = false } = {}) {
     const panel = root();
     if (!panel) return;
@@ -8655,8 +9084,12 @@ async function renderDataTab({ loadInventory = false } = {}) {
         dataSearchQuery = '';
         dataFactFilter = 'all';
         dataPageIdx = 0;
+        chronicleExpandedFloors.clear();
+        chronicleEditingFloor = null;
         const searchInput = panel.querySelector('[data-data="search"]');
         if (searchInput) searchInput.value = '';
+    } else {
+        syncExpandedChronicleDetailsFromDom(panel);
     }
     dataRenderedChatId = snap.chatId || '';
 
@@ -8668,6 +9101,7 @@ async function renderDataTab({ loadInventory = false } = {}) {
         ['facts', '事实与事件', snap.factsAndEvents?.activeFacts || 0],
         ['epistemic', '知情与认知', snap.epistemic?.activeEdgeCount || 0],
         ['commitments', '约定与伏笔', snap.commitments?.total || 0],
+        ['chronicles', '每楼纪要', snap.chronicles?.totalChronicles || 0],
         ['backdrops', '宏观底稿', snap.backdrops?.total || 0],
         ['learning', '自学习', (snap.learning?.aliasCount || 0) + (snap.learning?.feedbackCount || 0)],
         ['floors', '楼层与分支', snap.floors?.coveredCount || 0]
@@ -8684,6 +9118,7 @@ async function renderDataTab({ loadInventory = false } = {}) {
     else if (dataSection === 'facts') bodyHtml = renderDataFactsSection(snap, q);
     else if (dataSection === 'epistemic') bodyHtml = renderDataEpistemicSection(snap, q);
     else if (dataSection === 'commitments') bodyHtml = renderDataCommitmentsSection(snap, q);
+    else if (dataSection === 'chronicles') bodyHtml = renderDataChroniclesSection(snap, q);
     else if (dataSection === 'backdrops') bodyHtml = renderDataBackdropsSection(snap, q);
     else if (dataSection === 'learning') bodyHtml = renderDataLearningSection(snap, q);
     else if (dataSection === 'floors') bodyHtml = renderDataFloorsSection(snap, q);
@@ -10315,6 +10750,19 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('commitmentCooldown', s.commitmentCooldown ?? 5);
     const delay = panel.querySelector('[data-state="commitmentDelay"]');
     if (delay) delay.hidden = s.autoCommitments === false;
+    const nc = s.nativeChronicle && typeof s.nativeChronicle === 'object' ? s.nativeChronicle : {};
+    const ncEnabled = nc.enabled !== false;
+    syncField('ncEnabled', ncEnabled, true);
+    syncField('ncWriteMode', nc.writeMode === 'relay' ? 'relay' : 'combined');
+    syncField('ncKeepRecentRawFloors', Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5);
+    syncField('ncRecallMaxCount', Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6);
+    syncField('ncRecallMaxChars', Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000);
+    syncField('ncTargetMinChars', Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500);
+    syncField('ncAutoRetryMissing', nc.autoRetryMissing !== false, true);
+    for (const key of ['ncWriteMode', 'ncKeepRecentRawFloors', 'ncRecallMaxCount', 'ncRecallMaxChars', 'ncTargetMinChars', 'ncAutoRetryMissing']) {
+        const row = panel.querySelector(`[data-config="${key}"]`);
+        if (row) row.hidden = !ncEnabled;
+    }
     panel.querySelectorAll('.egm-stepper').forEach(syncConfigStepper);
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
     syncField('autoJudgeMode', s.autoJudgeMode === 'smart' ? 'smart' : 'always');
@@ -10640,6 +11088,8 @@ function refreshPanel(panel, state, slice = 'all') {
         dataFactFilter = 'all';
         dataPageIdx = 0;
         dataRenderedChatId = '';
+        chronicleExpandedFloors.clear();
+        chronicleEditingFloor = null;
         const dataSearch = panel.querySelector('[data-data="search"]');
         if (dataSearch) dataSearch.value = '';
         const dataCarriers = panel.querySelector('[data-state="dataCarriers"]');
@@ -10719,8 +11169,9 @@ function refreshPanel(panel, state, slice = 'all') {
     }
     if (activeTab === 'data' && (syncAll || slice === 'data' || slice === 'graph' || slice === 'settings' || slice === 'logs')) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-        const editingDataSearch = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-data="search"]'));
-        if ((!editingDataSearch && !imeComposing) || changedDataChat) {
+        const editingDataSearch = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-data="search"], [data-chronicle-edit]'));
+        const editingChronicle = dataSection === 'chronicles' && chronicleEditingFloor !== null;
+        if ((!editingDataSearch && !editingChronicle && !imeComposing) || changedDataChat) {
             renderDataTab({ loadInventory: !dataDbInventory });
         }
     }

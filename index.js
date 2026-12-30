@@ -16,7 +16,14 @@ import { floorStamp } from './floor_source.js';
 import { syncHaroBridgeState } from './integration_bridge.js';
 import { wandActions } from './panel_actions.js';
 import { isOpen as isMemoryPanelOpen, refreshMemoryPanel } from './memory_panel.js';
-import { buildState, floorState, profileHooks, recoveryHooks, runtimeBus, scoreHooks, syncHooks, uiHooks } from './runtime_state.js';
+import {
+    abortChronicleJobs,
+    backfillMissingChronicles,
+    exportPublicChroniclesToWorldbook,
+    regenerateFloorChronicle,
+    scheduleFloorChronicle
+} from './chronicle_tasks.js';
+import { buildState, chronicleHooks, floorState, profileHooks, recoveryHooks, runtimeBus, scoreHooks, syncHooks, uiHooks } from './runtime_state.js';
 
 export { graph, seedMvpWarehouseScenario, importGraphJson, looksLikeCardTitleLabel, parseAndApplyGraphMarkup };
 
@@ -25,6 +32,13 @@ Object.assign(recoveryHooks, { abortSilentJobsForChat, enqueueSilentTurnExtracti
 Object.assign(profileHooks, { applyLoreSeedToNpc, clearLoreSeedCache, collectUnseededParticipants, drainProfileBacklog, enqueueNpcLoreProfileSync, evaluateLoreSeedNeed, prepareTurnLoreSeeds, runTurnProfiles, setNpcLoreStage });
 Object.assign(uiHooks, { syncHaroFab, syncSidebarAppearance, updateStatus, wandActions });
 Object.assign(syncHooks, { failureRows, initFloorSwipeMap, syncHaroBridgeState });
+Object.assign(chronicleHooks, {
+    scheduleFloor: scheduleFloorChronicle,
+    regenerateFloor: regenerateFloorChronicle,
+    backfillMissing: backfillMissingChronicles,
+    abortJobs: abortChronicleJobs,
+    exportWorldbook: exportPublicChroniclesToWorldbook
+});
 
 // Register snapshot metadata contributor at composition root so graph_commit
 // stays decoupled from task-recovery internals.
@@ -46,6 +60,9 @@ addSnapshotContributor('runtime-recovery', ({ chatId, serialized, ctx, targetGra
 
 runtimeBus.on('ui:dirty', ({ slice } = {}) => {
     if (isMemoryPanelOpen()) refreshMemoryPanel(slice || 'all');
+});
+runtimeBus.on('chat:changed', () => {
+    abortChronicleJobs();
 });
 
 globalThis.epistemicGraphInterceptor = interceptGeneration;

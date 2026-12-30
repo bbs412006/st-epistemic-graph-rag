@@ -13,6 +13,7 @@ export function rotateChatSession(nextChatId = '', { isCurrentChat = null } = {}
     if (_activeChatSession) {
         try { _activeChatSession.dispose(); } catch { /* ignore */ }
     }
+    try { chronicleHooks.abortJobs?.(); } catch { /* ignore */ }
     _activeChatSession = typeof createChatSession === 'function'
         ? createChatSession(nextChatId, { epoch: storeState.sessionEpoch, isCurrentChat })
         : null;
@@ -147,6 +148,18 @@ export const guardState = {
     armedRegenHint: null,
 };
 
+export const chronicleState = {
+    controller: null,
+    running: false,
+    activeFloor: -1,
+    backfillRunning: false,
+    chain: Promise.resolve(),
+    pendingFloors: new Map(),
+    debounceTimer: null,
+    lastError: '',
+    failures: new Map(),
+};
+
 // Break dependency cycles without importing the entry module.
 
 export const scoreHooks = {};
@@ -158,3 +171,11 @@ export const profileHooks = {};
 export const uiHooks = {};
 
 export const syncHooks = {};
+
+export const chronicleHooks = {
+    scheduleFloor: () => {},
+    regenerateFloor: async () => null,
+    backfillMissing: async () => null,
+    abortJobs: () => {},
+    exportWorldbook: async () => null,
+};
