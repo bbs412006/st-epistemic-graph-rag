@@ -1,8 +1,8 @@
 // Haro runtime · One entry for explicit edits, swipes, deletions and chat resets.
 import { getContext } from '../../../extensions.js';
-import { abortActiveRerank, archiveState, buildState, floorState, guardState, panelState, promptState, rotateChatSession, runtimeBus, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, archiveState, buildState, floorState, guardState, panelState, profileHooks, promptState, rotateChatSession, runtimeBus, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { invalidateGuardRecords } from './consistency_guard.js';
-import { currentChatId, getSettings, clearGenerationPrompts } from './runtime_config.js';
+import { currentChatId, currentStoryFilter, getSettings, clearGenerationPrompts } from './runtime_config.js';
 import { ensureChatGraphSynced, syncCurrentChatGraph } from './graph_sync.js';
 import { resetTurnQueue } from './turn_lifecycle.js';
 import { graph } from './runtime_session.js';
@@ -12,9 +12,9 @@ import { handlePlayerRevision, initFloorSwipeMap, reconcileAttributionInChat, re
 import { affectedTurnFloors, reviseSelectedTurn } from './branch_revision.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { floorStamp, rowData } from './floor_source.js';
-import { activeCardTitleForFilter, canReadRealtimeReply, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource } from './turn_source.js';
+import { activeCardTitleForFilter, canReadRealtimeReply, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, turnEvidence } from './turn_source.js';
 import { abortSilentJobsForChat, forgetPendingTurn, stageSilentRecovery } from './task_recovery.js';
-import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup } from './graph_extraction.js';
+import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandidateNpcs } from './graph_extraction.js';
 import { restoreUncoveredGhostFloors } from './ghost_tasks.js';
 import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
 import { abortCoexistBackdropJobs } from './coexist_tasks.js';
@@ -80,6 +80,34 @@ export async function handleBranchEvent(kind, arg) {
             (!source || silentFailureMatches(live,source,true));
     };
     const canCommit = realtimeGuard(chatId,floor,stamp,swipe);
+    const sharedLore = {};
+    let preloadedLore = null;
+    const likelyRestored = kind === 'swipe' && Boolean(graph.swipeSnapshots?.get(floor)?.has(swipe));
+    const filter = currentStoryFilter();
+    const rawText = canReadRealtimeReply(msg, true) ? rowData(msg).text : '';
+    const receiptProse = rawText ? turnEvidence(rawText, floor, filter).prose : '';
+    if (!likelyRestored && rawText && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false && profileHooks.prepareTurnLoreSeeds) {
+        const candidates = peekInlineCandidateNpcs(rawText, floor, rows);
+        const protag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
+        if (protag && !candidates.includes(protag.id)) candidates.unshift(protag.id);
+        if (candidates.length) {
+            try {
+                preloadedLore = await profileHooks.prepareTurnLoreSeeds(ctx, chatId, candidates, {
+                    floorIndex: floor,
+                    pendingRollbackFloor: floor,
+                    encounterText: receiptProse,
+                    shared: sharedLore,
+                    allowLlm: true,
+                    targetGraph: graph,
+                    canCommit,
+                    cardTitle: activeCardTitleForFilter(ctx)
+                });
+            } catch { /* fallback to post-commit profile sync */ }
+        }
+    }
+    let appearingUnseeded = [];
+    let refusedGrantObjects = [];
+    let wasRestored = false;
     try {
         const scheduled = await enqueueGraphWrite(chatId,async()=>{
             if (pendingRevisions.get(floor) !== change || !stillSelected()) return false;
@@ -87,14 +115,39 @@ export async function handleBranchEvent(kind, arg) {
             const affected = affectedTurnFloors(floor);
             traceFlow(kind === 'swipe' ? 'swipe' : 'edited',floor);
             const {restored} = reviseSelectedTurn(ctx,floor,kind,source,change);
+            wasRestored = Boolean(restored);
             const report = {};
             let rebuild = false;
             if (restored && getSettings().enabled) reconcileAttributionInChat(ctx,floor);
             if (!restored && getSettings().enabled && canReadRealtimeReply(msg,true)) {
                 const text = rowData(msg).text;
+                const seededDone = new Set();
+                const appliedSeeds = new Set();
+                const applySeed = id => {
+                    const resolved = graph.npcs.has(id) ? id : graph.resolveNpcId?.(id);
+                    if (!resolved || appliedSeeds.has(resolved)) return;
+                    const npc = graph.npcs.get(resolved);
+                    if (!npc) return;
+                    const need = profileHooks.evaluateLoreSeedNeed?.(graph, npc, { allowLlm: true, canUseSubApi: true });
+                    if (need && !need.needsSeed) return;
+                    appliedSeeds.add(resolved);
+                    const r = profileHooks.applyLoreSeedToNpc?.(graph, resolved, preloadedLore, {
+                        floor, recordRevision: true, chatId
+                    });
+                    if (r?.applied && !r.hasStages && !r.hasLockedStages && !r.needsLlm && (!r.partial || r.llmAttempted)) {
+                        seededDone.add(resolved);
+                    }
+                };
+                if (preloadedLore && graph.activePersonaId) applySeed(graph.activePersonaId);
+                const onSeedNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
                 if (text) await parseAndApplyGraphMarkup(text,floor,graph,{
-                    canCommit, stamp, rawChat:rows, cardTitle:activeCardTitleForFilter(ctx), report
+                    canCommit, stamp, rawChat:rows, cardTitle:activeCardTitleForFilter(ctx), report, onSeedNpcs
                 });
+                refusedGrantObjects = Array.isArray(report.refusedGrantObjects) ? report.refusedGrantObjects : [];
+                const refusedIds = new Set(refusedGrantObjects.map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
+                const touched = [...(report.participants || []), ...(report.trackedNpcs || []), ...(report.createdNpcs || [])];
+                appearingUnseeded = (profileHooks.collectUnseededParticipants?.(touched, graph) || [])
+                    .filter(id => !seededDone.has(id) || refusedIds.has(id));
                 if (!report.hadDelta && stillSelected()) rebuild = stageSilentRecovery(source);
             }
             if (!stillSelected()) return false;
@@ -105,6 +158,14 @@ export async function handleBranchEvent(kind, arg) {
             if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
             return rebuild;
         });
+        const seedFirst = refusedGrantObjects.length > 0;
+        if (!wasRestored && (seedFirst || !scheduled) && appearingUnseeded.length && stillSelected() &&
+            getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
+            profileHooks.enqueueNpcLoreProfileSync?.(chatId, appearingUnseeded, floor, {
+                expectedStamp: stamp, source, expectedProse: receiptProse, filter,
+                refusedGrants: refusedGrantObjects, shared: sharedLore
+            });
+        }
         if (scheduled && source && stillSelected()) enqueueSilentTurnExtraction(chatId,floor,stamp,source);
     } finally {
         if (pendingRevisions.get(floor) === change) pendingRevisions.delete(floor);
@@ -124,6 +185,7 @@ export async function handleChatChange() {
     promptState.generationEpoch++;
     abortActiveRerank();
     abortCoexistBackdropJobs();
+    profileHooks.clearLoreSeedCache?.();
     promptState.rerankLruCache?.clear();
     scoreState.judgeLruCache?.clear();
     storeState.published = null;

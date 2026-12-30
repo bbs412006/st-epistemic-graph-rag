@@ -96,6 +96,7 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
                     ...(Array.isArray(snap.recallLog) && snap.recallLog.length ? { recallLog: snap.recallLog } : {}),
                     ...(snap.aliasOps?.length && {aliasOps:snap.aliasOps.map(row=>[...row])}),
                     ...(Array.isArray(snap.profileOps) && snap.profileOps.length ? { profileOps: snap.profileOps } : {}),
+                    ...(Array.isArray(snap.npcMetaOps) && snap.npcMetaOps.length ? { npcMetaOps: snap.npcMetaOps } : {}),
                     ...(Array.isArray(snap.relationOps) && snap.relationOps.length ? { relationOps: snap.relationOps } : {}),
                     ...(snap.commitmentReminders?.length && {commitmentReminders:snap.commitmentReminders}),
                     ...(Array.isArray(snap.commitmentsCreated) && snap.commitmentsCreated.length ? { commitmentsCreated: snap.commitmentsCreated } : {}),

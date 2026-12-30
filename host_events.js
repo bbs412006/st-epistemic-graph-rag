@@ -29,7 +29,7 @@ import { matchesTurn, realtimeEventAt } from './turn_identity.js';
 import { handleBranchEvent, handleChatChange } from './branch_events.js';
 import { reviseSelectedTurn } from './branch_revision.js';
 import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandidateNpcs } from './graph_extraction.js';
-import { applyLoreSeedToNpc, collectUnseededParticipants, enqueueNpcLoreProfileSync, prepareTurnLoreSeeds, recheckRecentProfiles } from './profile_tasks.js';
+import { applyLoreSeedToNpc, collectUnseededParticipants, enqueueNpcLoreProfileSync, evaluateLoreSeedNeed, prepareTurnLoreSeeds, recheckRecentProfiles } from './profile_tasks.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
 import { checkReplyConsistency, storeGuardRecord } from './consistency_guard.js';
 import { abortCoexistBackdropJobs, enqueueCoexistBackdropSync, pruneInvalidatedCoexistBackdrops } from './coexist_tasks.js';
@@ -335,16 +335,18 @@ async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, repl
     const sharedLore = {};
     const seededDone = new Set();
     let preloadedLore = null;
+    const pendingRollbackFloor = (replacing || opening || Boolean(realtimeEventAt(graph, messageIndex))) ? messageIndex : null;
     if (!pending && !msg.is_system && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false) {
         const inlineCandidates = peekInlineCandidateNpcs(messageText, messageIndex, ctx.chat);
         const protag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
-        if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
-            if (!inlineCandidates.includes(protag.id)) inlineCandidates.unshift(protag.id);
+        if (protag && !inlineCandidates.includes(protag.id)) {
+            inlineCandidates.unshift(protag.id);
         }
         if (inlineCandidates.length) {
             try {
                 preloadedLore = await prepareTurnLoreSeeds(ctx, chatId, inlineCandidates, {
                     floorIndex: messageIndex,
+                    pendingRollbackFloor,
                     encounterText: receipt.prose,
                     shared: sharedLore,
                     allowLlm: !opening,
@@ -390,23 +392,30 @@ async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, repl
                 continuing, replacing:replacing || opening
             });
             changed ||= revision.changed;
+            const appliedSeeds = new Set();
             const applySeed = id => {
-                const r = applyLoreSeedToNpc(graph, id, preloadedLore, {
+                const resolved = graph.npcs.has(id) ? id : graph.resolveNpcId?.(id);
+                if (!resolved || appliedSeeds.has(resolved)) return;
+                const npc = graph.npcs.get(resolved);
+                if (!npc) return;
+                const need = evaluateLoreSeedNeed(graph, npc, { allowLlm: !opening, canUseSubApi: true });
+                if (!need.needsSeed) return;
+                appliedSeeds.add(resolved);
+                const r = applyLoreSeedToNpc(graph, resolved, preloadedLore, {
                     floor: messageIndex, recordRevision: true, chatId
                 });
                 if (r?.changed) changed = true;
-                if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+                if (r?.applied && !r.hasStages && !r.hasLockedStages && !r.needsLlm && (!r.partial || r.llmAttempted)) {
+                    seededDone.add(resolved);
+                }
             };
             if (preloadedLore && graph.activePersonaId) {
-                const protag = graph.npcs.get(graph.activePersonaId);
-                if (protag && !protag.profile?.loreSeeded && !protag.profile?.loreEntryHash && !protag.profile?.loreStatus) {
-                    applySeed(protag.id);
-                }
+                applySeed(graph.activePersonaId);
             }
-            const onNewNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
+            const onSeedNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
             changed = await parseAndApplyGraphMarkup(messageText, messageIndex, graph, {
                 canCommit, stamp: msgStamp, rawChat: liveCtx?.chat || ctx.chat, cardTitle: activeCardTitleForFilter(liveCtx || ctx),
-                keepVerifiedRecalls:continuing, report: markupReport, onNewNpcs
+                keepVerifiedRecalls:continuing, report: markupReport, onSeedNpcs
             }) || changed;
         }
         if (!canCommit()) {
@@ -418,7 +427,7 @@ async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, repl
         const liveSettings = getSettings();
         refusedGrantObjects = Array.isArray(markupReport.refusedGrantObjects) ? markupReport.refusedGrantObjects : [];
         const refusedIds = new Set(refusedGrantObjects.map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
-        const touchedNpcs = [...(markupReport.participants || []), ...(markupReport.createdNpcs || [])];
+        const touchedNpcs = [...(markupReport.participants || []), ...(markupReport.trackedNpcs || []), ...(markupReport.createdNpcs || [])];
         appearingUnseededNpcs = collectUnseededParticipants(touchedNpcs, graph)
             .filter(id => !seededDone.has(id) || refusedIds.has(id));
         const hasSubApi = (liveSettings.summaryApi?.mode || 'tavern') !== 'tavern';
@@ -554,7 +563,7 @@ export async function registerHostEvents() {
                 await enqueueGraphWrite(chatId,async () => {
                     const before = graph.graphVersion;
                     const person = bindCurrentPersona(getContext(),true);
-                    if (person?.id && !person.profile?.loreSeeded && !person.profile?.loreEntryHash && !person.profile?.loreStatus) {
+                    if (person?.id && evaluateLoreSeedNeed(graph, person, { allowLlm: true, canUseSubApi: true }).needsSeed) {
                         seedProtagId = person.id;
                     }
                     if (graph.graphVersion !== before) await persistCurrentGraph(chatId);

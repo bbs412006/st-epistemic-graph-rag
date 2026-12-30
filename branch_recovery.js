@@ -153,11 +153,15 @@ function pruneAddressCandidates(graph, mapFloor) {
 
 export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, keepVerifiedRecalls = false, pruneRelationFacts = false } = {}) {
     unconsolidateEpisodesTouching(graph, { floorIndex });
+    const touchedNpcs = new Set();
     const removedEventIds = new Set();
     const pairedFloorsToClear = new Set();
     for (const [evId, ev] of graph.events) {
         if (!ev.backfill && (ev.messageId === floorIndex || ev.npcRepair?.refs?.some(([i])=>i===floorIndex))) {
             removedEventIds.add(evId);
+            for (const list of [ev.participants, ev.earlierParticipants, ev.trackedNpcs]) {
+                if (Array.isArray(list)) for (const nid of list) if (nid) touchedNpcs.add(nid);
+            }
             if (Array.isArray(ev.coveredPairFloors)) {
                 for (const pIdx of ev.coveredPairFloors) {
                     if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
@@ -181,10 +185,12 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
         for (const [fId, edge] of npcEdges) {
             if (removedFactIds.has(fId)) {
                 npcEdges.delete(fId);
+                touchedNpcs.add(npcId);
                 continue;
             }
             const kept = removeEvidence(edge, at => at === floorIndex);
             if (kept === edge) continue;
+            touchedNpcs.add(npcId);
             if (kept) {
                 npcEdges.set(fId, kept);
                 graph.invalidateChaptersByFactIds(new Set([fId]), npcId);
@@ -193,6 +199,16 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
                 if (!removedPairs.has(npcId)) removedPairs.set(npcId, new Set());
                 removedPairs.get(npcId).add(fId);
             }
+        }
+    }
+    for (const nid of graph.messagePresence.get(floorIndex) || []) touchedNpcs.add(nid);
+    for (const [nid, npc] of graph.npcs) {
+        if (npc?.profile?.revisions?.some(r => r.floor === floorIndex)) touchedNpcs.add(nid);
+    }
+    for (const row of graph.beliefObservations) {
+        if (row.observedAtMsg === floorIndex) {
+            if (row.npcId) touchedNpcs.add(row.npcId);
+            if (row.targetNpcId) touchedNpcs.add(row.targetNpcId);
         }
     }
     graph.messagePresence.delete(floorIndex);
@@ -233,6 +249,7 @@ export function rollbackFloor(graph, floorIndex, { keepManualRelations = false, 
         graph.invalidateChaptersByFactIds(fSet, nid);
     }
     graph.invalidateChaptersAtFloor(floorIndex);
+    if (touchedNpcs.size) graph.pruneOrphanAutoNpcs?.(touchedNpcs);
     graph.rebuildDerivedIndexes();
     graph.recomputeCurrentStoryTime();
 }
@@ -245,9 +262,13 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     const snapEventIds = new Set();
     const snapCoveredPairs = [];
     const seenPairFloors = new Set();
+    const snapNpcIds = new Set();
     for (const [evId, ev] of graph.events) {
         if (!ev.backfill && !ev.npcRepair && ev.messageId === floorIndex) {
             snapEventIds.add(evId);
+            for (const list of [ev.participants, ev.earlierParticipants, ev.trackedNpcs]) {
+                if (Array.isArray(list)) for (const nid of list) if (nid) snapNpcIds.add(nid);
+            }
             snapEvents.push([
                 evId,
                 {
@@ -286,13 +307,17 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
                 edge.history?.length || edge.conflictRumor
                     ? removeEvidence(edge, at => at !== floorIndex)
                     : edge.learnedAtMsg === floorIndex ? edge : null;
-            if (saved) snapEdges.push([npcId, fId, cloneEvidence(saved)]);
+            if (saved) {
+                snapEdges.push([npcId, fId, cloneEvidence(saved)]);
+                snapNpcIds.add(npcId);
+            }
         }
     }
     const snapBeliefs = graph.beliefObservations.filter(row =>
         row.observedAtMsg === floorIndex || snapFactIds.has(row.factId) ||
         graph.knowledgeEdges.get(row.npcId)?.get(row.factId)?.learnedAtMsg === floorIndex);
     const snapPresence = graph.messagePresence.has(floorIndex) ? new Set(graph.messagePresence.get(floorIndex)) : null;
+    if (snapPresence) for (const nid of snapPresence) snapNpcIds.add(nid);
     const snapCovered = graph.coveredFloors.has(floorIndex) ? graph.coveredFloors.get(floorIndex) : undefined;
     const receipts = [...graph.verifiedRecalls.values()].filter(row => row.floor === floorIndex);
     const snapRecallLog = graph.recallLog.has(floorIndex)
@@ -300,17 +325,52 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         : null;
     const aliasOps=aliasSnapshot(graph,floorIndex);
     const snapProfileOps = [];
+    const snapNpcMetaOps = [];
     const snapRelationOps = [];
     for (const [npcId, npc] of graph.npcs) {
         const revs = npc?.profile?.revisions?.filter(r => r.floor === floorIndex);
+        if (revs?.length) snapNpcIds.add(npcId);
         // Preserve each source on a mixed story/lore/manual floor.
         for (const rev of revs || []) {
             const next = {};
             for (const key of Object.keys(rev.prev || {})) {
                 next[key] = hasOwn(rev.next, key) ? rev.next[key] : (npc.profile[key] || null);
             }
-            snapProfileOps.push([npcId, { ...rev, prev: { ...rev.prev }, next }]);
+            snapProfileOps.push([npcId, {
+                ...rev,
+                prev: { ...rev.prev },
+                next,
+                ...(rev.loreSeeded ? {
+                    loreEntryHash: npc.profile.loreEntryHash || '',
+                    loreStatus: npc.profile.loreStatus || '',
+                    ...(npc.profile.loreLlmTriedHash ? { loreLlmTriedHash: npc.profile.loreLlmTriedHash } : {})
+                } : {})
+            }]);
         }
+    }
+    for (const npcId of snapNpcIds) {
+        const npc = graph.npcs.get(npcId);
+        if (!npc) continue;
+        const loreRelations = [];
+        for (const [target, rel] of Object.entries(npc.relations || {})) {
+            const history = rel?.historyVersion === 2 ? rel : readRelation(rel);
+            const loreRev = history?.revisions?.find(r => r && r.source === 'lorebook');
+            if (loreRev?.next) loreRelations.push([target, { ...loreRev.next }]);
+        }
+        const hasMeta = npc.origin === 'auto' ||
+            (Array.isArray(npc.profile?.loreStages) && npc.profile.loreStages.length > 0) ||
+            loreRelations.length > 0;
+        if (!hasMeta) continue;
+        snapNpcMetaOps.push([npcId, {
+            name: npc.name || npcId,
+            ...(npc.origin ? { origin: npc.origin } : {}),
+            ...(Array.isArray(npc.aliases) && npc.aliases.length ? { aliases: [...npc.aliases] } : {}),
+            ...(Array.isArray(npc.profile?.loreStages) && npc.profile.loreStages.length ? {
+                loreStages: npc.profile.loreStages.map(st => ({ ...st, ...(st.fields ? { fields: { ...st.fields } } : {}) })),
+                ...(npc.profile.activeLoreStageId ? { activeLoreStageId: npc.profile.activeLoreStageId } : {})
+            } : {}),
+            ...(loreRelations.length ? { loreRelations } : {})
+        }]);
     }
     for (const [owner, person] of graph._relationOwners()) {
         for (const [target, rel] of Object.entries(person?.relations || {})) {
@@ -340,6 +400,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         ...(snapRecallLog && snapRecallLog.length ? { recallLog: snapRecallLog } : {}),
         ...(aliasOps.length && {aliasOps}),
         ...(snapProfileOps.length ? { profileOps: snapProfileOps } : {}),
+        ...(snapNpcMetaOps.length ? { npcMetaOps: snapNpcMetaOps } : {}),
         ...(snapRelationOps.length ? { relationOps: snapRelationOps } : {}),
         ...(previousStamp && !snapEvents.length && snapRelationOps.length && {relationStamp:previousStamp}),
         ...snapshotCommitments(graph.commitments,floorIndex)
@@ -354,6 +415,21 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
     const targetSnap = graph.swipeBranches.get(floorIndex)?.get(newKey);
     if (!targetSnap || (canRestore && !canRestore(targetSnap))) return false;
 
+    if (Array.isArray(targetSnap.npcMetaOps) && targetSnap.npcMetaOps.length) {
+        for (const [nid, meta] of targetSnap.npcMetaOps) {
+            if (!nid || !meta || graph.findExcludedNpc?.(nid)) continue;
+            const ensured = graph.ensureNpc(nid, meta.name || nid, meta.aliases || [], meta.origin ? { origin: meta.origin } : null);
+            if (!ensured) continue;
+            if (Array.isArray(meta.loreStages) && meta.loreStages.length) {
+                graph.updateNpcProfile(ensured, {}, {
+                    recordRevision: false,
+                    source: 'lorebook',
+                    loreStages: meta.loreStages,
+                    ...(meta.activeLoreStageId ? { activeLoreStageId: meta.activeLoreStageId } : {})
+                });
+            }
+        }
+    }
     for (const [owner,alias,min,verified] of targetSnap.aliasOps || []) {
         if (graph.npcs.has(owner)) graph.recordAliasCandidate(owner,alias,floorIndex,{minFloorsToPromote:min,verified});
     }
@@ -408,9 +484,29 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
                 originEvent:op.originEvent??null,
                 proofs:op.proofs,
                 recordRevision: true,
+                ...(op.stageId ? { stageId: op.stageId } : {}),
+                ...(op.stageLabel ? { stageLabel: op.stageLabel } : {}),
+                ...(Number.isInteger(op.stageOrder) ? { stageOrder: op.stageOrder } : {}),
                 ...(op.abilityOps && {allowAbilities:true, abilityOps:op.abilityOps}),
-                ...(op.loreSeeded ? { loreSeeded: true } : {})
+                ...(op.loreSeeded ? {
+                    loreSeeded: true,
+                    ...(op.loreEntryHash ? { loreEntryHash: op.loreEntryHash } : {}),
+                    ...(op.loreStatus ? { loreStatus: op.loreStatus } : {}),
+                    ...(op.loreLlmTriedHash ? { loreLlmTriedHash: op.loreLlmTriedHash } : {})
+                } : {})
             });
+        }
+    }
+    if (Array.isArray(targetSnap.npcMetaOps) && targetSnap.npcMetaOps.length) {
+        for (const [nid, meta] of targetSnap.npcMetaOps) {
+            if (!nid || !Array.isArray(meta?.loreRelations) || !graph.npcs.has(nid)) continue;
+            for (const [target, relPatch] of meta.loreRelations) {
+                if (!target || !graph.npcs.has(target)) continue;
+                const existing = graph.npcs.get(nid)?.relations?.[target];
+                if (!existing) {
+                    graph._writeRelation(nid, target, relPatch, { floor: 0, source: 'lorebook', restore: true });
+                }
+            }
         }
     }
     if (Array.isArray(targetSnap.relationOps) && targetSnap.relationOps.length) {
@@ -627,6 +723,18 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
         const nextProfileOps = Array.isArray(snap.profileOps)
             ? snap.profileOps.map(([nid, op]) => [nid, { ...op, floor: shiftIdx(op.floor) }])
             : undefined;
+        const nextNpcMetaOps = Array.isArray(snap.npcMetaOps)
+            ? snap.npcMetaOps.map(([nid, meta]) => [nid, {
+                ...meta,
+                ...(Array.isArray(meta?.loreStages) ? {
+                    loreStages: meta.loreStages.map(st =>
+                        st?.unlocked && Number.isInteger(st.unlockedFloor) && st.unlockedFloor > deletedIndex
+                            ? { ...st, unlockedFloor: shiftIdx(st.unlockedFloor) }
+                            : st
+                    )
+                } : {})
+            }])
+            : undefined;
         const nextRelationOps = Array.isArray(snap.relationOps)
             ? snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, floor: shiftIdx(op.floor) }])
             : undefined;
@@ -643,6 +751,7 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
                 [npc, id, { ...rumor, learnedAtMsg: shiftIdx(rumor.learnedAtMsg) }]) }),
             ...(nextCoveredPairs ? { coveredPairs: nextCoveredPairs } : {}),
             ...(nextProfileOps ? { profileOps: nextProfileOps } : {}),
+            ...(nextNpcMetaOps ? { npcMetaOps: nextNpcMetaOps } : {}),
             ...(nextRelationOps ? { relationOps: nextRelationOps } : {}),
             ...(snap.contributions && {contributions:snap.contributions.map(([k,r])=>[k,{...r,floor:shiftIdx(r.floor)}])}),
             ...(snap.verifiedRecalls && { verifiedRecalls:snap.verifiedRecalls.map(r=>({...r, floor:shiftIdx(r.floor)})) }),
@@ -670,13 +779,20 @@ export function shiftFloorsAfterDelete(graph, deletedIndex) {
 
 export function truncateFromFloor(graph, minFloor) {
     unconsolidateEpisodesTouching(graph, { minFloor });
+    const touchedNpcs = new Set();
     const removedEventIds = new Set();
     const pairedFloorsToClear = new Set();
     for (const [evId, ev] of graph.events) {
+        const markEvNpcs = () => {
+            for (const list of [ev.participants, ev.earlierParticipants, ev.trackedNpcs]) {
+                if (Array.isArray(list)) for (const nid of list) if (nid) touchedNpcs.add(nid);
+            }
+        };
         if (ev.backfill && Array.isArray(ev.backfill.refs)) {
             const keptRefs = ev.backfill.refs.filter(([idx]) => idx < minFloor);
             ev.backfill.refs = keptRefs;
             if (!keptRefs.length || ev.messageId >= minFloor) {
+                markEvNpcs();
                 for (const [pIdx] of keptRefs) {
                     if (Number.isInteger(pIdx)) pairedFloorsToClear.add(pIdx);
                 }
@@ -684,6 +800,7 @@ export function truncateFromFloor(graph, minFloor) {
                 graph.events.delete(evId);
             }
         } else if (ev.messageId >= minFloor) {
+            markEvNpcs();
             removedEventIds.add(evId);
             if (Array.isArray(ev.coveredPairFloors)) {
                 for (const pIdx of ev.coveredPairFloors) {
@@ -697,6 +814,7 @@ export function truncateFromFloor(graph, minFloor) {
         if (ev.npcRepair && Array.isArray(ev.npcRepair.refs) && !removedEventIds.has(evId)) {
             const keptRefs = ev.npcRepair.refs.filter(([idx]) => idx < minFloor);
             if (!keptRefs.length) {
+                markEvNpcs();
                 removedEventIds.add(evId);
                 graph.events.delete(evId);
             } else if (keptRefs.length !== ev.npcRepair.refs.length) {
@@ -718,10 +836,12 @@ export function truncateFromFloor(graph, minFloor) {
         for (const [fId, edge] of npcEdges) {
             if (removedFactIds.has(fId)) {
                 npcEdges.delete(fId);
+                touchedNpcs.add(npcId);
                 continue;
             }
             const kept = removeEvidence(edge, at => at >= minFloor);
             if (kept === edge) continue;
+            touchedNpcs.add(npcId);
             if (kept) {
                 npcEdges.set(fId, kept);
                 graph.invalidateChaptersByFactIds(new Set([fId]), npcId);
@@ -735,7 +855,13 @@ export function truncateFromFloor(graph, minFloor) {
     for (const at of graph.personaFloors.keys()) if (at >= minFloor) graph.personaFloors.delete(at);
     graph._personaCache = null;
     for (const k of [...graph.messagePresence.keys()]) {
-        if (k >= minFloor) graph.messagePresence.delete(k);
+        if (k >= minFloor) {
+            for (const nid of graph.messagePresence.get(k) || []) touchedNpcs.add(nid);
+            graph.messagePresence.delete(k);
+        }
+    }
+    for (const [nid, npc] of graph.npcs) {
+        if (npc?.profile?.revisions?.some(r => r.floor >= minFloor)) touchedNpcs.add(nid);
     }
     for (const k of [...graph.coveredFloors.keys()]) {
         if (k >= minFloor || pairedFloorsToClear.has(k)) graph.coveredFloors.delete(k);
@@ -780,6 +906,7 @@ export function truncateFromFloor(graph, minFloor) {
         graph.invalidateChaptersByFactIds(fSet, nid);
     }
     graph.invalidateChaptersFromFloor(minFloor);
+    if (touchedNpcs.size) graph.pruneOrphanAutoNpcs?.(touchedNpcs);
     graph.rebuildDerivedIndexes();
     graph.recomputeCurrentStoryTime();
 }

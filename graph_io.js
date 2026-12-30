@@ -702,9 +702,10 @@ export async function importGraphJson(text, targetGraph) {
             }
             const priorAliases = previous?.aliases;
             const aliases = Array.isArray(n?.aliases) ? n.aliases.filter(a => !previous?.rejectedAliases?.includes(a)) : [];
+            const originOpt = n?.origin === 'auto' || n?.origin === 'manual' ? { origin: n.origin } : null;
             const resolved = typeof targetGraph.registerNpc === 'function'
-                ? targetGraph.registerNpc(rawId, displayName, aliases)
-                : targetGraph.ensureNpc(rawId, displayName, aliases);
+                ? targetGraph.registerNpc(rawId, displayName, aliases, originOpt)
+                : targetGraph.ensureNpc(rawId, displayName, aliases, originOpt);
             if (n?.abilities !== undefined) targetGraph.setAbilities(resolved || rawId, n.abilities);
             if (n?.archived === true && resolved) pendingArchived.add(resolved);
             if (resolved && targetGraph.npcs?.has(resolved)) {
@@ -1025,13 +1026,16 @@ export function exportGraphJson(targetGraph, { includeEmbeddings = false } = {})
             const hasArchived = Boolean(v?.archived);
             const hasProtagonist = Boolean(v?.isProtagonist || v?.avatarKey || (v?.name && v.name !== id));
             const hasProfile = Boolean(v?.profile && typeof v.profile === 'object' && (
-                PROFILE_FIELDS.some(field=>v.profile[field]) || v.profile.loreSeeded || (Array.isArray(v.profile.revisions) && v.profile.revisions.length)
+                PROFILE_FIELDS.some(field=>v.profile[field]) || v.profile.loreSeeded ||
+                (Array.isArray(v.profile.revisions) && v.profile.revisions.length) ||
+                (Array.isArray(v.profile.loreStages) && v.profile.loreStages.length)
             ));
             const hasRelations = Boolean(v?.relations && typeof v.relations === 'object' && Object.keys(v.relations).length > 0);
             const hasChapters = Boolean(Array.isArray(v?.chapters) && v.chapters.length > 0);
-            if (!hasAbilities && !hasAliases && !v?.aliasCandidates && !v?.rejectedAliases?.length && !hasArchived && !hasProtagonist && !hasProfile && !hasRelations && !hasChapters) return id;
+            if (!hasAbilities && !hasAliases && !v?.aliasCandidates && !v?.rejectedAliases?.length && !hasArchived && !hasProtagonist && !hasProfile && !hasRelations && !hasChapters && !v?.origin) return id;
             return {
                 ...(v?.name && v.name !== id ? { id, name: v.name } : { name: id }),
+                ...(v?.origin === 'auto' || v?.origin === 'manual' ? { origin: v.origin } : {}),
                 ...(v?.isProtagonist && { isProtagonist: true }),
                 ...(v?.avatarKey && { avatarKey: v.avatarKey }),
                 ...(hasAliases && { aliases: v.aliases }),

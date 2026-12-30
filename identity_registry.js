@@ -421,6 +421,10 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
             dstProf.loreSeeded = true;
             if (!dstProf.loreEntryHash && srcNpc.profile.loreEntryHash) dstProf.loreEntryHash = srcNpc.profile.loreEntryHash;
         }
+        if ((!dstProf.loreStages || !dstProf.loreStages.length) && Array.isArray(srcNpc.profile.loreStages) && srcNpc.profile.loreStages.length) {
+            dstProf.loreStages = srcNpc.profile.loreStages.map(st => ({ ...st, ...(st.fields ? { fields: { ...st.fields } } : {}) }));
+            if (srcNpc.profile.activeLoreStageId) dstProf.activeLoreStageId = srcNpc.profile.activeLoreStageId;
+        }
         if (Array.isArray(srcNpc.profile.revisions) && srcNpc.profile.revisions.length) {
             dstProf.revisions = [...dstProf.revisions, ...srcNpc.profile.revisions.map(r => ({ ...r, prev: { ...(r.prev || {}) } }))]
                 .sort((a, b) => a.floor - b.floor);
@@ -432,6 +436,7 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
         }
         dstNpc.profile = dstProf;
     }
+    if (srcNpc.origin === 'manual') dstNpc.origin = 'manual';
     if (combineSkills) {
         const blocked=[...new Set([dstNpc,srcNpc].flatMap(n=>n.profile?.blockedAbilities || []))];
         Object.assign(dstNpc.profile,{abilityBase:mergedBase,blockedAbilities:blocked});
@@ -805,9 +810,9 @@ export function addTrackedNpc(graph, name) {
     const excluded = graph.findExcludedNpc(name);
     if (excluded) {
         graph.excludedNpcs.delete(excluded.id);
-        return graph.registerNpc(excluded.id,excluded.name,excluded.aliases);
+        return graph.registerNpc(excluded.id, excluded.name, excluded.aliases, { origin: 'manual' });
     }
-    return graph.registerNpc(name.trim());
+    return graph.registerNpc(name.trim(), name.trim(), [], { origin: 'manual' });
 }
 
 /**
@@ -841,16 +846,22 @@ export function restoreNpc(graph, npcId) {
     return resolved;
 }
 
-export function registerNpc(graph, npcId, name = npcId, aliases = []) {
+export function registerNpc(graph, npcId, name = npcId, aliases = [], options = null) {
     if (reservedPersonaId(graph, npcId)) return null;
     const resolved = graph.resolveNpcId(npcId);
     if (typeof resolved !== 'string' || !resolved || graph.findExcludedNpc(npcId) || graph.findExcludedNpc(resolved)) return null;
     const cleanAliases = Array.isArray(aliases)
         ? [...new Set(aliases.filter(a => typeof a === 'string' && a.trim()).map(a => a.trim()))]
         : [];
+    const origin = options?.origin === 'auto' || options?.origin === 'manual' ? options.origin : '';
     if (!graph.npcs.has(resolved)) {
         const displayName = (typeof name === 'string' && name.trim() && resolved === npcId) ? name.trim() : resolved;
-        graph.npcs.set(resolved, { id: resolved, name: displayName, aliases: cleanAliases });
+        graph.npcs.set(resolved, {
+            id: resolved,
+            name: displayName,
+            aliases: cleanAliases,
+            ...(origin ? { origin } : {})
+        });
         graph.knowledgeEdges.set(resolved, new Map());
     } else {
         const npc = graph.npcs.get(resolved);
@@ -859,6 +870,109 @@ export function registerNpc(graph, npcId, name = npcId, aliases = []) {
         if (cleanAliases.length) {
             npc.aliases = [...new Set([...(npc.aliases || []), ...cleanAliases])];
         }
+        if (origin === 'manual') npc.origin = 'manual';
     }
     return resolved;
+}
+
+function hasNonLorebookRelation(rel) {
+    if (!rel || typeof rel !== 'object') return false;
+    if (Array.isArray(rel.revisions)) {
+        return rel.revisions.some(r => r && r.source !== 'lorebook');
+    }
+    return rel.source !== 'lorebook';
+}
+
+/**
+ * 清理因回滚/删楼/换页而彻底失去全部剧情与人工依据的自动登记空壳角色。
+ * 仅回收 origin === 'auto' 且零残留引用的非主角角色，绝不误删手动新增角色、主角或历史角色，
+ * 且绝不加入 excludedNpcs，以便后续剧情重新登场时正常建档。
+ */
+export function pruneOrphanAutoNpcs(graph, candidateIds = null) {
+    const candidates = candidateIds ? [...new Set(candidateIds)] : [...graph.npcs.keys()];
+    if (!candidates.length) return [];
+    const pruned = [];
+    for (const npcId of candidates) {
+        const npc = graph.npcs.get(npcId);
+        if (!npc || npc.origin !== 'auto') continue;
+        if (npc.isProtagonist || npcId === graph.activePersonaId) continue;
+        if (npc.archived || graph.archivedNpcs?.has(npcId)) continue;
+        if (graph.knowledgeEdges.get(npcId)?.size > 0) continue;
+        const prof = npc.profile;
+        if (Array.isArray(prof?.revisions) && prof.revisions.length > 0) continue;
+        if (Object.values(prof?.baselineSources || {}).some(s => s === 'manual' || s === 'story')) continue;
+        if ((prof?.abilityBase?.length || 0) > 0 || (prof?.blockedAbilities?.length || 0) > 0) continue;
+        if (Array.isArray(npc.chapters) && npc.chapters.length > 0) continue;
+        let referenced = false;
+        for (const ev of graph.events.values()) {
+            if (ev?.participants?.includes(npcId) || ev?.earlierParticipants?.includes(npcId) || ev?.trackedNpcs?.includes(npcId)) {
+                referenced = true;
+                break;
+            }
+        }
+        if (referenced) continue;
+        for (const set of graph.messagePresence.values()) {
+            if (set?.has(npcId)) { referenced = true; break; }
+        }
+        if (referenced) continue;
+        for (const rel of Object.values(npc.relations || {})) {
+            if (hasNonLorebookRelation(rel)) { referenced = true; break; }
+        }
+        if (referenced) continue;
+        for (const [ownerId, owner] of graph._relationOwners()) {
+            if (ownerId === npcId) continue;
+            if (hasOwn(owner?.relations, npcId) && hasNonLorebookRelation(owner.relations[npcId])) {
+                referenced = true;
+                break;
+            }
+        }
+        if (referenced) continue;
+        for (const cmt of graph.commitments.values()) {
+            if (cmt?.knowers?.includes(npcId) || cmt?.withNpcs?.includes(npcId) ||
+                cmt?.history?.some(h => h?.actorId === npcId || h?.withNpcs?.includes(npcId))) {
+                referenced = true;
+                break;
+            }
+        }
+        if (referenced) continue;
+        if (Array.isArray(graph.beliefObservations) &&
+            graph.beliefObservations.some(row => row && (row.npcId === npcId || row.targetNpcId === npcId))) {
+            continue;
+        }
+        if (graph.learnedAliases instanceof Map) {
+            for (const entry of graph.learnedAliases.values()) {
+                if (entry?.npcId === npcId) { referenced = true; break; }
+            }
+        }
+        if (referenced) continue;
+        for (const fact of graph.facts.values()) {
+            if (fact?.authorRevoked?.includes(npcId)) { referenced = true; break; }
+        }
+        if (referenced) continue;
+        if (graph.swipeBranches instanceof Map) {
+            outer: for (const branches of graph.swipeBranches.values()) {
+                for (const snap of branches.values()) {
+                    if (Array.isArray(snap?.facts) && snap.facts.some(([, f]) => f?.authorRevoked?.includes(npcId))) {
+                        referenced = true;
+                        break outer;
+                    }
+                }
+            }
+        }
+        if (referenced) continue;
+        // Remove pure-lorebook incoming relations referencing this retracted debut NPC.
+        for (const [ownerId, owner] of graph._relationOwners()) {
+            if (ownerId !== npcId && hasOwn(owner?.relations, npcId) && !hasNonLorebookRelation(owner.relations[npcId])) {
+                delete owner.relations[npcId];
+            }
+        }
+        graph.npcs.delete(npcId);
+        graph.knowledgeEdges.delete(npcId);
+        pruned.push(npcId);
+    }
+    if (pruned.length) {
+        graph.graphVersion++;
+        graph._episodeCache?.clear?.();
+    }
+    return pruned;
 }

@@ -12,7 +12,7 @@ export {applyNpcRelations,bindRelationTurnFacts,computeRelationReviewStamp,floor
 export {relationLabels,applyVerifiedAddressForms} from '../relation_evidence.js';
 export {includesQuote} from '../quote_match.js';
 export * from '../profile_review.js';
-export {applyLoreRelationsToNpc,collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources,extractLocalLoreSeed,indexedLoreCatalog} from '../lore_profile_sync.js';
+export {applyLoreRelationsToNpc,collectCharacterLoreEntries,matchLoreEntriesForNpc,localBackfillProfile,profileSettingSources,extractLocalLoreSeed,indexedLoreCatalog,extractStageLocalFields,buildLoreStageEvalMessages,parseLoreStageEvalResponse,buildLoreStageExtractMessages,parseLoreStageExtractResponse} from '../lore_profile_sync.js';
 export {GROUP_TERMS,isGenericTitleAlias} from '../graph_primitives.js';
 export {reconcileRejectedPairs} from '../floor_evidence.js';
 export {currentRelations,inspectRelationPair} from '../persona_link.js';

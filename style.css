@@ -5391,4 +5391,228 @@
     transition: box-shadow 0.28s ease, border-color 0.28s ease;
 }
 
+/* ============================================================
+   Staged Worldbook Profile Bar & Timeline (Option A Anti-Spoiler)
+   ============================================================ */
+#eg-memory-panel .egm-stage-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    border: 1px solid color-mix(in srgb, var(--egm-accent) 28%, var(--egm-line, var(--egm-border)));
+    background: color-mix(in srgb, var(--egm-accent) 7%, var(--egm-field, var(--egm-card-deep)));
+    font-size: 12px;
+    line-height: 1.35;
+}
+#eg-memory-panel .egm-stage-bar[hidden] {
+    display: none !important;
+}
+#eg-memory-panel .egm-stage-bar-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+#eg-memory-panel .egm-stage-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    background: color-mix(in srgb, var(--egm-accent) 15%, transparent);
+    border: 1px solid color-mix(in srgb, var(--egm-accent) 38%, var(--egm-line, var(--egm-border)));
+    color: var(--egm-ink);
+}
+#eg-memory-panel .egm-stage-pill strong {
+    color: var(--egm-accent);
+    font-weight: 700;
+}
+#eg-memory-panel .egm-stage-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 2px;
+}
+#eg-memory-panel .egm-stage-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    border: 1.5px solid color-mix(in srgb, var(--egm-sub) 60%, transparent);
+    background: transparent;
+    display: inline-block;
+}
+#eg-memory-panel .egm-stage-dot.is-unlocked {
+    border-color: var(--egm-accent);
+    background: color-mix(in srgb, var(--egm-accent) 65%, transparent);
+}
+#eg-memory-panel .egm-stage-dot.is-active {
+    border-color: var(--egm-accent);
+    background: var(--egm-accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--egm-accent) 26%, transparent);
+}
+#eg-memory-panel .egm-stage-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
+}
+#eg-memory-panel .egm-stage-select {
+    min-width: 128px;
+    max-width: 220px;
+}
+#eg-memory-panel .egm-sheet-tag.is-stage {
+    background: color-mix(in srgb, var(--egm-accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--egm-accent) 40%, var(--egm-line, var(--egm-border)));
+    color: var(--egm-accent);
+    font-weight: 600;
+}
+#eg-memory-panel .egm-stage-timeline {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--egm-line, var(--egm-border));
+    display: grid;
+    gap: 6px;
+}
+#eg-memory-panel .egm-stage-timeline-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--egm-sub);
+}
+#eg-memory-panel .egm-stage-timeline-head span {
+    font-weight: 600;
+    color: var(--egm-ink);
+}
+#eg-memory-panel .egm-stage-list {
+    display: grid;
+    gap: 6px;
+}
+#eg-memory-panel .egm-stage-item {
+    display: grid;
+    gap: 4px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--egm-line, var(--egm-border));
+    background: var(--egm-field, var(--egm-card-deep));
+    font-size: 12px;
+    line-height: 1.45;
+}
+#eg-memory-panel .egm-stage-item.is-active {
+    border-color: color-mix(in srgb, var(--egm-accent) 48%, var(--egm-line, var(--egm-border)));
+    box-shadow: inset 2.5px 0 0 var(--egm-accent);
+}
+#eg-memory-panel .egm-stage-item.is-locked {
+    border-style: dashed;
+    background: color-mix(in srgb, var(--egm-field, var(--egm-card-deep)) 60%, transparent);
+    opacity: 0.9;
+}
+#eg-memory-panel .egm-stage-item-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+#eg-memory-panel .egm-stage-item-title {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-width: 0;
+}
+#eg-memory-panel .egm-stage-order {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--egm-accent) 14%, transparent);
+    color: var(--egm-accent);
+}
+#eg-memory-panel .egm-stage-status {
+    font-size: 11px;
+    color: var(--egm-sub);
+}
+#eg-memory-panel .egm-stage-lock-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--egm-sub);
+    font-size: 12px;
+}
+#eg-memory-panel .egm-stage-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+}
+#eg-memory-panel .egm-stage-mini-btn {
+    padding: 2px 8px !important;
+    min-height: 24px;
+    font-size: 11px !important;
+    line-height: 1.25;
+    border-radius: 999px;
+    border: 1px solid var(--egm-line, var(--egm-border));
+    background: var(--egm-card, transparent);
+    color: var(--egm-ink);
+    cursor: pointer;
+    transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+#eg-memory-panel .egm-stage-mini-btn:hover {
+    border-color: var(--egm-accent);
+    color: var(--egm-accent);
+}
+#eg-memory-panel .egm-stage-mini-btn.is-accent {
+    border-color: color-mix(in srgb, var(--egm-accent) 48%, var(--egm-line, var(--egm-border)));
+    background: color-mix(in srgb, var(--egm-accent) 13%, transparent);
+    color: var(--egm-accent);
+    font-weight: 600;
+}
+#eg-memory-panel .egm-stage-reason,
+#eg-memory-panel .egm-stage-note {
+    font-size: 11.5px;
+    color: var(--egm-sub);
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-stage-fields {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    margin-top: 2px;
+}
+#eg-memory-panel .egm-stage-field-chip {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border: 1px solid var(--egm-line, var(--egm-border));
+    background: var(--egm-card, transparent);
+    font-size: 11.5px;
+    overflow-wrap: anywhere;
+}
+#eg-memory-panel .egm-stage-field-chip b {
+    font-weight: 600;
+    color: var(--egm-sub);
+    font-size: 11px;
+}
+@container (max-width: 420px) {
+    #eg-memory-panel .egm-stage-bar {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    #eg-memory-panel .egm-stage-select {
+        width: 100% !important;
+        max-width: none;
+    }
+}
+
+
 

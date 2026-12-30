@@ -134,7 +134,7 @@ export async function stageBackfill(staged, decoded, {rows,sources,obsolete,appr
                     const beforeZero = onNewNpcs ? new Set(staged.npcs.keys()) : null;
                     for (const name of new Set([...item.event.participants,...(item.event.trackedNpcs||[])])) {
                         if (item.event.trackedNpcs?.length && !item.event.trackedNpcs.includes(name)) continue;
-                        if (item.event.trackedNpcs?.includes(name) && !staged.isContextualAlias(name)) staged.ensureNpc(name);
+                        if (item.event.trackedNpcs?.includes(name) && !staged.isContextualAlias(name)) staged.ensureNpc(name, name, [], { origin: 'auto' });
                     }
                     if (onNewNpcs && beforeZero) {
                         const created = [...staged.npcs.keys()].filter(nid => !beforeZero.has(nid));

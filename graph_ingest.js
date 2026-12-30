@@ -166,7 +166,8 @@ function _giApplySupplementalAndReport({
     const { profileUpdatedCount, relationUpdatedCount, profileProse } = applyTurnRoles(targetGraph, messageId, {
         payload, normalizedFacts, sourceText, turnEvidence, player, rawChat, deltaContext, isFilteredCardTitle,
         idMap, eventId, parts: options.roleParts || options.personaParts, audit,
-        onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null
+        onNewNpc: options.onNewNpcs ? (id => options.onNewNpcs([id], events.get(eventId))) : null,
+        onSeedNpc: options.onSeedNpcs ? (id => options.onSeedNpcs([id], events.get(eventId))) : null
     });
     const mainEvent = events.get(eventId);
     const floorRow = Array.isArray(rawChat) ? rawChat[messageId] : null;
@@ -238,6 +239,9 @@ function _giApplySupplementalAndReport({
         options.report.eventId = eventId;
         options.report.storyTime = eventStoryTime;
         options.report.participants = cleanedParticipants.filter(p => typeof p === 'string' && p.trim());
+        options.report.trackedNpcs = Array.isArray(mainEvent?.trackedNpcs)
+            ? mainEvent.trackedNpcs.filter(p => typeof p === 'string' && p.trim())
+            : [];
         options.report.createdNpcs = [...targetGraph.npcs.keys()].filter(id => !beforeNpcs.has(id));
         options.report.factSamples = normalizedFacts.slice(0, 3).map(f => f?.content).filter(Boolean);
         if (promotedAliases.length) options.report.promotedAliases = promotedAliases;
@@ -685,6 +689,7 @@ export async function ingestGraphDelta(payload,messageId,targetGraph,options,ada
         skipEmbedding,
         afterSegment: options.afterSegment,
         onNewNpcs: options.onNewNpcs,
+        onSeedNpcs: options.onSeedNpcs,
         signal: options.signal,
         retainedAuthorEdits,
         ...(routed && {factSlots:{positions,total:original.facts.length}}),

@@ -1556,6 +1556,7 @@ function memoriesTabHtml(state = {}) {
               </div>
             </div>
             <div class="egm-profile-activity" data-wb="profileActivity" hidden></div>
+            <div class="egm-stage-bar" data-wb="profileStageBar" hidden></div>
             <div class="egm-continuity-box" data-wb="profileContinuity" ${profileEditOpen ? 'hidden' : 'hidden'}></div>
             <ul data-wb="profileDetails" class="egm-profile-details" hidden></ul>
             <div class="egm-profile-editor-wrap" data-wb="profileEditorWrap" ${profileEditOpen ? '' : 'hidden'}>
@@ -2967,6 +2968,151 @@ const profileLabels = {
 const profileMetaLabels = { aliases: '小名/外号', abilities: '角色专长' };
 const splitProfileTags = raw => [...new Set(String(raw || '').split(/[,，、]/).map(s => s.trim()).filter(Boolean))];
 const profileEditors = new WeakMap();
+const revealedLockedStages = new Set();
+
+function stageRevealKey(chatId, npcId, stageId) {
+    return `${chatId || ''}\0${npcId || ''}\0${stageId || ''}`;
+}
+
+function getNpcLoreStages(editor) {
+    const raw = Array.isArray(editor?.profile?.loreStages) && editor.profile.loreStages.length
+        ? editor.profile.loreStages
+        : (Array.isArray(editor?.original?.loreStages) ? editor.original.loreStages : []);
+    return raw.filter(s => s && s.id).slice().sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+
+function hasMultiStageProfile(stages) {
+    return Array.isArray(stages) && (stages.length >= 2 || stages.some(s => (s.order || 0) >= 2));
+}
+
+function resolveActiveLoreStage(stages, activeId) {
+    if (!Array.isArray(stages) || !stages.length) return null;
+    return stages.find(s => s.id === activeId && s.unlocked)
+        || stages.findLast(s => s.unlocked)
+        || stages[0];
+}
+
+function renderProfileStageBar(card, editor) {
+    const bar = card?.querySelector('[data-wb="profileStageBar"]');
+    if (!bar) return false;
+    const stages = getNpcLoreStages(editor);
+    if (!hasMultiStageProfile(stages)) {
+        bar.hidden = true;
+        bar.innerHTML = '';
+        return false;
+    }
+    const activeId = editor?.profile?.activeLoreStageId || editor?.original?.activeLoreStageId || '';
+    const active = resolveActiveLoreStage(stages, activeId);
+    const unlockedCount = stages.filter(s => s.unlocked).length;
+    const dotsHtml = stages.map(st => {
+        const revealed = st.unlocked || revealedLockedStages.has(stageRevealKey(roleChat, editor?.npcId, st.id));
+        const dotTitle = st.unlocked
+            ? `第 ${st.order} 阶段 · ${st.label}`
+            : (revealed ? `第 ${st.order} 阶段 · ${st.label}（未解锁）` : `第 ${st.order} 阶段 · 未解锁`);
+        const cls = st.id === active?.id ? 'is-active' : (st.unlocked ? 'is-unlocked' : 'is-locked');
+        return `<span class="egm-stage-dot ${cls}" title="${escapeHtml(dotTitle)}"></span>`;
+    }).join('');
+    const optionsHtml = stages.map(st => {
+        const revealed = st.unlocked || revealedLockedStages.has(stageRevealKey(roleChat, editor?.npcId, st.id));
+        const text = st.unlocked
+            ? `阶段 ${st.order} · ${st.label}${st.id === active?.id ? '（当前）' : ''}`
+            : (revealed ? `🔓 第 ${st.order} 阶段 · ${st.label}（未解锁）` : `🔒 第 ${st.order} 阶段 · 未解锁`);
+        return `<option value="${escapeHtml(st.id)}"${st.id === active?.id ? ' selected' : ''}>${escapeHtml(text)}</option>`;
+    }).join('');
+    const helpBtn = typeof helpDotHtml === 'function'
+        ? helpDotHtml('世界书阶段设定：首次登场仅提取不变的基础设定与初始阶段；后续阶段默认严格隐藏且不注入正文，随剧情推进自动解锁，也可在此一键手动切换或退回。', '角色阶段设定')
+        : '';
+    bar.hidden = false;
+    bar.innerHTML = `<div class="egm-stage-bar-left">
+        <span class="egm-stage-pill">当前阶段 · <strong>${escapeHtml(active?.label || '初始阶段')}</strong></span>
+        <span class="egm-stage-dots" aria-label="阶段进度 ${unlockedCount}/${stages.length}">${dotsHtml}</span>
+        ${helpBtn}
+      </div>
+      <div class="egm-stage-bar-right">
+        <select class="text_pole egm-select-sm egm-stage-select" data-wb="loreStageSelect" aria-label="切换角色设定阶段">${optionsHtml}</select>
+      </div>`;
+    return true;
+}
+
+function renderStageTimelineHtml(editor, lockSvg) {
+    const stages = getNpcLoreStages(editor);
+    if (!hasMultiStageProfile(stages)) return '';
+    const activeId = editor?.profile?.activeLoreStageId || editor?.original?.activeLoreStageId || '';
+    const active = resolveActiveLoreStage(stages, activeId);
+    const unlockedCount = stages.filter(s => s.unlocked).length;
+    const rows = stages.map(st => {
+        if (st.unlocked) {
+            const isActive = st.id === active?.id;
+            const canRetractHere = Boolean(active && st.order < active.order);
+            const statusText = (st.isInitial || st.order <= 1)
+                ? '初始'
+                : (st.unlockedBy === 'manual'
+                    ? '手动解锁'
+                    : (Number.isInteger(st.unlockedFloor) ? `已解锁 · #${st.unlockedFloor}楼` : '已解锁'));
+            const fieldEntries = st.fields && typeof st.fields === 'object'
+                ? Object.entries(st.fields).filter(([, v]) => typeof v === 'string' && v.trim())
+                : [];
+            const fieldsHtml = fieldEntries.length
+                ? `<div class="egm-stage-fields">${fieldEntries.map(([k, v]) =>
+                    `<span class="egm-stage-field-chip"><b>${escapeHtml(profileLabels[k] || k)}</b><span>${escapeHtml(v)}</span></span>`
+                  ).join('')}</div>`
+                : ((st.isInitial || st.order <= 1)
+                    ? `<div class="egm-stage-note">基础不变设定与初始状态已合并展示于上方档案</div>`
+                    : '');
+            const reasonHtml = st.reason && !st.isInitial
+                ? `<div class="egm-stage-reason">触发：${escapeHtml(st.reason)}</div>`
+                : '';
+            const retractBtn = canRetractHere
+                ? `<button type="button" class="egm-stage-mini-btn" data-action="setNpcLoreStage" data-stage-id="${escapeHtml(st.id)}">退回此阶段</button>`
+                : '';
+            return `<div class="egm-stage-item${isActive ? ' is-active' : ''}" data-stage-id="${escapeHtml(st.id)}" data-stage-locked="false">
+                <div class="egm-stage-item-head">
+                  <div class="egm-stage-item-title">
+                    <span class="egm-stage-order">阶段 ${st.order}</span>
+                    <strong>${escapeHtml(st.label)}</strong>
+                    <span class="egm-stage-status">${escapeHtml(statusText)}</span>
+                  </div>
+                  ${retractBtn ? `<div class="egm-stage-item-actions">${retractBtn}</div>` : ''}
+                </div>
+                ${reasonHtml}
+                ${fieldsHtml}
+              </div>`;
+        }
+        const revealed = revealedLockedStages.has(stageRevealKey(roleChat, editor?.npcId, st.id));
+        if (!revealed) {
+            return `<div class="egm-stage-item is-locked" data-stage-id="${escapeHtml(st.id)}" data-stage-locked="true">
+                <div class="egm-stage-item-head">
+                  <span class="egm-stage-lock-label">${lockSvg} 第 ${st.order} 阶段 · 未解锁</span>
+                  <div class="egm-stage-item-actions">
+                    <button type="button" class="egm-stage-mini-btn" data-action="toggleRevealLoreStage" data-stage-id="${escapeHtml(st.id)}">揭开</button>
+                    <button type="button" class="egm-stage-mini-btn is-accent" data-action="setNpcLoreStage" data-stage-id="${escapeHtml(st.id)}">解锁此阶段</button>
+                  </div>
+                </div>
+              </div>`;
+        }
+        return `<div class="egm-stage-item is-locked is-revealed" data-stage-id="${escapeHtml(st.id)}" data-stage-locked="true">
+            <div class="egm-stage-item-head">
+              <div class="egm-stage-item-title">
+                <span class="egm-stage-order">阶段 ${st.order}</span>
+                <strong>${escapeHtml(st.label)}</strong>
+                <span class="egm-stage-status">未解锁 · 仅预览，不注入正文</span>
+              </div>
+              <div class="egm-stage-item-actions">
+                <button type="button" class="egm-stage-mini-btn" data-action="toggleRevealLoreStage" data-stage-id="${escapeHtml(st.id)}">收起</button>
+                <button type="button" class="egm-stage-mini-btn is-accent" data-action="setNpcLoreStage" data-stage-id="${escapeHtml(st.id)}">解锁此阶段</button>
+              </div>
+            </div>
+            ${st.trigger ? `<div class="egm-stage-reason">触发条件：${escapeHtml(st.trigger)}</div>` : ''}
+          </div>`;
+    }).join('');
+    return `<div class="egm-stage-timeline" data-wb="profileStageTimeline">
+        <div class="egm-stage-timeline-head">
+          <span>设定阶段演进</span>
+          <small>已解锁 ${unlockedCount} / ${stages.length}</small>
+        </div>
+        <div class="egm-stage-list">${rows}</div>
+      </div>`;
+}
 
 // Older Android WebViews lack field-sizing:content. Only measure visible
 // controls, batching reads so switching profiles doesn't reflow per field.
@@ -2995,6 +3141,11 @@ function bindProfileSizing(card, editor) {
 
 function profileOrigin(change) {
     if (!change) return '';
+    if (change.source === 'lorebook' && change.stageLabel) {
+        return Number.isInteger(change.floor)
+            ? `第 ${change.floor} 楼 · 阶段设定（${change.stageLabel}）`
+            : `阶段设定（${change.stageLabel}）`;
+    }
     const label = ({ story: '剧情', lorebook: '角色设定', manual: '手动' })[change.source] || '来源未记录';
     return Number.isInteger(change.floor) ? `第 ${change.floor} 楼 · ${label}` : `初始档案 · ${label}`;
 }
@@ -3124,7 +3275,11 @@ function renderProfileShowcase(card, editor) {
         }
         const isLore = src === 'lorebook' || matched?.setting;
         if (isLore) {
-            return `<span class="egm-sheet-tag is-lore">设定${Number.isInteger(floor) ? ` · #${floor}` : ''}</span>`;
+            const stageLabel = saved?.stageLabel || '';
+            if (stageLabel) {
+                return `<span class="egm-sheet-tag is-lore is-stage">${escapeHtml(stageLabel)}${Number.isInteger(floor) ? ` · #${floor}` : ''}</span>`;
+            }
+            return `<span class="egm-sheet-tag is-lore">基础设定${Number.isInteger(floor) ? ` · #${floor}` : ''}</span>`;
         }
         if (Number.isInteger(floor) && floor >= 0 && typeof storySource === 'function') {
             return storySource({
@@ -3222,11 +3377,12 @@ function renderProfileShowcase(card, editor) {
     const privSlot = slotOrFallback(cont?.stable?.privateTraits, prof.privateTraits);
     const privVal = String(privSlot?.value || '').trim();
     const privBadge = privVal ? originBadge(privSlot, 'privateTraits', 'privateTraits', privVal) : '';
+    const stageTimelineHtml = renderStageTimelineHtml(editor, lockSvg);
 
     const hasStable = stableRows.length > 0 || stableChips.length > 0;
     const hasDynamic = dynamicRows.length > 0 || dynamicChips.length > 0;
     const hasPrivate = Boolean(privVal);
-    const hasAny = hasStable || hasDynamic || hasPrivate;
+    const hasAny = hasStable || hasDynamic || hasPrivate || Boolean(stageTimelineHtml);
 
     if (!hasAny) {
         node.innerHTML = '';
@@ -3258,7 +3414,8 @@ function renderProfileShowcase(card, editor) {
       <span class="egm-story-value">${escapeHtml(privVal)}</span>
     </li></ul>` : '';
 
-    node.innerHTML = `<div class="egm-sheet-grid${cols.length === 1 ? ' is-single' : ''}">${cols.join('')}</div>${privateHtml}`;
+    const gridHtml = cols.length ? `<div class="egm-sheet-grid${cols.length === 1 ? ' is-single' : ''}">${cols.join('')}</div>` : '';
+    node.innerHTML = `${gridHtml}${privateHtml}${stageTimelineHtml}`;
     syncProfileEditUi(card, true);
     return true;
 }
@@ -3288,7 +3445,8 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null, continu
             readProfileEdits(card, editor);
         });
         card.addEventListener('change', event => {
-            if (event?.target?.dataset?.wb === 'mergeTarget') return;
+            const wb = event?.target?.dataset?.wb;
+            if (wb === 'mergeTarget' || wb === 'loreStageSelect') return;
             readProfileEdits(card, editor);
         });
         bindProfileSizing(card, editor);
@@ -3340,6 +3498,7 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null, continu
             }
         }
     }
+    renderProfileStageBar(card, editor);
     renderProfileShowcase(card, editor);
     if (changed && profileEditOpen) editor.fit?.();
     const count = editor.timeline?.changes?.length || 0;
@@ -5027,6 +5186,28 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
         refreshMemoryPanel();
         return ACTION_HANDLED;
     }
+    if (action === 'toggleRevealLoreStage') {
+        const stageId = button.dataset.stageId || '';
+        if (!selectedNpcId || !stageId) return ACTION_HANDLED;
+        const key = stageRevealKey(roleChat, selectedNpcId, stageId);
+        if (revealedLockedStages.has(key)) revealedLockedStages.delete(key);
+        else revealedLockedStages.add(key);
+        const card = panel?.querySelector('[data-wb="npcProfileCard"]');
+        const editor = card ? profileEditors.get(card) : null;
+        if (editor) {
+            renderProfileStageBar(card, editor);
+            renderProfileShowcase(card, editor);
+        } else {
+            refreshMemoryPanel('memories');
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'setNpcLoreStage') {
+        const stageId = button.dataset.stageId || '';
+        if (!selectedNpcId || !stageId) return ACTION_HANDLED;
+        await applyNpcLoreStageChange(selectedNpcId, stageId, button);
+        return ACTION_HANDLED;
+    }
     if (action==='selectPersona') {
         const state=memoryState || actions.getState();
         const id=state?.inspector?.persona?.id;
@@ -6644,6 +6825,35 @@ async function handleDataExplorerAction({ action, button }) {
     return null;
 }
 
+async function applyNpcLoreStageChange(targetNpc, stageId, controlEl = null) {
+    if (!targetNpc || !stageId || typeof actions?.setNpcLoreStage !== 'function') return false;
+    const isBtn = controlEl && controlEl.tagName === 'BUTTON';
+    const prevText = isBtn ? controlEl.textContent : '';
+    if (controlEl) controlEl.disabled = true;
+    if (isBtn) controlEl.textContent = '切换中…';
+    try {
+        const res = await actions.setNpcLoreStage(targetNpc, stageId);
+        if (!res?.ok) {
+            setNotice(res?.error || `未能切换「${targetNpc}」的设定阶段`, 'warn');
+        } else if (res.direction === 'retract') {
+            setNotice(`✓ 已将「${targetNpc}」退回至 ${res.label || '指定阶段'}`, 'ok');
+        } else {
+            revealedLockedStages.delete(stageRevealKey(roleChat, targetNpc, stageId));
+            setNotice(`✓ 已将「${targetNpc}」切换至 ${res.label || '新阶段'}`, 'ok');
+        }
+        return Boolean(res?.ok);
+    } catch (err) {
+        setNotice(err?.message || String(err), 'error', 0);
+        return false;
+    } finally {
+        if (controlEl?.isConnected) {
+            controlEl.disabled = false;
+            if (isBtn) controlEl.textContent = prevText;
+        }
+        refreshMemoryPanel();
+    }
+}
+
 const PANEL_ACTION_GROUPS = [
     ['system', handleSystemAndBackupAction, [
         'toggleHelpTip', 'closeHelpTip',
@@ -6654,6 +6864,7 @@ const PANEL_ACTION_GROUPS = [
     ]],
     ['memories', handleNpcProfileAndRoleAction, [
         'toggleAddNpc', 'toggleAddFact', 'toggleProfileEdit', 'cancelProfileEdit', 'saveNpcProfile', 'unlockField', 'seedNpcProfileFromLore',
+        'toggleRevealLoreStage', 'setNpcLoreStage',
         'selectPersona', 'editRelation', 'addRelation', 'saveNpcRelation', 'deleteNpcRelation',
         'cancelRelation', 'addCommitment', 'editCommitment', 'cancelCommitment', 'saveCommitment',
         'resolveCommitment', 'consolidateNpcChapters', 'deleteNpcChapter', 'addManualFact',
@@ -6745,7 +6956,7 @@ async function handleClick(event) {
         return;
     }
     try {
-        if (['seedNpcProfileFromLore','consolidateNpcChapters','judgeLog','judgePendingLogs'].includes(action) && analysisApiDirty()) {
+        if (['seedNpcProfileFromLore','setNpcLoreStage','consolidateNpcChapters','judgeLog','judgePendingLogs'].includes(action) && analysisApiDirty()) {
             setNotice('请先保存记忆分析所用的接口设置', 'warn');
             return;
         }
@@ -6893,6 +7104,17 @@ function bindPanel() {
         if (target.matches('[data-wb="npcSelect"]')) {
             selectPanelRole(target.value);
             renderWorkbench(actions?.getState?.());
+            return;
+        }
+        if (target.matches('[data-wb="loreStageSelect"]')) {
+            const stageId = target.value;
+            if (!selectedNpcId || !stageId) return;
+            if (analysisApiDirty()) {
+                setNotice('请先保存记忆分析所用的接口设置', 'warn');
+                refreshMemoryPanel();
+                return;
+            }
+            await applyNpcLoreStageChange(selectedNpcId, stageId, target);
             return;
         }
         if (target.matches('[data-wb="importFileInput"]')) {

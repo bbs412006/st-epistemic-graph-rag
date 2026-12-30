@@ -108,6 +108,53 @@ export function profileProofs(input, fields) {
     return Object.keys(proofs).length ? {proofs} : {};
 }
 
+export function normalizeLoreStages(rawStages) {
+    if (!Array.isArray(rawStages) || !rawStages.length) return [];
+    const out = [];
+    const seen = new Set();
+    for (const raw of rawStages) {
+        if (!raw || typeof raw !== 'object') continue;
+        const id = typeof raw.id === 'string' ? raw.id.trim().slice(0, 64) : '';
+        const label = typeof raw.label === 'string' ? raw.label.replace(/\s+/g, ' ').trim().slice(0, 64) : '';
+        const order = Number.isInteger(raw.order) && raw.order >= 1 ? raw.order : (out.length + 1);
+        if (!id || !label || seen.has(id)) continue;
+        seen.add(id);
+        const unlocked = Boolean(raw.unlocked);
+        const unlockedFloor = unlocked && Number.isInteger(raw.unlockedFloor) && raw.unlockedFloor >= 0 ? raw.unlockedFloor : null;
+        const unlockedBy = unlocked && ['initial', 'literal', 'milestone', 'manual', 'worldbook'].includes(raw.unlockedBy) ? raw.unlockedBy : (unlocked && order === 1 ? 'initial' : '');
+        const reason = unlocked && typeof raw.reason === 'string' ? raw.reason.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+        const originEvent = unlocked && typeof raw.originEvent === 'string' && raw.originEvent ? raw.originEvent.slice(0, 128) : null;
+        const trigger = typeof raw.trigger === 'string' ? raw.trigger.replace(/\s+/g, ' ').trim().slice(0, 140) : '';
+        const summaryHash = typeof raw.summaryHash === 'string' ? raw.summaryHash.trim().slice(0, 32) : '';
+        let fields;
+        if (unlocked && raw.fields && typeof raw.fields === 'object') {
+            const cleanFields = {};
+            for (const key of PROFILE_FIELDS) {
+                const v = sanitizeProfileText(raw.fields[key]);
+                if (v) cleanFields[key] = v;
+            }
+            if (Object.keys(cleanFields).length) fields = cleanFields;
+        }
+        out.push({
+            id,
+            order,
+            label,
+            ...(raw.isInitial ? { isInitial: true } : {}),
+            ...(trigger ? { trigger } : {}),
+            ...(summaryHash ? { summaryHash } : {}),
+            unlocked,
+            ...(unlockedFloor !== null ? { unlockedFloor } : {}),
+            ...(unlockedBy ? { unlockedBy } : {}),
+            ...(reason ? { reason } : {}),
+            ...(originEvent ? { originEvent } : {}),
+            ...(fields ? { fields } : {})
+        });
+        if (out.length >= 12) break;
+    }
+    out.sort((a, b) => a.order - b.order);
+    return out;
+}
+
 export function cloneNpcProfile(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const out = emptyNpcProfile();
@@ -124,6 +171,18 @@ export function cloneNpcProfile(raw) {
     if (Array.isArray(raw.allowUpdates)) out.allowUpdates=raw.allowUpdates.filter(k=>PROFILE_FIELDS.includes(k));
     out.loreEntryHash = typeof raw.loreEntryHash === 'string' ? raw.loreEntryHash : '';
     if (typeof raw.loreLlmTriedHash === 'string' && raw.loreLlmTriedHash) out.loreLlmTriedHash = raw.loreLlmTriedHash;
+    const normalizedStages = normalizeLoreStages(raw.loreStages);
+    if (normalizedStages.length) {
+        out.loreStages = normalizedStages;
+        const activeRaw = typeof raw.activeLoreStageId === 'string' ? raw.activeLoreStageId.trim() : '';
+        const activeHit = normalizedStages.find(s => s.id === activeRaw && s.unlocked)
+            || normalizedStages.findLast(s => s.unlocked)
+            || null;
+        if (activeHit) out.activeLoreStageId = activeHit.id;
+    }
+    if (Number.isInteger(raw.loreStageEvalFloor) && raw.loreStageEvalFloor >= 0) {
+        out.loreStageEvalFloor = raw.loreStageEvalFloor;
+    }
     out.updatedAtMsg = Number.isInteger(raw.updatedAtMsg) ? raw.updatedAtMsg : null;
     out.source = typeof raw.source === 'string' ? raw.source : '';
     if (raw.baselineSources) {
@@ -143,6 +202,9 @@ export function cloneNpcProfile(raw) {
                 ...(r.source ? { source: String(r.source) } : {}),
                 ...profileProofs(r.proofs, r.next),
                 ...(typeof r.originEvent==='string' && r.originEvent && {originEvent:r.originEvent}),
+                ...(typeof r.stageId==='string' && r.stageId && {stageId:r.stageId.slice(0, 64)}),
+                ...(typeof r.stageLabel==='string' && r.stageLabel && {stageLabel:r.stageLabel.slice(0, 64)}),
+                ...(Number.isInteger(r.stageOrder) && r.stageOrder >= 1 && {stageOrder:r.stageOrder}),
                 ...abilityRevision(r),
                 ...(r.loreSeeded ? { loreSeeded: true } : {})
             }))
@@ -240,6 +302,9 @@ export function computeProfileStateFromRevisions(prof, survivingRevs, { rebase =
                 ...(rev.source ? { source: rev.source } : {}),
                 ...profileProofs(rev.proofs, nextNext),
                 ...(typeof rev.originEvent==='string' && rev.originEvent && {originEvent:rev.originEvent}),
+                ...(typeof rev.stageId==='string' && rev.stageId && {stageId:rev.stageId}),
+                ...(typeof rev.stageLabel==='string' && rev.stageLabel && {stageLabel:rev.stageLabel}),
+                ...(Number.isInteger(rev.stageOrder) && rev.stageOrder >= 1 && {stageOrder:rev.stageOrder}),
                 ...abilityRevision(rev),
                 ...(rev.loreSeeded ? { loreSeeded: true } : {})
             });

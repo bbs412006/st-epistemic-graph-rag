@@ -262,23 +262,68 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
     }
 
     scored.sort((a, b) => (b.score - a.score) || (a.entry.content.length - b.entry.content.length));
-    const picked = [], stages = [], abilities = new Set();
+    const picked = [], stages = [], rawCatalog = [], abilities = new Set();
     let used = 0;
     for (const { entry, resolvedComment, resolvedKeys, resolvedContent, named } of scored) {
-        if (picked.length >= maxEntries) break;
+        if (picked.length >= maxEntries && !STAGE_GATED_HEADING_RE.test(resolvedComment || '')) break;
         // Do not even expose gated text as a title, prompt or cache key.
         const title=resolvedComment || resolvedKeys?.slice(0, 3).join('/') || '未命名';
         const gated=STAGE_GATED_HEADING_RE.test(title);
         const own = resolvedComment.toLowerCase() === nameLower ||
             (Array.isArray(resolvedKeys) && resolvedKeys.some(k => String(k || '').trim().toLowerCase() === nameLower));
+        const belongsToNpc = own || named || resolvedComment.toLowerCase().includes(nameLower);
         const clean=partitionLore(resolvedContent,gated);
         // Scope both the heuristic and the optional model's input. A single
         // named character entry may still include the name as its first line.
         const scoped=personSection(clean.text,cleanName,resolvedKeys,aliases);
         if (own && stages.length<16) stages.push(...clean.stages.slice(0,16-stages.length));
+        if (belongsToNpc && rawCatalog.length < 16) {
+            if (gated) {
+                const body = personSection(resolvedContent, cleanName, resolvedKeys, aliases).trim();
+                if (body) {
+                    const stOrder = parseStageOrderFromLabel(title, rawCatalog.length + 2);
+                    const stLabel = cleanStageHeadingLabel(title, cleanName) || `阶段 ${stOrder}`;
+                    const triggerLine = body.split(/\r?\n/u).map(l => l.trim())
+                        .find(l => /^(?:解锁|触发|进入)?条件[：:]/u.test(l)) || '';
+                    const trigger = triggerLine.replace(/^(?:解锁|触发|进入)?条件[：:]\s*/u, '').replace(/[。！]$/u, '').trim().slice(0, 120);
+                    const stageBody = body.split(/\r?\n/u).filter(l => !/^(?:解锁|触发|进入)?条件[：:]/u.test(l.trim())).join('\n').trim().slice(0, 1600);
+                    if (stageBody) {
+                        const summaryHash = fnv1aHex(`${stLabel}\n${stageBody}`);
+                        rawCatalog.push({
+                            id: `st_${stOrder}_${summaryHash.slice(0, 6)}`,
+                            order: stOrder,
+                            label: stLabel,
+                            trigger,
+                            rawText: stageBody,
+                            fields: extractStageLocalFields(cleanName, stageBody, { userName, charName }),
+                            relations: extractStageLocalRelations(cleanName, stageBody),
+                            fromSeparateEntry: true,
+                            entryTitle: title,
+                            summaryHash,
+                            literalAutoEligible: false
+                        });
+                    }
+                }
+            } else if (clean.stageCatalog?.length) {
+                for (const item of clean.stageCatalog) {
+                    if (rawCatalog.length >= 16) break;
+                    const scopedStage = personSection(item.rawText || '', cleanName, resolvedKeys, aliases).trim() || item.rawText || '';
+                    const fields = item.fields && Object.keys(item.fields).length
+                        ? item.fields
+                        : extractStageLocalFields(cleanName, scopedStage, { userName, charName });
+                    rawCatalog.push({
+                        ...item,
+                        rawText: scopedStage.slice(0, 1600),
+                        fields,
+                        relations: extractStageLocalRelations(cleanName, scopedStage)
+                    });
+                }
+            }
+        }
+        if (picked.length >= maxEntries) continue;
         const headerOverhead = `【世界书条目：${title}】\n`.length + (picked.length ? 2 : 0);
         const avail = maxChars - used - headerOverhead;
-        if (avail < 80) break;
+        if (avail < 80) continue;
         const snippet = scoped.slice(0, avail);
         if (!snippet) continue;
         // Mention count and aliases can help find context but cannot give
@@ -292,8 +337,9 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
             ? entry.comment+'|'+fnv1aHex(clean.text) : entry.uid;
         picked.push({ ...entry, comment: resolvedComment || entry.comment, keys: resolvedKeys, uid, content:snippet, snippet, own, ...(named && {named:true}) });
         used += headerOverhead + snippet.length;
-        if (used >= maxChars) break;
     }
+
+    const stageCatalog = normalizeStageCatalog(rawCatalog);
 
     const combinedText = picked
         .map(e => '【世界书条目：'+(e.comment || e.keys?.slice(0, 3).join('/') || '未命名')+'】\n'+e.snippet)
@@ -302,48 +348,227 @@ export function matchLoreEntriesForNpc(entries = [], npcName = '', aliases = [],
         ? fnv1aHex(picked.map(e => [e.book,e.uid,e.snippet].join(':')).join('\n---\n'))
         : '';
 
-    return { matched: picked, combinedText, hash, stages, abilities:[...abilities].slice(0,6) };
+    return { matched: picked, combinedText, hash, stages, stageCatalog, abilities:[...abilities].slice(0,6) };
 }
 
 const STAGE_GATED_HEADING_RE = /(?:阶段\s*(?:[2-9二三四五六七八九十]|\d{2,})|第\s*(?:[2-9二三四五六七八九十]|\d{2,})\s*(?:阶段|章|幕|部)|后期|中后期|终局|结局|黑化|觉醒后|高好感|好感(?:度)?\s*[>=≥＞＝]|恋爱线|攻略后|隐藏线|分歧路线|分支|未来|成年后|变故后|真相揭晓|(?:phase|stage)\s*(?:[2-9]|\d{2,})|\bending\b|bad\s*end|true\s*end|\broute\b|after\s+timeskip)/i;
+const STAGE_INITIAL_HEADING_RE = /^(?:#{1,6}\s*|【|\[)?((?:初始阶段|阶段\s*[1一]|第\s*[1一]\s*(?:阶段|章|幕|部)|(?:phase|stage)\s*1)(?:[\s·:：\-—（(][^】\]\r\n]{1,36})?)(?:】|\]|[：:])?$/iu;
 const STAGE_GATED_LINE_RE = /(?:条件[：:]|解锁|触发后|最终会|将(?:来)?会)/i;
+
+const STAGE_CN_NUM = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+function parseStageOrderFromLabel(label, fallback = 2) {
+    const s = String(label || '').trim();
+    const numMatch = s.match(/(?:阶段|phase|stage)\s*(\d+|[一二三四五六七八九十])/iu)
+        || s.match(/第\s*(\d+|[一二三四五六七八九十])\s*(?:阶段|章|幕|部)/u);
+    if (numMatch) {
+        const raw = numMatch[1];
+        if (/^\d+$/.test(raw)) return Math.max(1, Number(raw));
+        if (STAGE_CN_NUM[raw]) return STAGE_CN_NUM[raw];
+    }
+    if (/初始|初遇|前期|常态|第一/u.test(s)) return 1;
+    if (/结局|终局|最终|ending|true\s*end|bad\s*end/iu.test(s)) return Math.max(fallback, 4);
+    return Math.max(2, fallback);
+}
+
+function cleanStageHeadingLabel(rawLine, npcName = '') {
+    let s = String(rawLine || '')
+        .replace(/^[#＃\s•\-*·]+/u, '')
+        .replace(/^[【\[（(]+|[】\]）) ：:]+$/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (npcName) {
+        const escaped = String(npcName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        s = s.replace(new RegExp(`^${escaped}[\\s·\\-—_:：/／]+`, 'iu'), '').trim();
+    }
+    return s.slice(0, 48);
+}
+
+function extractStageLocalRelations(npcName, stageRawText) {
+    if (!stageRawText || !String(stageRawText).trim()) return [];
+    const lines = String(stageRawText).split(/\r?\n/u)
+        .filter(l => !/^(?:解锁|触发|进入)?条件[：:]/u.test(l.trim()))
+        .join('\n');
+    return extractHeuristicRelationsFromLore(npcName, lines);
+}
+
+export function extractStageLocalFields(npcName, stageRawText, { userName = '', charName = '' } = {}) {
+    const out = {};
+    const raw = String(stageRawText || '').trim();
+    if (!raw) return out;
+    const resolved = (userName || charName) ? resolveLorePlaceholders(raw, { userName, charName }) : raw;
+    const cleanedLines = resolved.split(/\r?\n/u)
+        .map(l => l.trim())
+        .filter(l => l && !/^(?:解锁|触发|进入)?条件[：:]/u.test(l) && !/^[#＃【\[]/u.test(l));
+    const body = cleanedLines.join('\n');
+    if (!body) return out;
+    const structured = staticProfileFields(body, { structured: true });
+    for (const k of ['identity', 'role', 'affiliation', 'appearance', 'publicTraits']) {
+        if (structured[k] && !isProfileHeading(structured[k])) out[k] = structured[k].slice(0, 140);
+    }
+    const labelMap = {
+        身份: 'identity', 出身: 'identity', 身世: 'identity', 定位: 'identity',
+        职业: 'role', 职务: 'role', 职位: 'role', 职称: 'role', 头衔: 'role',
+        所属势力: 'affiliation', 势力: 'affiliation', 阵营: 'affiliation', 组织: 'affiliation', 所属: 'affiliation',
+        外貌: 'appearance', 装扮: 'appearance', 穿戴: 'appearance', 服饰: 'appearance', 形象: 'appearance',
+        性格: 'publicTraits', 公开印象: 'publicTraits', 印象: 'publicTraits', 态度: 'publicTraits', 表现: 'publicTraits',
+        处境: 'status', 状态: 'status', 现状: 'status', 近况: 'status', 当前处境: 'status',
+        私密: 'privateTraits', 隐私: 'privateTraits', 内心: 'privateTraits', 秘密: 'privateTraits', 底细: 'privateTraits', 内在底细: 'privateTraits'
+    };
+    const keyRe = new RegExp(`^(?:[•\\-*·【\\[]\\s*)?(${Object.keys(labelMap).join('|')})\\s*[：:】\\]][ \\t]*(.{2,140})$`, 'u');
+    for (const line of cleanedLines) {
+        const m = keyRe.exec(line);
+        if (!m) continue;
+        const field = labelMap[m[1]];
+        const val = m[2].replace(/[*_`]/g, '').trim().slice(0, 140);
+        if (!field || !val || isProfileHeading(val) || STAGE_GATED_LINE_RE.test(val)) continue;
+        if (!out[field]) out[field] = val;
+    }
+    return out;
+}
+
+function normalizeStageCatalog(rawCatalog) {
+    if (!Array.isArray(rawCatalog) || !rawCatalog.length) return [];
+    const hasLater = rawCatalog.some(s => (s?.order ?? 2) >= 2);
+    if (!hasLater) return [];
+    const dedup = [];
+    const seen = new Set();
+    for (const st of rawCatalog) {
+        if (!st || !st.label) continue;
+        const key = `${st.order}:${st.label.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        dedup.push(st);
+    }
+    dedup.sort((a, b) => (a.order - b.order));
+    if (!dedup.some(s => s.order === 1)) {
+        dedup.unshift({
+            id: 'st_1_initial',
+            order: 1,
+            label: '初始阶段',
+            isInitial: true,
+            trigger: '',
+            rawText: '',
+            fields: {},
+            relations: [],
+            summaryHash: 'initial',
+            literalAutoEligible: false
+        });
+    }
+    return dedup.slice(0, 12);
+}
 
 // Future material is local only. An explicit, literal unlock clause is
 // eligible for a second, independent check against the character's action.
 // Even after activation a stage cannot grant an alias or an ability.
 function partitionLore(rawText, gatedEntry=false) {
-    const kept=[], stages=[];
-    let stage=gatedEntry ? [] : null, explicit=false;
-    const finish=()=>{
-        if (!explicit || !stage?.length) return;
-        const trigger=stage[0].match(/^(?:解锁条件|触发条件)[：:]\s*([^，,；;。！？<>“”「」]{4,88})[。！]?$/u)?.[1];
-        if (!trigger || stage.slice(1).some(line=>STAGE_GATED_LINE_RE.test(line))) return;
-        const fields={};
-        for (const row of stage.slice(1)) {
-            const m=/^(职业|职务|外貌|性格|公开印象|处境|状态)[：:]\s*([^<>{}]{2,80})$/u.exec(row);
-            if(!m || /秘密|私下|隐藏|暗中|底细|隐瞒|真实身份|尚未|将会|也许|可能|如果/.test(m[2])) continue;
-            fields[({职业:'role',职务:'role',外貌:'appearance',性格:'publicTraits',公开印象:'publicTraits',处境:'status',状态:'status'})[m[1]]]=m[2];
+    const kept=[], stages=[], stageCatalog=[];
+    let stage=gatedEntry ? [] : null, explicit=false, stageHeading='';
+    let initialStage = null;
+    let nextAutoOrder = 2;
+    const finishInitial = () => {
+        if (!initialStage || !initialStage.lines.length) { initialStage = null; return; }
+        const body = initialStage.lines.join('\n').trim().slice(0, 1600);
+        if (body) {
+            const summaryHash = fnv1aHex(`${initialStage.label}\n${body}`);
+            stageCatalog.push({
+                id: `st_1_${summaryHash.slice(0, 6)}`,
+                order: 1,
+                label: initialStage.label,
+                isInitial: true,
+                trigger: '',
+                rawText: body,
+                fields: {},
+                relations: [],
+                summaryHash,
+                literalAutoEligible: false
+            });
         }
-        if (Object.keys(fields).length) stages.push({trigger,fields});
+        initialStage = null;
+    };
+    const finish=()=>{
+        if (!stage?.length) return;
+        const rawLabel = cleanStageHeadingLabel(stageHeading) || `阶段 ${nextAutoOrder}`;
+        const order = parseStageOrderFromLabel(rawLabel, nextAutoOrder);
+        if (order >= nextAutoOrder) nextAutoOrder = order + 1;
+        const firstTrigger = stage[0].match(/^(?:解锁条件|触发条件|进入条件|触发|条件)[：:]\s*([^<>“”「」]{2,120})[。！]?$/u)?.[1]?.trim() || '';
+        const bodyLines = firstTrigger ? stage.slice(1) : stage.slice();
+        const rawBody = bodyLines.join('\n').trim().slice(0, 1600);
+        const summaryHash = rawBody ? fnv1aHex(`${rawLabel}\n${rawBody}`) : '';
+        const stageId = summaryHash ? `st_${order}_${summaryHash.slice(0, 6)}` : '';
+
+        let literalValid = false;
+        const strictFields = {};
+        if (explicit) {
+            const trigger=stage[0].match(/^(?:解锁条件|触发条件|触发)[：:]\s*([^，,；;。！？<>“”「」]{4,88})[。！]?$/u)?.[1];
+            if (trigger && !stage.slice(1).some(line=>STAGE_GATED_LINE_RE.test(line))) {
+                for (const row of stage.slice(1)) {
+                    const m=/^(职业|职务|外貌|性格|公开印象|处境|状态)[：:]\s*([^<>{}]{2,80})$/u.exec(row);
+                    if(!m || /秘密|私下|隐藏|暗中|底细|隐瞒|真实身份|尚未|将会|也许|可能|如果/.test(m[2])) continue;
+                    strictFields[({职业:'role',职务:'role',外貌:'appearance',性格:'publicTraits',公开印象:'publicTraits',处境:'status',状态:'status'})[m[1]]]=m[2];
+                }
+                if (Object.keys(strictFields).length) {
+                    literalValid = true;
+                    stages.push({
+                        trigger,
+                        fields: strictFields,
+                        stageId,
+                        stageLabel: rawLabel,
+                        stageOrder: order
+                    });
+                }
+            }
+        }
+        if (!gatedEntry && stageHeading && rawBody) {
+            stageCatalog.push({
+                id: stageId,
+                order,
+                label: rawLabel,
+                trigger: firstTrigger,
+                rawText: rawBody,
+                fields: literalValid ? { ...strictFields } : {},
+                relations: [],
+                summaryHash,
+                literalAutoEligible: literalValid
+            });
+        }
     };
     for (const line of String(rawText || '').split(/\r?\n/)) {
         const value=line.trim();
-        if(!value) {if (!stage) kept.push(line); continue;}
+        if(!value) {
+            if (!stage) {
+                kept.push(line);
+                if (initialStage) initialStage.lines.push(line);
+            }
+            continue;
+        }
         // A nested heading such as “### 技能” is still part of the gate.
         const heading=/^(?:【世界书条目[：:]|(?:#{1,6}\s*|【|\[)(?:基础设定|常态|初始设定|通用设定|初始阶段|阶段一|第一阶段)(?:】|\]|$))/u.test(value);
+        const initStageMatch = !gatedEntry && STAGE_INITIAL_HEADING_RE.exec(value);
         if (STAGE_GATED_HEADING_RE.test(value) || (!stage && /^(?:解锁|触发)?条件[：:]/u.test(value))) {
+            finishInitial();
             finish();
             stage=[];
-            explicit=!gatedEntry && /^(?:#{1,6}\s*|【|\[)?(?:阶段\s*(?:[二三四五六七八九十]|[2-9]|\d{2,})|第(?:[二三四五六七八九十]|[2-9]|\d{2,})阶段)(?:】|\]|[：:])?$/u.test(value);
-        } else if (stage && (!heading || gatedEntry)) {
+            stageHeading = STAGE_GATED_HEADING_RE.test(value) ? value : (stageHeading || '后续阶段');
+            if (!STAGE_GATED_HEADING_RE.test(value)) stage.push(value);
+            explicit=!gatedEntry && /^(?:#{1,6}\s*|【|\[)?(?:阶段\s*(?:[二三四五六七八九十]|[2-9]|\d{2,})|第(?:[二三四五六七八九十]|[2-9]|\d{2,})阶段)(?:(?:[：:]\s*[^】\]\n]{1,20})?(?:】|\])?|[：:])?$/u.test(value) && !/好感|恋|爱|线|结局|路线|隐藏|秘密|剧透|分支|黑化|堕落/.test(value);
+        } else if (stage && (!heading || gatedEntry) && !initStageMatch) {
             stage.push(value);
         } else {
-            if (heading && stage) {finish();stage=null;}
+            if ((heading || initStageMatch) && stage) { finish(); stage=null; stageHeading=''; }
+            if (initStageMatch) {
+                finishInitial();
+                initialStage = { label: cleanStageHeadingLabel(initStageMatch[1]) || '阶段一', lines: [] };
+            } else if (heading) {
+                finishInitial();
+            } else if (initialStage && !STAGE_GATED_LINE_RE.test(value)) {
+                initialStage.lines.push(line);
+            }
             if (!STAGE_GATED_LINE_RE.test(value)) kept.push(line);
         }
     }
+    finishInitial();
     finish();
-    return {text:kept.join('\n').trim(),stages};
+    return {text:kept.join('\n').trim(),stages,stageCatalog};
 }
 
 function stripStageGatedLoreSections(rawText) {
@@ -840,6 +1065,72 @@ export function parseLoreProfileResponse(rawText, npcName = '', { userName = '',
         abilities: cleanList(parsed.abilities, false),
         relations
     };
+}
+
+export function buildLoreStageEvalMessages(npcName, currentStageLabel, lockedStages = [], storyFactsSummary = '', relationSummary = '') {
+    const sys = [
+        '你是角色设定阶段核验助手。请严格对照「已实际发生的剧情事实」与「当前人物关系」，判断角色是否已经明确进入了某个尚未解锁的世界书阶段。',
+        '铁律：',
+        '1. 宁缺毋滥：只有当已发生的剧情事实或已确立的关系进展**明确且充分地满足**该阶段的进入/解锁条件或标志事件时，才能返回该阶段的 id；禁止仅凭猜测、暗示、计划或未来可能发展提前解锁。',
+        '2. 阶段按序推进，如同时满足多个连续阶段可返回已达到的最高阶段 id；若均未达到，unlockStageId 必须返回 null。',
+        '3. 仅输出一个严格合法的 JSON 对象：{"unlockStageId": "阶段id或null", "reason": "一句话说明命中的已发生剧情依据（未解锁留空）"}'
+    ].join('\n');
+    const stageLines = (Array.isArray(lockedStages) ? lockedStages : []).map(st =>
+        `- id=${JSON.stringify(st.id)} | 序号=${st.order} | 阶段名=${st.label}${st.trigger ? ` | 条件=${st.trigger}` : ''}`
+    ).join('\n');
+    const user = [
+        `目标角色：${npcName}`,
+        `当前所处阶段：${currentStageLabel || '初始阶段'}`,
+        `\n【尚未解锁的候选阶段】：\n${stageLines}`,
+        storyFactsSummary ? `\n【该角色已实际发生的关键剧情事实】：\n${String(storyFactsSummary).slice(0, 2200)}` : '',
+        relationSummary ? `\n【当前人物关系】：\n${String(relationSummary).slice(0, 800)}` : ''
+    ].filter(Boolean).join('\n');
+    return [
+        { role: 'system', content: sys },
+        { role: 'user', content: user }
+    ];
+}
+
+export function parseLoreStageEvalResponse(rawText, lockedStages = []) {
+    const parsed = extractBestJsonObject(rawText, obj => Object.hasOwn(obj, 'unlockStageId'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    const rawId = typeof parsed.unlockStageId === 'string' ? parsed.unlockStageId.trim() : '';
+    const reason = typeof parsed.reason === 'string' ? parsed.reason.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+    if (!rawId || rawId.toLowerCase() === 'null' || rawId.toLowerCase() === 'none') {
+        return { unlockStageId: null, reason };
+    }
+    const valid = (Array.isArray(lockedStages) ? lockedStages : []).find(s => s && (s.id === rawId || s.label === rawId));
+    return { unlockStageId: valid ? valid.id : null, reason };
+}
+
+export function buildLoreStageExtractMessages(npcName, stageLabel, stageRawText, currentProfileText = '', encounterText = '') {
+    const sys = [
+        '你是角色分阶段世界书设定提取器。角色现已进入指定阶段，请仅从「该阶段世界书正文」中提取该阶段**新增或发生变化**的档案字段与关系，保留简明客观表述。',
+        '规则：',
+        '1. 只提取该阶段正文明确提到的变化项（未提及的字段留空字符串 ""），不要重复编造未写出的信息，也不要生成 abilities/aliases。',
+        '2. 外貌变化只摘录本阶段新增的装扮/形象特征；内在底细/秘密放 privateTraits，公开性格/表现放 publicTraits。',
+        '3. 仅输出严格合法 JSON：{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","relations":[{"target":"","kind":"","stance":"","polarity":"","trust":"","note":""}]}'
+    ].join('\n');
+    const user = [
+        `目标角色：${npcName}`,
+        `已解锁阶段：${stageLabel || '新阶段'}`,
+        currentProfileText ? `\n【当前已有基础档案（供对照，无需重复未变化项）】：\n${String(currentProfileText).slice(0, 800)}` : '',
+        encounterText ? `\n【当前触发楼层剧情语境】：\n${String(encounterText).slice(0, 700)}` : '',
+        `\n【该阶段世界书设定正文】：\n${String(stageRawText || '').slice(0, 1800)}`
+    ].filter(Boolean).join('\n');
+    return [
+        { role: 'system', content: sys },
+        { role: 'user', content: user }
+    ];
+}
+
+export function parseLoreStageExtractResponse(rawText, npcName = '', { userName = '', charName = '' } = {}) {
+    const parsed = parseLoreProfileResponse(rawText, npcName, { userName, charName });
+    if (!parsed) return null;
+    // Stage unlocks never inject new abilities or aliases automatically.
+    parsed.abilities = [];
+    parsed.aliases = [];
+    return parsed;
 }
 
 /**

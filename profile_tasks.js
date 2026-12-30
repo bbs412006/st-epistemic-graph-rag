@@ -13,7 +13,7 @@ import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { looksLikeCardTitleLabel, reconcileLiveTurnSource, silentSource, turnEvidence } from './turn_source.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, rowData } from './floor_source.js';
-import { applyLoreRelationsToNpc, profileSettingSources, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders } from './lore_profile_sync.js';
+import { applyLoreRelationsToNpc, profileSettingSources, extractLocalLoreSeed, buildLoreProfileMessages, collectCharacterLoreEntries, matchLoreEntriesForNpc, parseLoreProfileResponse, resolveLorePlaceholders, extractStageLocalFields, buildLoreStageEvalMessages, parseLoreStageEvalResponse, buildLoreStageExtractMessages, parseLoreStageExtractResponse } from './lore_profile_sync.js';
 import { GROUP_TERMS, isGenericTitleAlias } from './graph_primitives.js';
 import { inheritPaused } from './task_recovery.js';
 import { matchesTurn, realtimeEventAt } from './turn_identity.js';
@@ -199,7 +199,7 @@ function verifiedLoreStage(graph, id, stages, floor, row, filter) {
         !/如果|以为|似乎|准备|打算|之后|传闻|假装|假冒|冒充|计划|将要|尚未|宣布|谎称/.test(trigger) &&
         lines.filter(line=>line===trigger).length===1);
     if(matches.length!==1) return;
-    const {trigger,fields}=matches[0];
+    const {trigger,fields,stageId,stageLabel,stageOrder}=matches[0];
     for(const fid of graph.factsByFloor.get(floor)||[]) {
         const f=graph.facts.get(fid), e=graph.events.get(f?.eventId);
         if (!e || e.backfill || e.npcRepair || e.floorStamp!==floorStamp(row) || (e.swipe??0)!==(row.swipe_id??0) ||
@@ -208,11 +208,117 @@ function verifiedLoreStage(graph, id, stages, floor, row, filter) {
             f.subtle || f.requiresAbilities?.length || f.evidenceIssue || f.content?.replace(/[。！]$/u,'')!==trigger) continue;
         const edge=graph.knowledgeAt(id,fid,floor);
         if (edge?.sourceType!=='ACTOR' || edge.manual || edge.forgotten || edge.confidence===0 || edge.distortedContent) continue;
-        return {fields,originEvent:e.id,fid,trigger};
+        return {fields,originEvent:e.id,fid,trigger,stageId,stageLabel,stageOrder};
     }
 }
 
 const LORE_PROFILE_FIELDS = ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+const LORE_SEED_CACHE_MAX = 64;
+const LORE_SEED_CACHE_TTL_MS = 15 * 60 * 1000;
+const loreSeedCache = new Map();
+
+function loreSeedCacheKey(chatId, npcName, hash, routeKey) {
+    return `${chatId || ''}\0${String(npcName || '').trim().toLowerCase()}\0${hash || ''}\0${routeKey || ''}`;
+}
+
+export function clearLoreSeedCache(chatId = null) {
+    if (!chatId) {
+        loreSeedCache.clear();
+        return;
+    }
+    const prefix = `${chatId}\0`;
+    for (const k of [...loreSeedCache.keys()]) {
+        if (k.startsWith(prefix)) loreSeedCache.delete(k);
+    }
+}
+
+function readLoreSeedCache(chatId, npcName, hash, routeKey) {
+    if (!chatId || !npcName || !hash || !routeKey) return null;
+    const key = loreSeedCacheKey(chatId, npcName, hash, routeKey);
+    const hit = loreSeedCache.get(key);
+    if (!hit) return null;
+    if ((Date.now() - hit.at) > LORE_SEED_CACHE_TTL_MS) {
+        loreSeedCache.delete(key);
+        return null;
+    }
+    // Refresh LRU order
+    loreSeedCache.delete(key);
+    loreSeedCache.set(key, hit);
+    return {
+        ...hit,
+        extracted: {
+            ...hit.extracted,
+            aliases: [...(hit.extracted.aliases || [])],
+            abilities: [...(hit.extracted.abilities || [])],
+            relations: (hit.extracted.relations || []).map(r => ({ ...r }))
+        }
+    };
+}
+
+function writeLoreSeedCache(chatId, npcName, hash, routeKey, payload) {
+    if (!chatId || !npcName || !hash || !routeKey || !payload?.extracted) return;
+    const key = loreSeedCacheKey(chatId, npcName, hash, routeKey);
+    loreSeedCache.delete(key);
+    loreSeedCache.set(key, {
+        at: Date.now(),
+        llmResponded: Boolean(payload.llmResponded),
+        emptyReply: Boolean(payload.emptyReply),
+        extracted: {
+            ...payload.extracted,
+            aliases: [...(payload.extracted.aliases || [])],
+            abilities: [...(payload.extracted.abilities || [])],
+            relations: (payload.extracted.relations || []).map(r => ({ ...r }))
+        }
+    });
+    while (loreSeedCache.size > LORE_SEED_CACHE_MAX) {
+        const oldest = loreSeedCache.keys().next().value;
+        loreSeedCache.delete(oldest);
+    }
+}
+
+/**
+ * 统一角色世界书建档判定状态机：所有入口共用唯一真值。
+ * 不区分新建角色还是被回滚清空/未建档的已有角色（含主角与 NPC）。
+ */
+export function evaluateLoreSeedNeed(targetGraph, npcOrId, {
+    allowLlm = true,
+    canUseSubApi = false,
+    pendingRollbackFloor = null
+} = {}) {
+    const npc = typeof npcOrId === 'string'
+        ? targetGraph?.npcs?.get(targetGraph.npcs.has(npcOrId) ? npcOrId : targetGraph.resolveNpcId?.(npcOrId))
+        : npcOrId;
+    if (!npc) {
+        return { needsSeed: true, needsLlmUpgrade: false, needsStageCheck: false, reason: 'new_npc' };
+    }
+    const prof = npc.profile;
+    const hasLockedStages = Boolean(Array.isArray(prof?.loreStages) && prof.loreStages.some(s => s && !s.unlocked));
+    if (!prof || typeof prof !== 'object') {
+        return { needsSeed: true, needsLlmUpgrade: false, needsStageCheck: false, reason: 'empty_profile' };
+    }
+    if (Number.isInteger(pendingRollbackFloor) && Array.isArray(prof.revisions) && prof.revisions.length) {
+        const seededRevs = prof.revisions.filter(r => r?.loreSeeded);
+        if (seededRevs.length > 0 && seededRevs.every(r => r.floor === pendingRollbackFloor)) {
+            return { needsSeed: true, needsLlmUpgrade: false, needsStageCheck: hasLockedStages, reason: 'will_rollback' };
+        }
+    }
+    if (!prof.loreSeeded) {
+        if (prof.loreStatus === 'missing') {
+            return { needsSeed: false, needsLlmUpgrade: false, needsStageCheck: false, reason: 'confirmed_missing' };
+        }
+        if (prof.loreStatus === 'local' && prof.loreEntryHash) {
+            if (allowLlm && canUseSubApi && prof.loreLlmTriedHash !== prof.loreEntryHash) {
+                return { needsSeed: true, needsLlmUpgrade: true, needsStageCheck: hasLockedStages, reason: 'local_upgrade' };
+            }
+            return { needsSeed: false, needsLlmUpgrade: false, needsStageCheck: hasLockedStages, reason: 'local_ready' };
+        }
+        return { needsSeed: true, needsLlmUpgrade: false, needsStageCheck: hasLockedStages, reason: prof.loreStatus || 'unseeded' };
+    }
+    if (allowLlm && canUseSubApi && prof.loreStatus !== 'ready' && prof.loreEntryHash && prof.loreLlmTriedHash !== prof.loreEntryHash) {
+        return { needsSeed: true, needsLlmUpgrade: true, needsStageCheck: hasLockedStages, reason: 'llm_upgrade' };
+    }
+    return { needsSeed: false, needsLlmUpgrade: false, needsStageCheck: hasLockedStages, reason: 'ready' };
+}
 
 export { applyLoreRelationsToNpc };
 
@@ -251,6 +357,7 @@ export async function loadSharedLoreEntries(ctx, { shared = null, watchLore = nu
 
 export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
     floorIndex = null,
+    pendingRollbackFloor = null,
     encounterText = '',
     shared = null,
     allowLlm = true,
@@ -264,6 +371,8 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
     const initSettings = getSettings();
     if (!initSettings.enabled || initSettings.autoSeedProfileFromLore === false) return null;
     const expectedRoute = analysisRoute(initSettings);
+    const { config: initApiCfg } = analysisProvider(initSettings);
+    const initCanUseSubApi = initApiCfg.mode !== 'tavern';
     const filterCard = typeof cardTitle === 'string' && looksLikeCardTitleLabel(cardTitle) ? cardTitle.trim().toLowerCase() : '';
     const candidates = [];
     const seenKeys = new Set();
@@ -276,7 +385,16 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         if (!allowExcluded && targetGraph.findExcludedNpc?.(cleanName)) continue;
         const resolved = targetGraph.resolveNpcId?.(cleanName) || cleanName;
         const existingNpc = targetGraph.npcs.get(resolved);
-        if (existingNpc && (!existingNpc.isProtagonist || existingNpc.profile?.loreSeeded || existingNpc.profile?.loreEntryHash || existingNpc.profile?.loreStatus)) continue;
+        const need = evaluateLoreSeedNeed(targetGraph, existingNpc || null, {
+            allowLlm,
+            canUseSubApi: initCanUseSubApi,
+            pendingRollbackFloor
+        });
+        const isUntouchedProtag = Boolean(
+            existingNpc && existingNpc.id === targetGraph.activePersonaId &&
+            !existingNpc.profile?.loreSeeded && !existingNpc.profile?.loreEntryHash && !existingNpc.profile?.loreStatus
+        );
+        if (!need.needsSeed || (existingNpc && need.reason !== 'will_rollback' && !isUntouchedProtag)) continue;
         if (targetGraph.isContextualAlias?.(cleanName)) continue;
         const dedup = resolved.toLowerCase();
         if (seenKeys.has(dedup)) continue;
@@ -303,7 +421,8 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
             (canCommit && !canCommit()) || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return null;
         const localSeed = extractLocalLoreSeed(ctx, cand.raw, cand.aliases, entries, { allowAbilities: true, charName: loreCharName });
         const { match, resolvedLoreText, fromCardOnly } = localSeed;
-        if (!match.matched.length && !match.stages?.length && !fromCardOnly) {
+        const stageCatalog = Array.isArray(match.stageCatalog) ? match.stageCatalog : [];
+        if (!match.matched.length && !match.stages?.length && !stageCatalog.length && !fromCardOnly) {
             const record = {
                 matched: false,
                 incomplete: Boolean(entries.incomplete),
@@ -311,7 +430,8 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
                 hasCard,
                 match,
                 extracted: null,
-                stages: []
+                stages: [],
+                stageCatalog: []
             };
             seeds.set(cand.raw.toLowerCase(), record);
             seeds.set(cand.resolved.toLowerCase(), record);
@@ -319,44 +439,52 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         }
         let extracted = null;
         let llmAttempted = false;
+        let fromCache = false;
         const { kind, config } = analysisProvider(s);
         const canUseSubApi = config.mode !== 'tavern';
         if (!expectedRoute || expectedRoute !== analysisRoute(s)) return null;
-        if (allowLlm && !llmStopped && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
-            llmAttempted = true;
-            const call = createLinkedAbort(signal);
-            try {
-                const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
-                const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
-                    mode: config.mode,
-                    customSystemPrefix: config.customSystemPrefix || ''
-                });
-                extracted = await traceApiCall('世界书建档', ctx, async diagnostics => {
-                    const raw = await boundedTurnWait(generateSummary(config, {
-                        ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                        kind,
-                        systemPrompt: loreSys,
-                        requireComplete: true,
-                        prompt: msgs[1].content,
-                        diagnostics,
-                        responseLength: 1536,
-                        timeoutMs: 60000,
-                        signal: call.signal
-                    }, ctx), 60000, signal, call.abort);
-                    diagnostics.responseChars = raw?.length;
-                    diagnostics.decoding = true;
-                    const parsed = parseLoreProfileResponse(raw, cand.raw, { userName: loreUserName, charName: loreCharName });
-                    if (!parsed) throw Object.assign(Error('世界书建档返回格式不完整'), { code: 'INVALID_JSON' });
-                    return parsed;
-                }, floorIndex);
-                if (signal?.aborted || (canCommit && !canCommit()) || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return null;
-                if (!getSettings().enabled) return null;
-            } catch (err) {
-                if (signal?.aborted) return null;
-                if (isTimeoutError(err) || [401, 403, 429].includes(err?.status)) llmStopped = true;
-                log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
-            } finally {
-                call.cleanup();
+        if (allowLlm && !fromCardOnly && match.combinedText && canUseSubApi && !inheritPaused(s)) {
+            const cached = match.hash ? readLoreSeedCache(chatId, cand.raw, match.hash, expectedRoute) : null;
+            if (cached) {
+                extracted = cached.extracted;
+                llmAttempted = true;
+                fromCache = true;
+            } else if (!llmStopped) {
+                llmAttempted = true;
+                const call = createLinkedAbort(signal);
+                try {
+                    const msgs = buildLoreProfileMessages(cand.raw, cand.aliases, encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
+                    const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
+                        mode: config.mode,
+                        customSystemPrefix: config.customSystemPrefix || ''
+                    });
+                    extracted = await traceApiCall('世界书建档', ctx, async diagnostics => {
+                        const raw = await boundedTurnWait(generateSummary(config, {
+                            ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
+                            kind,
+                            systemPrompt: loreSys,
+                            requireComplete: true,
+                            prompt: msgs[1].content,
+                            diagnostics,
+                            responseLength: 1536,
+                            timeoutMs: 60000,
+                            signal: call.signal
+                        }, ctx), 60000, signal, call.abort);
+                        diagnostics.responseChars = raw?.length;
+                        diagnostics.decoding = true;
+                        const parsed = parseLoreProfileResponse(raw, cand.raw, { userName: loreUserName, charName: loreCharName });
+                        if (!parsed) throw Object.assign(Error('世界书建档返回格式不完整'), { code: 'INVALID_JSON' });
+                        return parsed;
+                    }, floorIndex);
+                    if (signal?.aborted || (canCommit && !canCommit()) || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return null;
+                    if (!getSettings().enabled) return null;
+                } catch (err) {
+                    if (signal?.aborted) return null;
+                    if (isTimeoutError(err) || [401, 403, 429].includes(err?.status)) llmStopped = true;
+                    log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
+                } finally {
+                    call.cleanup();
+                }
             }
         }
         const llmResponded = Boolean(extracted);
@@ -367,7 +495,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
         if (!extracted) {
             if (partial && match.combinedText) traceFlow('fallback', floorIndex, {}, true);
             extracted = local;
-        } else {
+        } else if (!fromCache) {
             if (local.identity && extracted.role === local.identity) extracted.role = local.role;
             for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
                 if (!extracted[k] && local[k]) extracted[k] = local[k];
@@ -376,7 +504,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
             if (!extracted.relations?.length && local.relations?.length) extracted.relations = local.relations.map(r => ({ ...r }));
         }
         extracted.abilities = match.abilities || [];
-        if (loreUserName || loreCharName) {
+        if (!fromCache && (loreUserName || loreCharName)) {
             for (const field of LORE_PROFILE_FIELDS) {
                 if (typeof extracted[field] === 'string' && extracted[field]) {
                     extracted[field] = resolveLorePlaceholders(extracted[field], { userName: loreUserName, charName: loreCharName });
@@ -392,6 +520,13 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
                 }));
             }
         }
+        if (llmResponded && !fromCache && !partial && match.hash) {
+            writeLoreSeedCache(chatId, cand.raw, match.hash, expectedRoute, {
+                extracted,
+                llmResponded: true,
+                emptyReply
+            });
+        }
         const hasProfile = LORE_PROFILE_FIELDS.some(k => extracted?.[k]) || extracted.aliases?.length > 0 || extracted.abilities.length > 0;
         const record = {
             matched: true,
@@ -402,13 +537,15 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
             deferredLlm,
             llmAttempted,
             llmResponded,
+            fromCache,
             canUseSubApi: Boolean(allowLlm && canUseSubApi && !fromCardOnly),
             emptyReply,
             incomplete: Boolean(entries.incomplete),
             bookRead: Boolean(entries.bookRead),
             hasCard,
             fromCardOnly,
-            stages: match.stages || []
+            stages: match.stages || [],
+            stageCatalog
         };
         seeds.set(cand.raw.toLowerCase(), record);
         seeds.set(cand.resolved.toLowerCase(), record);
@@ -430,6 +567,7 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
     if (!seed) return { applied: false };
     if (!seed.matched) {
         if (!seed.hasCard && !seed.bookRead && !seed.incomplete) return { applied: false };
+        if (npc.profile?.loreEntryHash) return { applied: false };
         const state = seed.incomplete ? 'waiting' : 'missing';
         if (npc.profile?.loreStatus !== state) {
             targetGraph.updateNpcProfile(resolved, {}, {
@@ -441,8 +579,9 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
                 loreSeeded: false
             });
         }
-        return { applied: true, changed: false, matched: false, hasStages: false, partial: Boolean(seed.incomplete), needsLlm: false, llmAttempted: false };
+        return { applied: true, changed: false, matched: false, hasStages: false, hasLockedStages: false, partial: Boolean(seed.incomplete), needsLlm: false, llmAttempted: false };
     }
+    const wasSeededBefore = Boolean(npc.profile?.loreSeeded);
     const dated = recordRevision && Number.isInteger(floor);
     const needsLlm = Boolean(seed.deferredLlm);
     const loreStatus = seed.fromCardOnly
@@ -454,6 +593,7 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
         source: 'lorebook',
         recordRevision: dated,
         onlyEmpty: false,
+        underlay: !wasSeededBefore,
         allowAbilities: true,
         replaceAbilities: !seed.incomplete,
         addAliases: seed.extracted.aliases || [],
@@ -463,8 +603,12 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
         ...(seed.match?.hash && !needsLlm ? { loreEntryHash: seed.match.hash } : {}),
         ...(seed.match?.hash && !needsLlm && seed.llmResponded && !seed.partial ? { loreLlmTriedHash: seed.match.hash } : {})
     });
+    const stageSync = Array.isArray(seed.stageCatalog) && seed.stageCatalog.length
+        ? targetGraph.syncNpcLoreStages?.(resolved, seed.stageCatalog)
+        : null;
     const relCount = applyLoreRelationsToNpc(targetGraph, resolved, seed.extracted?.relations, { floor, originEvent });
-    const changed = Boolean(upd.changed || relCount > 0);
+    const changed = Boolean(upd.changed || relCount > 0 || stageSync?.changed);
+    const hasLockedStages = Boolean(targetGraph.npcs.get(resolved)?.profile?.loreStages?.some(s => s && !s.unlocked));
     if (chatId && changed) {
         traceFlow('profile', floor, { profiles: 1, grants: 0 });
         recordMemoryOp(chatId, {
@@ -473,7 +617,7 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
             title: `世界书角色建档 · ${resolved}`,
             summary: seed.fromCardOnly
                 ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
-                : `已从 ${seed.match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${seed.canUseSubApi ? '' : '（本地提取）'}${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
+                : `已从 ${seed.match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${seed.fromCache ? '（复用解析缓存）' : (seed.canUseSubApi ? '' : '（本地提取）')}${relCount ? ` · 初始关系 ${relCount} 项` : ''}${stageSync?.loreStages?.length ? ` · 识别 ${stageSync.loreStages.length} 个设定阶段` : ''}`
         });
     }
     return {
@@ -481,6 +625,7 @@ export function applyLoreSeedToNpc(targetGraph, npcId, loreResult, {
         changed,
         matched: true,
         hasStages: Boolean(seed.stages?.length),
+        hasLockedStages,
         partial: Boolean(seed.partial),
         needsLlm,
         llmAttempted: Boolean(seed.llmAttempted)
@@ -505,6 +650,9 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
         entries,
         { allowAbilities, charName: loreCharNameFor(ctx) }
     );
+    const stageSync = Array.isArray(match.stageCatalog) && match.stageCatalog.length
+        ? targetGraph.syncNpcLoreStages?.(resolved, match.stageCatalog)
+        : null;
     const relCount = applyLoreRelationsToNpc(targetGraph, resolved, extracted?.relations, { floor, originEvent });
     const p = targetGraph.getNpcProfile(resolved);
     if (!hasProfile) {
@@ -518,7 +666,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
                 loreSeeded: false
             });
         }
-        return relCount;
+        return relCount + (stageSync?.changed ? 1 : 0);
     }
     const patch = {};
     const existingVals = LORE_PROFILE_FIELDS.map(k => p[k]).filter(Boolean);
@@ -532,13 +680,14 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
     const newAbilities = allowAbilities ? (extracted.abilities || []) : [];
     const needsAbilitySync = allowAbilities && newAbilities.some(a => !(npc.abilities || []).includes(a));
     const needsHashUpdate = Boolean(match.hash && npc.profile?.loreEntryHash !== match.hash);
-    if (!Object.keys(patch).length && !newAliases.length && !needsAbilitySync && !needsHashUpdate && p.loreStatus) return relCount;
+    if (!Object.keys(patch).length && !newAliases.length && !needsAbilitySync && !needsHashUpdate && p.loreStatus) return relCount + (stageSync?.changed ? 1 : 0);
     const upd = targetGraph.updateNpcProfile(resolved, patch, {
         floor: Number.isInteger(floor) ? floor : null,
         originEvent,
         source: 'lorebook',
         recordRevision: recordRevision && Number.isInteger(floor),
         onlyEmpty: true,
+        underlay: !p.loreSeeded,
         allowAbilities,
         replaceAbilities: false,
         addAliases: newAliases,
@@ -546,8 +695,8 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
         ...(!p.loreSeeded && { loreStatus: entries.incomplete ? 'partial' : 'local' }),
         ...(match.hash && !entries.incomplete && !fromCardOnly && !p.loreSeeded ? { loreEntryHash: match.hash } : {})
     });
-    if (!upd.changed) return relCount;
-    return Object.keys(patch).length + (upd.addedAbilities?.length ? 1 : 0) + (newAliases.length ? 1 : 0) + relCount;
+    if (!upd.changed) return relCount + (stageSync?.changed ? 1 : 0);
+    return Object.keys(patch).length + (upd.addedAbilities?.length ? 1 : 0) + (newAliases.length ? 1 : 0) + relCount + (stageSync?.changed ? 1 : 0);
 }
 
 export async function seedBackfillNpcsLocally(targetGraph, ctx, npcIds, {
@@ -620,7 +769,8 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     const loreCharName = loreCharNameFor(ctx);
     const localSeed = extractLocalLoreSeed(ctx, npc.name || resolved, npc.aliases || [], entries, { allowAbilities: true, charName: loreCharName });
     const { match, resolvedLoreText, fromCardOnly } = localSeed;
-    if (!match.matched.length && !match.stages?.length && !fromCardOnly) {
+    const stageCatalog = Array.isArray(match.stageCatalog) ? match.stageCatalog : [];
+    if (!match.matched.length && !match.stages?.length && !stageCatalog.length && !fromCardOnly) {
         const state=entries.incomplete?'waiting':'missing';
         traceFlow(state==='waiting'?'waitBook':'noMatch',floorIndex,{},state==='waiting');
         if (!force && (npc.profile?.loreStatus!==state || (state==='missing' && entries.bookRead && npc.profile?.loreEntryHash))) await enqueueGraphWrite(chatId,async()=>{
@@ -658,7 +808,16 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         (!canUseSubApi || npc.profile?.loreStatus === 'ready' || npc.profile?.loreLlmTriedHash === match.hash) &&
         (graph.formatNpcProfileText(resolved).hasAny || npc.profile?.abilityBase);
     const localOnly=unchanged || fromCardOnly || !match.combinedText;
-    if (unchanged && !verifiedLoreStage(graph,resolved,match.stages,floorIndex,ctx.chat?.[floorIndex],profileFilter)) {
+    const literalStageHit = verifiedLoreStage(graph, resolved, match.stages, floorIndex, ctx.chat?.[floorIndex], profileFilter);
+    const stageCatalogNeedsSync = stageCatalog.length > 0 && (
+        !Array.isArray(npc.profile?.loreStages) ||
+        npc.profile.loreStages.length !== stageCatalog.length ||
+        stageCatalog.some((st, idx) => npc.profile.loreStages[idx]?.id !== st.id || npc.profile.loreStages[idx]?.summaryHash !== st.summaryHash)
+    );
+    const canRunMilestoneEval = !force && Number.isInteger(floorIndex) && floorIndex > 0 &&
+        canUseSubApi && !inheritPaused(s) && stageCatalog.length > 0 &&
+        !literalStageHit && hasMilestoneSignalForNpc(graph, resolved, floorIndex, stageCatalog);
+    if (unchanged && !literalStageHit && !stageCatalogNeedsSync && !canRunMilestoneEval) {
         traceFlow('unchanged',floorIndex);
         return { ok: true, skipped: true, reason: 'already_seeded' };
     }
@@ -672,39 +831,46 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         : '';
 
     let extracted = null;
+    let fromCache = false;
     if (!expectedRoute || expectedRoute!==analysisRoute(s)) return {ok:false,reason:'route_changed'};
     if (!localOnly && canUseSubApi && (force || !inheritPaused(s))) {
         if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
-        const call = createLinkedAbort(signal);
-        try {
-            const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
-            const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
-                mode: config.mode,
-                customSystemPrefix: config.customSystemPrefix || ''
-            });
-            extracted = await traceApiCall('世界书建档', ctx, async diagnostics => {
-                const raw = await boundedTurnWait(generateSummary(config, {
-                    ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
-                    kind,
-                    systemPrompt: loreSys, requireComplete:true,
-                    prompt: msgs[1].content,
-                    diagnostics,
-                    responseLength: 1536,
-                    timeoutMs: 60000, signal: call.signal
-                }, ctx), 60000, signal, call.abort);
-                diagnostics.responseChars = raw?.length;
-                diagnostics.decoding = true;
-                const parsed = parseLoreProfileResponse(raw, npc.name || resolved, { userName: loreUserName, charName: loreCharName });
-                if (!parsed) throw Object.assign(Error('世界书建档返回格式不完整'), { code: 'INVALID_JSON' });
-                return parsed;
-            }, floorIndex);
-            if (signal?.aborted || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
-            if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
-        } catch (err) {
-            if (signal?.aborted) return {ok:false,reason:'chat_changed'};
-            log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
-        } finally {
-            call.cleanup();
+        const cached = !force && match.hash ? readLoreSeedCache(chatId, npc.name || resolved, match.hash, expectedRoute) : null;
+        if (cached) {
+            extracted = cached.extracted;
+            fromCache = true;
+        } else {
+            const call = createLinkedAbort(signal);
+            try {
+                const msgs = buildLoreProfileMessages(npc.name || resolved, npc.aliases || [], encounterText, resolvedLoreText, s?.customPrompts?.loreProfileSync || '');
+                const loreSys = buildBackfillSystemPrompt(msgs[0].content, {
+                    mode: config.mode,
+                    customSystemPrefix: config.customSystemPrefix || ''
+                });
+                extracted = await traceApiCall('世界书建档', ctx, async diagnostics => {
+                    const raw = await boundedTurnWait(generateSummary(config, {
+                        ...STRUCTURED_EXTRACTION_OPTIONS, singleResult:true,
+                        kind,
+                        systemPrompt: loreSys, requireComplete:true,
+                        prompt: msgs[1].content,
+                        diagnostics,
+                        responseLength: 1536,
+                        timeoutMs: 60000, signal: call.signal
+                    }, ctx), 60000, signal, call.abort);
+                    diagnostics.responseChars = raw?.length;
+                    diagnostics.decoding = true;
+                    const parsed = parseLoreProfileResponse(raw, npc.name || resolved, { userName: loreUserName, charName: loreCharName });
+                    if (!parsed) throw Object.assign(Error('世界书建档返回格式不完整'), { code: 'INVALID_JSON' });
+                    return parsed;
+                }, floorIndex);
+                if (signal?.aborted || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) return { ok: false, reason: 'chat_changed' };
+                if (!force && !getSettings().enabled) return { ok: false, reason: 'disabled' };
+            } catch (err) {
+                if (signal?.aborted) return {ok:false,reason:'chat_changed'};
+                log('副 API 对齐世界书档案失败，回退本地启发式提取:', err?.message || err);
+            } finally {
+                call.cleanup();
+            }
         }
     }
     // Empty strings are a valid model response shape but cannot complete
@@ -717,7 +883,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     if (!extracted) {
         if (partial && !localOnly) traceFlow('fallback',floorIndex,{},true);
         extracted = local;
-    } else {
+    } else if (!fromCache) {
         if (local.identity && extracted.role===local.identity) extracted.role=local.role;
         for (const k of ['role','identity','affiliation','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
         if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
@@ -727,7 +893,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
     // later route or unsupported free text. Use only labeled book entries.
     extracted.abilities=match.abilities || [];
     const hasProfile=fields.some(k=>extracted?.[k]) || extracted.aliases?.length>0 || extracted.abilities.length>0;
-    if (extracted && (loreUserName || loreCharName)) {
+    if (extracted && !fromCache && (loreUserName || loreCharName)) {
         for (const field of fields) {
             if (typeof extracted[field] === 'string' && extracted[field]) {
                 extracted[field] = resolveLorePlaceholders(extracted[field], {
@@ -745,6 +911,13 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 note: resolveLorePlaceholders(r.note, { userName: loreUserName, charName: loreCharName })
             }));
         }
+    }
+    if (llmResponded && !fromCache && !partial && match.hash) {
+        writeLoreSeedCache(chatId, npc.name || resolved, match.hash, expectedRoute, {
+            extracted,
+            llmResponded: true,
+            emptyReply
+        });
     }
 
     const res = await enqueueGraphWrite(chatId, async () => {
@@ -769,12 +942,14 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             }
         }
         storeState.activeWriteContext.floor=floorIndex;
+        const wasSeededBefore = Boolean(graph.npcs.get(resolved)?.profile?.loreSeeded);
         const upd = unchanged ? {changed:false,addedAbilities:[]} : graph.updateNpcProfile(resolved, extracted, {
             floor: Number.isInteger(floorIndex) ? floorIndex : null,
             source: 'lorebook',
             // An existing dated seed must stay replayable after a refresh.
             recordRevision: (!force || extracted.abilities.length>0 || Boolean(graph.npcs.get(resolved)?.profile?.revisions?.some(r => r.source === 'lorebook'))) && Number.isInteger(floorIndex),
             onlyEmpty: false,
+            underlay: !wasSeededBefore && !force,
             allowAbilities: true,
             replaceAbilities: !entries.incomplete && !fromCardOnly,
             addAliases: extracted.aliases || [],
@@ -784,14 +959,35 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
             ...(match.hash ? { loreEntryHash: match.hash } : {}),
             ...(match.hash && llmResponded && !partial ? { loreLlmTriedHash: match.hash } : {})
         });
+        const stageSync = stageCatalog.length ? graph.syncNpcLoreStages?.(resolved, stageCatalog) : null;
+        if (stageSync?.changed) upd.changed = true;
         const relCount = unchanged ? 0 : applyLoreRelationsToNpc(graph, resolved, extracted?.relations, { floor: floorIndex });
         if (relCount > 0) upd.changed = true;
         const stage=verifiedLoreStage(graph,resolved,match.stages,floorIndex,liveCtx.chat?.[floorIndex],profileFilter);
         if (stage) {
             const change=graph.updateNpcProfile(resolved,stage.fields,{
                 source:'lorebook',floor:floorIndex,originEvent:stage.originEvent,
+                ...(stage.stageId ? { stageId: stage.stageId } : {}),
+                ...(stage.stageLabel ? { stageLabel: stage.stageLabel } : {}),
+                ...(Number.isInteger(stage.stageOrder) ? { stageOrder: stage.stageOrder } : {}),
                 proofs:Object.fromEntries(Object.keys(stage.fields).map(key=>[key,{quote:stage.trigger,factId:stage.fid}]))
             });
+            const liveProf = graph.npcs.get(resolved)?.profile;
+            if (liveProf?.loreStages?.length && stage.stageId) {
+                const updatedStages = liveProf.loreStages.map(st => st.id === stage.stageId ? {
+                    ...st,
+                    unlocked: true,
+                    unlockedFloor: floorIndex,
+                    unlockedBy: 'literal',
+                    reason: stage.trigger,
+                    originEvent: stage.originEvent,
+                    fields: { ...stage.fields }
+                } : st);
+                graph.updateNpcProfile(resolved, {}, {
+                    recordRevision: false, source: 'lorebook',
+                    loreStages: updatedStages, activeLoreStageId: stage.stageId
+                });
+            }
             if (change.changed) {
                 upd.changed=true;
                 upd.profile=change.profile;
@@ -846,21 +1042,401 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         if (upd.changed || retriedGranted > 0) {
             traceFlow('profile',floorIndex,{profiles:1,grants:retriedGranted});
             await persistCurrentGraph(chatId);
-            recordMemoryOp(chatId, {
-                opType: 'npc_profile',
-                floor: Number.isInteger(floorIndex) ? floorIndex : undefined,
-                title: `世界书角色建档 · ${resolved}`,
-                ...(writeAudit.rows.length && {stats:{writeAudit}}),
-                summary: fromCardOnly
-                    ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
-                    : `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${canUseSubApi ? '' : '（本地提取）'}${relCount ? ` · 初始关系 ${relCount} 项` : ''}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
-            });
+            if (!unchanged || stage || retriedGranted > 0) {
+                recordMemoryOp(chatId, {
+                    opType: 'npc_profile',
+                    floor: Number.isInteger(floorIndex) ? floorIndex : undefined,
+                    title: stage ? `世界书阶段解锁 · ${resolved}（${stage.stageLabel || '新阶段'}）` : `世界书角色建档 · ${resolved}`,
+                    ...(writeAudit.rows.length && {stats:{writeAudit}}),
+                    summary: stage
+                        ? `剧情达成条件「${stage.trigger}」，已解锁「${resolved}」的 ${stage.stageLabel || '新阶段'} 设定`
+                        : fromCardOnly
+                            ? `已从角色卡设定对齐「${resolved}」的基础档案（本地提取）${relCount ? ` · 初始关系 ${relCount} 项` : ''}`
+                            : `已从 ${match.matched.length} 条角色世界书对齐「${resolved}」的固有属性骨架${fromCache ? '（复用解析缓存）' : (canUseSubApi ? '' : '（本地提取）')}${relCount ? ` · 初始关系 ${relCount} 项` : ''}${retriedGranted > 0 ? ` · 补授首秀专长记忆 ${retriedGranted} 条` : ''}`
+                });
+            }
             uiHooks.updateStatus();
         }
         return { ...upd, retriedGranted, stamp: liveStamp, source: sourceRef };
     });
+
+    if (!res?.staleFloor && canRunMilestoneEval && !signal?.aborted) {
+        try {
+            const milestoneRes = await maybeEvaluateMilestoneLoreStages(chatId, resolved, stageCatalog, {
+                floorIndex, encounterText, expectedRoute, sourceRef, profileFilter, lockedProse, signal
+            });
+            if (milestoneRes?.unlocked) {
+                res.changed = true;
+                res.profile = graph.getNpcProfile(resolved);
+            }
+        } catch (err) {
+            log('世界书阶段里程碑判定异常:', resolved, err?.message || err);
+        }
+    }
+
     return { ok: !res?.staleFloor, changed: Boolean(res?.changed || res?.retriedGranted > 0), matchedCount: match.matched.length || (fromCardOnly ? 1 : 0),
         profile: res?.profile, preservedFields: res?.preservedFields || [], stamp: res?.stamp || liveStamp, source: res?.source || sourceRef };
+}
+
+function hasMilestoneSignalForNpc(targetGraph, npcId, floorIndex, stageCatalog = []) {
+    if (!targetGraph || !npcId || !Number.isInteger(floorIndex) || floorIndex <= 0) return false;
+    const npc = targetGraph.npcs.get(npcId);
+    if (!npc) return false;
+    const prof = npc.profile;
+    const existingStages = Array.isArray(prof?.loreStages) && prof.loreStages.length ? prof.loreStages : stageCatalog;
+    const lockedNonLiteral = existingStages.filter(st => {
+        if (!st || st.unlocked || st.isInitial || st.order <= 1) return false;
+        const cat = stageCatalog.find(c => c.id === st.id);
+        return !cat?.literalAutoEligible;
+    });
+    if (!lockedNonLiteral.length) return false;
+    const lastEval = Number.isInteger(prof?.loreStageEvalFloor) ? prof.loreStageEvalFloor : -1;
+    if (lastEval === floorIndex) return false;
+    const seededFloors = Array.isArray(prof?.revisions)
+        ? prof.revisions.filter(r => r && r.loreSeeded && Number.isInteger(r.floor)).map(r => r.floor)
+        : [];
+    if (seededFloors.length > 0 && Math.min(...seededFloors) === floorIndex) return false;
+
+    // Signal 1: core fact visible to this NPC at this floor
+    const edges = targetGraph.knowledgeEdges.get(npcId);
+    let factsSinceEval = 0;
+    if (edges) {
+        for (const [fid, edge] of edges) {
+            if (!edge || edge.forgotten) continue;
+            const f = targetGraph.facts.get(fid);
+            if (!f || targetGraph.isFactSourceDeleted?.(f)) continue;
+            if (f.messageId === floorIndex && f.isCore) return true;
+            if (f.messageId > lastEval && f.messageId <= floorIndex) factsSinceEval++;
+        }
+    }
+    // Signal 2: story relation change involving this NPC at this floor
+    for (const rel of Object.values(npc.relations || {})) {
+        if (Array.isArray(rel?.revisions) && rel.revisions.some(r => r && r.floor === floorIndex && r.source === 'story')) {
+            return true;
+        }
+    }
+    // Signal 3: story profile change on this NPC at this floor
+    if (Array.isArray(prof?.revisions) && prof.revisions.some(r => r && r.floor === floorIndex && r.source === 'story')) {
+        return true;
+    }
+    // Signal 4: periodic checkpoint (>= 6 floors & >= 2 new facts since last eval)
+    return floorIndex >= 6 && (floorIndex - lastEval) >= 6 && factsSinceEval >= 2;
+}
+
+async function extractStageFieldsWithOptionalLlm(ctx, npcName, stageEntry, currentProfileText, encounterText, {
+    floorIndex = null,
+    useLlm = true,
+    signal = null
+} = {}) {
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const loreCharName = loreCharNameFor(ctx);
+    const parsedLocal = extractStageLocalFields(npcName, stageEntry.rawText || '', { userName: loreUserName, charName: loreCharName });
+    const localFields = { ...parsedLocal, ...(stageEntry.fields || {}) };
+    const localRelations = Array.isArray(stageEntry.relations) ? stageEntry.relations.map(r => ({ ...r })) : [];
+    const s = getSettings();
+    const { kind, config } = analysisProvider(s);
+    const canUseSubApi = useLlm && config.mode !== 'tavern' && !inheritPaused(s);
+    const rawText = String(stageEntry.rawText || '').trim();
+    const needsProseLlm = canUseSubApi && rawText.length >= 12 &&
+        (Object.keys(localFields).length === 0 || rawText.length > Object.values(localFields).join('').length * 1.8);
+    let extracted = null;
+    if (needsProseLlm) {
+        const call = createLinkedAbort(signal);
+        try {
+            const msgs = buildLoreStageExtractMessages(npcName, stageEntry.label, rawText, currentProfileText, encounterText);
+            const sys = buildBackfillSystemPrompt(msgs[0].content, {
+                mode: config.mode,
+                customSystemPrefix: config.customSystemPrefix || ''
+            });
+            extracted = await traceApiCall('世界书阶段提取', ctx, async diagnostics => {
+                const raw = await boundedTurnWait(generateSummary(config, {
+                    ...STRUCTURED_EXTRACTION_OPTIONS, singleResult: true,
+                    kind, systemPrompt: sys, requireComplete: true,
+                    prompt: msgs[1].content, diagnostics,
+                    responseLength: 1024, timeoutMs: 45000, signal: call.signal
+                }, ctx), 45000, signal, call.abort);
+                diagnostics.responseChars = raw?.length;
+                diagnostics.decoding = true;
+                const parsed = parseLoreStageExtractResponse(raw, npcName, { userName: loreUserName, charName: loreCharName });
+                if (!parsed) throw Object.assign(Error('阶段设定提取格式不完整'), { code: 'INVALID_JSON' });
+                return parsed;
+            }, floorIndex);
+        } catch (err) {
+            if (signal?.aborted) return null;
+            log('副 API 提取世界书阶段设定失败，回退本地规则提取:', stageEntry.label, err?.message || err);
+        } finally {
+            call.cleanup();
+        }
+    }
+    const mergedFields = {};
+    for (const key of LORE_PROFILE_FIELDS) {
+        const v = (extracted && extracted[key]) || localFields[key] || '';
+        if (v) mergedFields[key] = v;
+    }
+    const mergedRelations = extracted?.relations?.length ? extracted.relations : localRelations;
+    return { fields: mergedFields, relations: mergedRelations };
+}
+
+async function maybeEvaluateMilestoneLoreStages(chatId, npcId, stageCatalog, {
+    floorIndex, encounterText = '', expectedRoute, sourceRef = null, profileFilter = null, lockedProse = null, signal = null
+}) {
+    const npc = graph.npcs.get(npcId);
+    const prof = npc?.profile;
+    if (!npc || !prof || !Array.isArray(prof.loreStages) || !prof.loreStages.length) return { unlocked: false };
+    const locked = prof.loreStages.filter(st => {
+        if (!st || st.unlocked || st.isInitial || st.order <= 1) return false;
+        const cat = stageCatalog.find(c => c.id === st.id);
+        return cat && !cat.literalAutoEligible;
+    });
+    if (!locked.length) return { unlocked: false };
+    const s = getSettings();
+    const { kind, config } = analysisProvider(s);
+    if (config.mode === 'tavern' || inheritPaused(s) || expectedRoute !== analysisRoute(s)) return { unlocked: false };
+    const ctx = getContext();
+    if (!ctx || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return { unlocked: false };
+
+    const edges = graph.knowledgeEdges.get(npcId) || new Map();
+    const visibleFacts = [];
+    for (const [fid, edge] of edges) {
+        if (!edge || edge.forgotten) continue;
+        const f = graph.facts.get(fid);
+        if (!f || graph.isFactSourceDeleted?.(f) || f.messageId > floorIndex) continue;
+        visibleFacts.push({ floor: f.messageId, isCore: Boolean(f.isCore), text: edge.distortedContent || f.content || '' });
+    }
+    visibleFacts.sort((a, b) => (Number(b.isCore) - Number(a.isCore)) || (b.floor - a.floor));
+    const factSummary = visibleFacts.slice(0, 14).map(f => `#${f.floor}${f.isCore ? '[核心]' : ''} ${f.text}`).join('\n');
+    if (!factSummary) return { unlocked: false };
+
+    const rels = graph.getNpcRelationsAtFloor?.(npcId, floorIndex, false) || {};
+    const relSummary = Object.entries(rels)
+        .filter(([t, r]) => t && !t.startsWith('@user:') && r && (r.kind || r.stance || r.note))
+        .slice(0, 6)
+        .map(([t, r]) => `对${graph.npcs.get(t)?.name || t}：${[r.kind, r.stance, r.note].filter(Boolean).join(' / ')}`)
+        .join('\n');
+    const currentStage = prof.loreStages.find(st => st.id === prof.activeLoreStageId)
+        || prof.loreStages.findLast(st => st.unlocked);
+
+    let evalRes = null;
+    const call = createLinkedAbort(signal);
+    try {
+        const msgs = buildLoreStageEvalMessages(npc.name || npcId, currentStage?.label || '初始阶段', locked, factSummary, relSummary);
+        const sys = buildBackfillSystemPrompt(msgs[0].content, {
+            mode: config.mode,
+            customSystemPrefix: config.customSystemPrefix || ''
+        });
+        evalRes = await traceApiCall('世界书阶段判定', ctx, async diagnostics => {
+            const raw = await boundedTurnWait(generateSummary(config, {
+                ...STRUCTURED_EXTRACTION_OPTIONS, singleResult: true,
+                kind, systemPrompt: sys, requireComplete: true,
+                prompt: msgs[1].content, diagnostics,
+                responseLength: 512, timeoutMs: 40000, signal: call.signal
+            }, ctx), 40000, signal, call.abort);
+            diagnostics.responseChars = raw?.length;
+            diagnostics.decoding = true;
+            return parseLoreStageEvalResponse(raw, locked);
+        }, floorIndex);
+    } catch (err) {
+        if (signal?.aborted) return { unlocked: false };
+        log('世界书阶段判定失败，稍后重试:', npcId, err?.message || err);
+        return { unlocked: false };
+    } finally {
+        call.cleanup();
+    }
+
+    if (signal?.aborted || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) return { unlocked: false };
+    if (!evalRes?.unlockStageId) {
+        await enqueueGraphWrite(chatId, async () => {
+            if (!graph.npcs.has(npcId)) return;
+            graph.updateNpcProfile(npcId, {}, { recordRevision: false, source: 'lorebook', loreStageEvalFloor: floorIndex });
+            await persistCurrentGraph(chatId);
+        });
+        return { unlocked: false };
+    }
+
+    const targetMeta = prof.loreStages.find(st => st.id === evalRes.unlockStageId);
+    if (!targetMeta) return { unlocked: false };
+    const stagesToActivate = stageCatalog.filter(cat => {
+        const cur = prof.loreStages.find(st => st.id === cat.id);
+        return cat.order > 1 && cat.order <= targetMeta.order && (!cur || !cur.unlocked);
+    });
+    if (!stagesToActivate.length) return { unlocked: false };
+
+    const curProfileText = graph.formatNpcProfileText(npcId).publicText || '';
+    const extractedList = [];
+    for (const cat of stagesToActivate) {
+        const ext = await extractStageFieldsWithOptionalLlm(ctx, npc.name || npcId, cat, curProfileText, encounterText, {
+            floorIndex, useLlm: true, signal
+        });
+        if (signal?.aborted) return { unlocked: false };
+        extractedList.push({ cat, fields: ext?.fields || {}, relations: ext?.relations || [] });
+    }
+
+    let unlockedCount = 0;
+    await enqueueGraphWrite(chatId, async () => {
+        if (signal?.aborted || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId || !graph.npcs.has(npcId)) return;
+        const liveCtx = getContext();
+        if (sourceRef && Number.isInteger(floorIndex)) {
+            const rec = reconcileLiveTurnSource(liveCtx, sourceRef, { allowArchived: true, filter: profileFilter, expectedProse: lockedProse });
+            if (!rec.ok) return;
+        }
+        const liveProf = graph.npcs.get(npcId)?.profile;
+        if (!liveProf?.loreStages?.length) return;
+        let stagesState = liveProf.loreStages.map(st => ({ ...st, ...(st.fields ? { fields: { ...st.fields } } : {}) }));
+        for (const { cat, fields, relations } of extractedList) {
+            if (Object.keys(fields).length) {
+                graph.updateNpcProfile(npcId, fields, {
+                    floor: floorIndex,
+                    source: 'lorebook',
+                    recordRevision: true,
+                    stageId: cat.id,
+                    stageLabel: cat.label,
+                    stageOrder: cat.order
+                });
+            }
+            if (relations.length) applyLoreRelationsToNpc(graph, npcId, relations, { floor: floorIndex });
+            stagesState = stagesState.map(st => st.id === cat.id ? {
+                ...st,
+                unlocked: true,
+                unlockedFloor: floorIndex,
+                unlockedBy: 'milestone',
+                reason: evalRes.reason || `剧情推进至 #${floorIndex} 楼`,
+                ...(Object.keys(fields).length ? { fields: { ...fields } } : {})
+            } : st);
+            unlockedCount++;
+        }
+        graph.updateNpcProfile(npcId, {}, {
+            recordRevision: false,
+            source: 'lorebook',
+            loreStages: stagesState,
+            activeLoreStageId: targetMeta.id,
+            loreStageEvalFloor: floorIndex
+        });
+        await persistCurrentGraph(chatId);
+        recordMemoryOp(chatId, {
+            opType: 'npc_profile',
+            floor: floorIndex,
+            title: `世界书阶段解锁 · ${npcId}（${targetMeta.label}）`,
+            summary: `${evalRes.reason ? `依据「${evalRes.reason}」，` : ''}已解锁并融合「${npcId}」的 ${targetMeta.label} 阶段设定`
+        });
+        uiHooks.updateStatus();
+    });
+    return { unlocked: unlockedCount > 0, stageId: targetMeta.id, label: targetMeta.label };
+}
+
+export async function setNpcLoreStage(chatId, npcId, targetStageId, { signal = null } = {}) {
+    if (!chatId || !npcId || !targetStageId || storeState.activeGraphChatId !== chatId || currentChatId() !== chatId) {
+        return { ok: false, error: '当前聊天未就绪' };
+    }
+    const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
+    const npc = graph.npcs.get(resolved);
+    const prof = npc?.profile;
+    if (!npc || !prof || !Array.isArray(prof.loreStages) || !prof.loreStages.length) {
+        return { ok: false, error: '该角色暂无分阶段世界书设定' };
+    }
+    const target = prof.loreStages.find(st => st.id === targetStageId);
+    if (!target) return { ok: false, error: '未找到指定阶段' };
+    const currentActive = prof.loreStages.find(st => st.id === prof.activeLoreStageId && st.unlocked)
+        || prof.loreStages.findLast(st => st.unlocked)
+        || prof.loreStages[0];
+    const currentOrder = currentActive?.order || 1;
+    const ctx = getContext();
+    const floorIndex = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat.length - 1 : 0;
+
+    if (target.order < currentOrder || (target.order === currentOrder && target.unlocked && prof.loreStages.some(st => st.order > target.order && st.unlocked))) {
+        return enqueueGraphWrite(chatId, async () => {
+            if (currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !graph.npcs.has(resolved)) {
+                return { ok: false, error: '聊天已切换' };
+            }
+            const res = graph.retractLoreStagesAbove(resolved, target.order);
+            if (res.changed) {
+                await persistCurrentGraph(chatId);
+                recordMemoryOp(chatId, {
+                    opType: 'npc_profile',
+                    floor: floorIndex,
+                    title: `切换世界书阶段 · ${resolved}`,
+                    summary: `已将「${resolved}」手动退回至「${target.label}」（撤回 ${res.retractedCount} 个后续阶段设定）`
+                });
+                uiHooks.updateStatus();
+            }
+            return { ok: true, action: 'retracted', direction: 'retract', label: target.label, stage: target, retractedCount: res.retractedCount };
+        });
+    }
+
+    if (target.unlocked && target.order === currentOrder) {
+        return { ok: true, action: 'noop', direction: 'noop', label: target.label, stage: target };
+    }
+
+    // Unlock target stage (and any intermediate locked stages up to target.order)
+    const entries = await loadSharedLoreEntries(ctx, { signal });
+    if (signal?.aborted || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId) {
+        return { ok: false, error: '操作已取消' };
+    }
+    const loreUserName = String(ctx?.name1 || '').trim();
+    const loreCharName = loreCharNameFor(ctx);
+    const match = matchLoreEntriesForNpc(entries, npc.name || resolved, npc.aliases || [], {
+        matchNames: true, userName: loreUserName, charName: loreCharName
+    });
+    const stageCatalog = Array.isArray(match.stageCatalog) ? match.stageCatalog : [];
+    const lockedToUnlock = prof.loreStages.filter(st => st.order > 1 && st.order <= target.order && !st.unlocked);
+    const curProfileText = graph.formatNpcProfileText(resolved).publicText || '';
+    const extractedList = [];
+    for (const st of lockedToUnlock) {
+        const cat = stageCatalog.find(c => c.id === st.id)
+            || stageCatalog.find(c => c.order === st.order && c.label === st.label)
+            || { ...st, rawText: '', fields: {}, relations: [] };
+        const ext = await extractStageFieldsWithOptionalLlm(ctx, npc.name || resolved, cat, curProfileText, '', {
+            floorIndex, useLlm: true, signal
+        });
+        if (signal?.aborted) return { ok: false, error: '操作已取消' };
+        extractedList.push({ st, cat, fields: ext?.fields || {}, relations: ext?.relations || [] });
+    }
+
+    return enqueueGraphWrite(chatId, async () => {
+        if (signal?.aborted || currentChatId() !== chatId || storeState.activeGraphChatId !== chatId || !graph.npcs.has(resolved)) {
+            return { ok: false, error: '聊天已切换' };
+        }
+        const liveProf = graph.npcs.get(resolved)?.profile;
+        if (!liveProf?.loreStages?.length) return { ok: false, error: '阶段信息已变更' };
+        let stagesState = liveProf.loreStages.map(st => ({ ...st, ...(st.fields ? { fields: { ...st.fields } } : {}) }));
+        let appliedFieldsCount = 0;
+        for (const { st, fields, relations } of extractedList) {
+            if (Object.keys(fields).length) {
+                graph.updateNpcProfile(resolved, fields, {
+                    floor: floorIndex,
+                    source: 'lorebook',
+                    recordRevision: true,
+                    stageId: st.id,
+                    stageLabel: st.label,
+                    stageOrder: st.order
+                });
+                appliedFieldsCount += Object.keys(fields).length;
+            }
+            if (relations.length) applyLoreRelationsToNpc(graph, resolved, relations, { floor: floorIndex });
+            stagesState = stagesState.map(item => item.id === st.id ? {
+                ...item,
+                unlocked: true,
+                unlockedFloor: floorIndex,
+                unlockedBy: 'manual',
+                reason: '手动切换阶段',
+                ...(Object.keys(fields).length ? { fields: { ...fields } } : {})
+            } : item);
+        }
+        graph.updateNpcProfile(resolved, {}, {
+            recordRevision: false,
+            source: 'lorebook',
+            loreStages: stagesState,
+            activeLoreStageId: target.id
+        });
+        await persistCurrentGraph(chatId);
+        recordMemoryOp(chatId, {
+            opType: 'npc_profile',
+            floor: floorIndex,
+            title: `解锁世界书阶段 · ${resolved}（${target.label}）`,
+            summary: `已手动切换「${resolved}」至「${target.label}」${appliedFieldsCount ? `，同步 ${appliedFieldsCount} 项阶段设定` : ''}`
+        });
+        uiHooks.updateStatus();
+        return { ok: true, action: 'unlocked', direction: 'advance', label: target.label, stage: target, appliedFieldsCount };
+    });
 }
 
 function queueProfileBacklogEntry(key, entry) {
@@ -907,13 +1483,14 @@ export function recheckRecentProfiles() {
     const ctx=getContext();
     if (!getSettings().enabled || !getSettings().autoSeedProfileFromLore || !ctx?.chatId ||
         storeState.activeGraphChatId!==ctx.chatId || awaitingOpeningReply(ctx.chat)) return;
+    clearLoreSeedCache(ctx.chatId);
     const seen=new Set();
     const filter = currentStoryFilter();
     for (let i=ctx.chat.length-1;i>=Math.max(0,ctx.chat.length-16);i--) {
         const event=realtimeEventAt(graph,i);
         const source=silentSource(ctx,i);
         if (!matchesTurn(event,source)) continue;
-        const ids=collectUnseededParticipants(event.participants).filter(id=>!seen.has(id));
+        const ids=collectUnseededParticipants([...(event.participants || []), ...(event.trackedNpcs || [])]).filter(id=>!seen.has(id));
         if (!ids.length) continue;
         for (const id of ids) seen.add(id);
         const expectedProse = turnEvidence(rowData(ctx.chat[i]).text, i, filter).prose;
@@ -973,7 +1550,7 @@ export async function runTurnProfiles(chatId, npcIds, floorIndex, {route=analysi
                 });
                 if (res?.stamp) liveStamp = res.stamp;
                 if (res?.source) liveSource = res.source;
-                if (res?.updated) updatedNpcs++;
+                if (res?.changed) updatedNpcs++;
             } catch (err) { log('角色世界书建档异常:', nid, err?.message || err); }
         }
         if (updatedNpcs > 0) {

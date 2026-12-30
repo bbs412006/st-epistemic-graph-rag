@@ -141,10 +141,14 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             tracked.add(resolved);
         }
     }
-    const priorNpcs = options.onNewNpcs ? new Set(graph.npcs.keys()) : null;
+    const priorNpcs = (options.onNewNpcs || options.onSeedNpcs) ? new Set(graph.npcs.keys()) : null;
+    const floorTouchedNpcs = new Set();
     if (tracked) {
         eventRecord.trackedNpcs = [...tracked];
-        for (const id of tracked) graph.ensureNpc(id);
+        for (const id of tracked) {
+            const ensured = graph.ensureNpc(id, id, [], { origin: 'auto' });
+            if (ensured) floorTouchedNpcs.add(ensured);
+        }
     }
     for (const [i,scene] of (scenes.length ? scenes : [eventRecord]).entries()) {
         const notes = identityNotes(sourceAt(i),scene.participants);
@@ -156,7 +160,10 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
             graph.messagePresence.set(eventRecord.messageId, new Set(eventRecord.participants));
         }
         for (const p of expandedParticipants) {
-            if (canTrack(p) && (!explicitTracking || tracked.has(p) || graph.npcs.has(p))) graph.ensureNpc(p);
+            if (canTrack(p) && (!explicitTracking || tracked.has(p) || graph.npcs.has(p))) {
+                const ensured = graph.ensureNpc(p, p, [], { origin: 'auto' });
+                if (ensured) floorTouchedNpcs.add(ensured);
+            }
         }
     }
 
@@ -317,15 +324,28 @@ export async function ingestEvent(graph, { event, facts = [], epistemicGrants = 
         }
         return true;
     });
-    if (options.onNewNpcs && priorNpcs) {
+    if ((options.onNewNpcs || options.onSeedNpcs) && priorNpcs) {
         if (!explicitTracking) {
             for (const g of grants) {
                 const resolved = typeof g?.npcId === 'string' ? graph.resolveNpcId(g.npcId, { contextNpcs: expandedParticipants }) : '';
-                if (resolved && canTrack(resolved) && !graph.findExcludedNpc(resolved)) graph.ensureNpc(resolved);
+                if (resolved && canTrack(resolved) && !graph.findExcludedNpc(resolved)) {
+                    const ensured = graph.ensureNpc(resolved, resolved, [], { origin: 'auto' });
+                    if (ensured) floorTouchedNpcs.add(ensured);
+                }
+            }
+        } else {
+            for (const g of grants) {
+                const resolved = typeof g?.npcId === 'string' ? graph.resolveNpcId(g.npcId, { contextNpcs: expandedParticipants }) : '';
+                if (resolved && graph.npcs.has(resolved)) floorTouchedNpcs.add(resolved);
             }
         }
         const createdIds = [...graph.npcs.keys()].filter(id => !priorNpcs.has(id));
-        if (createdIds.length) options.onNewNpcs(createdIds, eventRecord);
+        if (options.onSeedNpcs) {
+            const seedIds = [...new Set([...createdIds, ...floorTouchedNpcs])];
+            if (seedIds.length) options.onSeedNpcs(seedIds, eventRecord);
+        } else if (createdIds.length && options.onNewNpcs) {
+            options.onNewNpcs(createdIds, eventRecord);
+        }
     }
     if (scenes.length) {
         for (const [index, scene] of scenes.entries()) {

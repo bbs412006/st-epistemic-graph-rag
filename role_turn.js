@@ -173,14 +173,14 @@ export function bindRelationTurnFacts(targetGraph, normalizedFacts, floor, origi
 }
 
 export function applyTurnRoles(targetGraph,messageId,{
-    payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,onNewNpc=null,audit=null
+    payload,normalizedFacts,sourceText,turnEvidence,player,rawChat,deltaContext,isFilteredCardTitle=()=>false,parts,idMap,eventId,onNewNpc=null,onSeedNpc=null,audit=null
 }) {
     const protagonistId=targetGraph.personaIdAtFloor?.(messageId);
     const protagonist=protagonistId ? targetGraph.npcs?.get(protagonistId) : null;
     const asPersona=name=>targetGraph.resolvePersonaId?.(name,messageId);
     const profileProse=sourceText ? turnEvidence(sourceText,messageId).prose : '';
     const acceptedProfiles=targetGraph.applyStoryProfiles({
-        floor:messageId,prose:profileProse,roster:deltaContext,patches:payload.profilePatches,skip:isFilteredCardTitle,onNewNpc
+        floor:messageId,prose:profileProse,roster:deltaContext,patches:payload.profilePatches,skip:isFilteredCardTitle,onNewNpc,onSeedNpc
     });
     let profileUpdatedCount=acceptedProfiles.length;
     if (normalizedFacts.length && targetGraph.projectProfileChanges && sourceText) {

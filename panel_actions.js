@@ -43,7 +43,7 @@ import { abortCoexistBackdropJobs, enqueueCoexistBackdropSync, runCoexistBackdro
 import { startNpcRepair } from './npc_repair_task.js';
 import { currentRelations, inspectRelationPair, listNpcThreads, relationView } from './persona_link.js';
 import { beginManualJob, finishManualJob, manualTask, resetTurnQueue, rubyBusy } from './turn_lifecycle.js';
-import { applyLoreSeedToNpc, consolidateChapters, prepareTurnLoreSeeds, syncNpcProfileFromLore } from './profile_tasks.js';
+import { applyLoreSeedToNpc, consolidateChapters, prepareTurnLoreSeeds, setNpcLoreStage, syncNpcProfileFromLore } from './profile_tasks.js';
 import { floorIdentity } from './branch_sync.js';
 import { bindLegacyVectors, reindexVectors } from './vector_tasks.js';
 import { LongTermEpistemicGraph } from './long_term_graph_rag.js';
@@ -1523,6 +1523,16 @@ export const wandActions = {
         const floorIndex = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat.length - 1 : 0;
         return manualTask('profiles',npcId,floorIndex,signal=>
             syncNpcProfileFromLore(chatId,npcId,{floorIndex,force:true,signal}));
+    },
+    async setNpcLoreStage(npcId, stageId) {
+        const chatId = currentChatId();
+        if (!npcId || !stageId || !chatId || chatId !== storeState.activeGraphChatId || archiveState.backfillJob) {
+            throw Error('请先打开聊天并结束正在运行的记忆任务');
+        }
+        const ctx = getContext();
+        const floorIndex = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat.length - 1 : 0;
+        return manualTask('profiles', npcId, floorIndex, signal =>
+            setNpcLoreStage(chatId, npcId, stageId, { signal }));
     },
     async updateFact(factId, patch = {}) {
         const chatId = currentChatId();

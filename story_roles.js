@@ -363,7 +363,7 @@ function profileStatements(prose, names) {
 // Read only the current source. Never put a whole story sentence into a
 // public profile slot, or turn a profile into evidence for a grant.
 export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],originEvent=null,
-    onlyEmpty=false,initialProfiles=null,skip=()=>false,excludeSpans=null,rejectedFactIds=null,onNewNpc=null}) {
+    onlyEmpty=false,initialProfiles=null,skip=()=>false,excludeSpans=null,rejectedFactIds=null,onNewNpc=null,onSeedNpc=null}) {
     if (!prose || !Number.isInteger(floor)) return [];
     const proposals=profileRows(patches);
     const names=new Map();
@@ -477,9 +477,11 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
             proofs[key]={quote,...(fact?.content.includes(value) && {factId:fact.id})};
         }
         if (!Object.keys(fields).length) continue;
-        if (onNewNpc && !graph.npcs.has(id)) {
-            const ensured = graph.ensureNpc(id);
-            if (ensured) onNewNpc(ensured);
+        if (!graph.npcs.has(id)) {
+            const ensured = graph.ensureNpc(id, id, [], { origin: 'auto' });
+            if (ensured && (onSeedNpc || onNewNpc)) (onSeedNpc || onNewNpc)(ensured);
+        } else if (onSeedNpc) {
+            onSeedNpc(id);
         }
         const out=graph.updateNpcProfile(id,fields,{floor,source:'story',originEvent,proofs,allowAbilities:false});
         if (out?.changed) results.push({npc:id,...fields});

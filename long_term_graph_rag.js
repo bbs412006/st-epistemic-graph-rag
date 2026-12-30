@@ -335,10 +335,11 @@ export class LongTermEpistemicGraph {
 
     // Role registration, alias ownership, merges and exclusions.
     registerNpc(...args) { return identityRegistry.registerNpc(this, ...args); }
+    pruneOrphanAutoNpcs(candidateIds) { return identityRegistry.pruneOrphanAutoNpcs(this, candidateIds); }
 
 
-    ensureNpc(npcId, name = npcId, aliases = []) {
-        return this.registerNpc(npcId, name, aliases);
+    ensureNpc(npcId, name = npcId, aliases = [], options = null) {
+        return this.registerNpc(npcId, name, aliases, options);
     }
 
     setAbilities(npcId, values) {
@@ -360,6 +361,8 @@ export class LongTermEpistemicGraph {
     getNpcProfileAtFloor(...args) { return roleProfiles.getNpcProfileAtFloor(this, ...args); }
     formatNpcProfileText(...args) { return roleProfiles.formatNpcProfileText(this, ...args); }
     updateNpcProfile(...args) { return roleProfiles.updateNpcProfile(this, ...args); }
+    syncNpcLoreStages(...args) { return roleProfiles.syncNpcLoreStages(this, ...args); }
+    retractLoreStagesAbove(...args) { return roleProfiles.retractLoreStagesAbove(this, ...args); }
     retractProfileSources(events) { return roleProfiles.retractProfileSources(this,events); }
     repairStoryRoles(read, floor, removedClaim, onRepair) { return repairStoryRoles(this,read,floor,removedClaim,onRepair); }
     applyStoryProfiles(options) { return applyStoryProfiles(this,options); }

@@ -3,7 +3,7 @@ import { reviseSelectedTurn } from './branch_revision.js';
 import { createWriteAudit, auditWrite, grantDecisionLogger } from './write_audit.js';
 import { extractQueryFloorText } from './story_filter.js';
 import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
-import { buildState, floorState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
+import { buildState, floorState, panelState, profileHooks, promptState, storeState, uiHooks } from './runtime_state.js';
 import { GRAPH_OPEN_RE, computeDeletedFloorIndices, detectTransAmPresence, dispatchBridgeEvent } from './transam_bridge.js';
 import { activeCardTitleForFilter, bindCurrentPersona, canReadRealtimeReply, inlineSignature, pendingSilentTurn, realtimeGuard, silentFailureMatches, silentSource, turnEvidence } from './turn_source.js';
 import { forgetPendingTurn, loadFailures, reconcileSilentJobs, recordSilentFailure, rejectInline, remapRealtimeSources, retryLabels, stageSilentRecovery } from './task_recovery.js';
@@ -157,6 +157,7 @@ export function reconcileFloors(ctx, reported = false, arg, restoredPlan = null)
     const newStamps = floorState.lastChatFloorStamps;
     // Claim the transition before queueing. A DOM refresh and the native
     // event can describe the very same deletion. Apply the shift only once.
+    const rebuiltTargets = [];
     const task = enqueueGraphWrite(chatId, async () => {
         const factsBefore = graph.facts.size;
         let rebuiltFloors = 0;
@@ -182,12 +183,20 @@ export function reconcileFloors(ctx, reported = false, arg, restoredPlan = null)
                 const rawText = rowData(msg).text;
                 if (typeof rawText === 'string' && GRAPH_OPEN_RE.test(rawText)) {
                     const stamp = floorStamp(msg);
+                    const report = {};
                     const applied = await parseAndApplyGraphMarkup(rawText, i, graph, {
                         stamp, canCommit: realtimeGuard(chatId, i, stamp, msg.swipe_id ?? 0),
                         rawChat: ctx.chat,
-                        cardTitle
+                        cardTitle,
+                        report
                     });
-                    if (applied) rebuiltFloors++;
+                    if (applied) {
+                        rebuiltFloors++;
+                        const touched = [...(report.participants || []), ...(report.trackedNpcs || []), ...(report.createdNpcs || [])];
+                        if (touched.length) {
+                            rebuiltTargets.push({ floor: i, ids: touched, stamp, source: silentSource(ctx, i, true) });
+                        }
+                    }
                 }
             }
         }
@@ -222,6 +231,20 @@ export function reconcileFloors(ctx, reported = false, arg, restoredPlan = null)
     task.then(ok => {
         if (!ok) return;
         for (const job of pending.values()) enqueueSilentTurnExtraction(chatId, job.floor, job.stamp, job);
+        if (rebuiltTargets.length && getSettings().enabled && getSettings().autoSeedProfileFromLore !== false &&
+            profileHooks.enqueueNpcLoreProfileSync) {
+            for (const target of rebuiltTargets) {
+                const ids = (profileHooks.collectUnseededParticipants?.(target.ids, graph) || []).filter(id => {
+                    const need = profileHooks.evaluateLoreSeedNeed?.(graph, id, { allowLlm: true, canUseSubApi: true });
+                    return !need || need.needsSeed || need.needsStageCheck;
+                });
+                if (ids.length) {
+                    profileHooks.enqueueNpcLoreProfileSync(chatId, ids, target.floor, {
+                        expectedStamp: target.stamp, source: target.source
+                    });
+                }
+            }
+        }
     }, () => {});
     const release = () => { if (floorState.floorWrite === task) floorState.floorWrite = null; };
     task.then(release, release);

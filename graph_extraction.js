@@ -438,10 +438,13 @@ async function _gePreloadTurnLore({ chatId, messageIndex, parsed, rawAssistant, 
     if (!candidates.length) return { preloadedLore: null, aborted: false };
     const hasQueuedReply = messageIndex === 0 && [...buildState.silentExtractJobs.values()]
         .some(other => other !== job && other.chatId === chatId);
+    const priorEvent = realtimeEventAt(graph, messageIndex);
+    const pendingRollbackFloor = priorEvent && !priorEvent.partialDelta ? messageIndex : null;
     let preloadedLore = null;
     try {
         preloadedLore = await profileHooks.prepareTurnLoreSeeds(getContext(), chatId, candidates, {
             floorIndex: messageIndex,
+            pendingRollbackFloor,
             encounterText: assistantProse,
             shared: sharedLore,
             allowLlm: !hasQueuedReply,
@@ -501,21 +504,27 @@ async function _geCommitSilentExtractResult({
         const supplement = previous?.partialDelta && matchesTurn(previous, state.source);
         const apply = supplement ? parseAndApplyGraphMarkup : applyDeltaPayloadToGraph;
         const seededDone = new Set();
-        const activeProtag = graph.activePersonaId;
-        if (preloadedLore && activeProtag && graph.npcs.has(activeProtag) && !graph.npcs.get(activeProtag)?.profile?.loreSeeded) {
-            const r = profileHooks.applyLoreSeedToNpc?.(graph, activeProtag, preloadedLore, {
+        const appliedSeeds = new Set();
+        const applySeed = id => {
+            const resolved = graph.npcs.has(id) ? id : graph.resolveNpcId?.(id);
+            if (!resolved || appliedSeeds.has(resolved)) return;
+            const npc = graph.npcs.get(resolved);
+            if (!npc) return;
+            const need = profileHooks.evaluateLoreSeedNeed?.(graph, npc, { allowLlm: true, canUseSubApi: true });
+            if (need && !need.needsSeed) return;
+            appliedSeeds.add(resolved);
+            const r = profileHooks.applyLoreSeedToNpc?.(graph, resolved, preloadedLore, {
                 floor: messageIndex, recordRevision: true, chatId
             });
-            if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(activeProtag);
-        }
-        const onNewNpcs = preloadedLore ? (ids => {
-            for (const id of ids) {
-                const r = profileHooks.applyLoreSeedToNpc?.(graph, id, preloadedLore, {
-                    floor: messageIndex, recordRevision: true, chatId
-                });
-                if (r?.applied && !r.hasStages && !r.needsLlm && (!r.partial || r.llmAttempted)) seededDone.add(id);
+            if (r?.applied && !r.hasStages && !r.hasLockedStages && !r.needsLlm && (!r.partial || r.llmAttempted)) {
+                seededDone.add(resolved);
             }
-        }) : null;
+        };
+        const activeProtag = graph.activePersonaId;
+        if (preloadedLore && activeProtag && graph.npcs.has(activeProtag)) {
+            applySeed(activeProtag);
+        }
+        const onSeedNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
         const ok = patching ? await commitTurnRepair({
             source: state.source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
         }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
@@ -525,7 +534,7 @@ async function _geCommitSilentExtractResult({
             overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
             truncated: Boolean(parsed.incompleteExtraction), silent: true, source: state.source,
             cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active,
-            onNewNpcs
+            onSeedNpcs
         });
         if (!ok) return;
         let missing = [];
@@ -590,7 +599,7 @@ async function _geCommitSilentExtractResult({
             {...reportCounts(report),...apiFlowFields(job.lastInfo),ms:Math.round(nowMs()-job.start),calls:job.callCount},report.partial);
         report.diagnostics = turnDiagnostics(job,null,report);
         const refusedIds = new Set((report.refusedGrantObjects || []).map(g => graph.resolveNpcId(g?.npcId)).filter(Boolean));
-        const touched = [...(report.participants || []), ...(report.createdNpcs || [])];
+        const touched = [...(report.participants || []), ...(report.trackedNpcs || []), ...(report.createdNpcs || [])];
         appearingUnseeded.push(...profileHooks.collectUnseededParticipants(touched, graph)
             .filter(id => !seededDone.has(id) || refusedIds.has(id)));
         if (Array.isArray(report.refusedGrantObjects)) refusedGrantObjects.push(...report.refusedGrantObjects);

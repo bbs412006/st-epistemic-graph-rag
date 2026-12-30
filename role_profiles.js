@@ -3,10 +3,38 @@ import { isDisguise } from './character_identity.js';
 import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
 import {updateAliasSources, protectAlias} from './alias_sources.js';
-import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
+import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, normalizeLoreStages, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
 import { sheetEvidence, injuryPart, effectiveProfileProjection } from './character_sheet.js';
 import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
+
+function projectLoreStagesAtFloor(prof, maxFloor = Infinity) {
+    const raw = Array.isArray(prof?.loreStages) ? prof.loreStages : [];
+    if (!raw.length) return { loreStages: [], activeLoreStageId: '' };
+    const projected = raw.map(st => {
+        const lockedByFloor = st.unlocked && Number.isFinite(maxFloor) &&
+            Number.isInteger(st.unlockedFloor) && st.unlockedFloor > maxFloor;
+        if (lockedByFloor) {
+            return {
+                id: st.id,
+                order: st.order,
+                label: st.label,
+                ...(st.isInitial ? { isInitial: true } : {}),
+                ...(st.trigger ? { trigger: st.trigger } : {}),
+                ...(st.summaryHash ? { summaryHash: st.summaryHash } : {}),
+                unlocked: false
+            };
+        }
+        return {
+            ...st,
+            ...(st.fields ? { fields: { ...st.fields } } : {})
+        };
+    });
+    const activeHit = (!Number.isFinite(maxFloor) && prof.activeLoreStageId
+        ? projected.find(s => s.id === prof.activeLoreStageId && s.unlocked)
+        : null) || projected.findLast(s => s.unlocked) || null;
+    return { loreStages: projected, activeLoreStageId: activeHit?.id || '' };
+}
 
 function latestManualFloor(prof, key, maxFloor = Infinity) {
     if (!prof || prof.allowUpdates?.includes(key)) return null;
@@ -40,6 +68,7 @@ export function getNpcProfile(graph, npcId) {
     const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
     const npc = resolved ? graph.npcs.get(resolved) : null;
     const p = npc?.profile;
+    const { loreStages, activeLoreStageId } = projectLoreStagesAtFloor(p, Infinity);
     return {
         npcId: resolved || npcId || '',
         ...Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileText(p?.[key])])),
@@ -49,6 +78,8 @@ export function getNpcProfile(graph, npcId) {
         manualFields: manualBaselineFields(p, p?.revisions),
         manualFloors: manualFloorMap(p, Infinity),
         loreEntryHash: typeof p?.loreEntryHash === 'string' ? p.loreEntryHash : '',
+        loreStages,
+        activeLoreStageId,
         updatedAtMsg: Number.isInteger(p?.updatedAtMsg) ? p.updatedAtMsg : null,
         source: typeof p?.source === 'string' ? p.source : '',
         revisionCount: Array.isArray(p?.revisions) ? p.revisions.length : 0
@@ -76,7 +107,13 @@ export function getNpcProfileHistory(graph, npcId) {
             if (!hasOwn(rev.prev, key) && !hasOwn(rev.next, key)) continue;
             const value = resolveProfileRevisionNext(revisions, i, key, profile[key]);
             const previous = sanitizeProfileText(rev.prev?.[key]);
-            fields[key] = { floor: rev.floor, source: rev.source || '' };
+            fields[key] = {
+                floor: rev.floor,
+                source: rev.source || '',
+                ...(rev.stageId ? { stageId: rev.stageId } : {}),
+                ...(rev.stageLabel ? { stageLabel: rev.stageLabel } : {}),
+                ...(Number.isInteger(rev.stageOrder) ? { stageOrder: rev.stageOrder } : {})
+            };
             changes.push({ key, ...fields[key], previous, value, ...rev.proofs?.[key] });
         }
     }
@@ -91,14 +128,17 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
         return graph.getNpcProfile(resolved || npcId);
     }
     const revs = Array.isArray(prof.revisions) ? prof.revisions : [];
+    const { loreStages, activeLoreStageId } = projectLoreStagesAtFloor(prof, maxFloor);
     if (!revs.length || revs.every(r => r.floor <= maxFloor)) {
-        return graph.getNpcProfile(resolved);
+        return { ...graph.getNpcProfile(resolved), loreStages, activeLoreStageId };
     }
     const surviving = revs.filter(r => r.floor <= maxFloor);
     const { values } = computeProfileStateFromRevisions(prof, surviving, { rebase: false });
     return {
         ...graph.getNpcProfile(resolved),
         ...values,
+        loreStages,
+        activeLoreStageId,
         protectedFields: [],
         manualFields: manualBaselineFields(prof, surviving),
         manualFloors: manualFloorMap(prof, maxFloor),
@@ -160,6 +200,13 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         recordRevision = true,
         originEvent = null,
         onlyEmpty = false,
+        underlay = false,
+        stageId = '',
+        stageLabel = '',
+        stageOrder = null,
+        loreStages = null,
+        activeLoreStageId = null,
+        loreStageEvalFloor = null,
         addAliases = null,
         loreSeeded = null,
         loreStatus = null,
@@ -177,7 +224,12 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
 
     const prevChanged = {};
     const nextChanged = {};
+    const underlayFields = {};
     const preservedFields = [];
+    const cleanStageId = typeof stageId === 'string' ? stageId.trim().slice(0, 64) : '';
+    const cleanStageLabel = typeof stageLabel === 'string' ? stageLabel.replace(/\s+/g, ' ').trim().slice(0, 64) : '';
+    const cleanStageOrder = Number.isInteger(stageOrder) && stageOrder >= 1 ? stageOrder : null;
+    const isStageLore = source === 'lorebook' && Boolean(cleanStageId);
     // Compare with the value *at the source*, not with the newest value.
     // A late #6 observation must be replayed before a known #8 change.
     const late = recordRevision && Number.isInteger(floor) && prof.revisions.some(r=>r.floor>floor);
@@ -206,15 +258,27 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
             if (onlyEmpty && oldVal) continue;
             // Reaffirming an existing book value in the story supplies
             // independent evidence even if the displayed value is equal.
-            if (nextVal !== oldVal || (source==='manual' && options.projected?.includes(key)) || (source==='story' && originAtFloor==='lorebook' && nextVal)) {
+            if (nextVal !== oldVal || (source==='manual' && options.projected?.includes(key)) || (source==='story' && originAtFloor==='lorebook' && nextVal) || isStageLore) {
                 // Read provenance at write time, including edits made while
                 // the lorebook was loading. A deliberate clear is an edit.
                 if (source === 'lorebook') {
                     const last = prof.revisions.findLast(r => hasOwn(r.prev, key) || hasOwn(r.next, key));
                     const origin = last ? last.source : prof.baselineSources?.[key] || (oldVal && prof.source);
-                    if (origin !== 'lorebook' && (origin || oldVal || last) &&
+                    if (isStageLore) {
+                        if (origin === 'manual' && !prof.allowUpdates?.includes(key) &&
+                            (!Number.isInteger(floor) || (manualFloor ?? -Infinity) >= floor)) {
+                            preservedFields.push(key);
+                            continue;
+                        }
+                    } else if (origin !== 'lorebook' && (origin || oldVal || last) &&
                         !(origin==='manual' && prof.allowUpdates?.includes(key))) {
-                        preservedFields.push(key);
+                        const canUnderlay = underlay && !originEvent && origin === 'story' && nextVal &&
+                            !prof.revisions.some(r => r.source === 'lorebook' && !r.stageId && !r.originEvent && hasOwn(r.next, key));
+                        if (canUnderlay) {
+                            underlayFields[key] = nextVal;
+                        } else {
+                            preservedFields.push(key);
+                        }
                         continue;
                     }
                 }
@@ -276,6 +340,33 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
             changed = true;
         }
     }
+    if (Array.isArray(loreStages)) {
+        const nextStages = normalizeLoreStages(loreStages);
+        const prevSig = JSON.stringify(prof.loreStages || []);
+        const nextSig = JSON.stringify(nextStages);
+        if (prevSig !== nextSig) {
+            if (nextStages.length) prof.loreStages = nextStages;
+            else delete prof.loreStages;
+            changed = true;
+        }
+        const activeHit = (typeof activeLoreStageId === 'string' && activeLoreStageId
+            ? nextStages.find(s => s.id === activeLoreStageId && s.unlocked)
+            : null) || nextStages.findLast(s => s.unlocked) || null;
+        const nextActiveId = activeHit?.id || '';
+        if ((prof.activeLoreStageId || '') !== nextActiveId) {
+            if (nextActiveId) prof.activeLoreStageId = nextActiveId;
+            else delete prof.activeLoreStageId;
+            changed = true;
+        }
+    } else if (typeof activeLoreStageId === 'string' && activeLoreStageId !== (prof.activeLoreStageId || '')) {
+        if (activeLoreStageId) prof.activeLoreStageId = activeLoreStageId;
+        else delete prof.activeLoreStageId;
+        changed = true;
+    }
+    if (Number.isInteger(loreStageEvalFloor) && loreStageEvalFloor >= 0 && prof.loreStageEvalFloor !== loreStageEvalFloor) {
+        prof.loreStageEvalFloor = loreStageEvalFloor;
+        changed = true;
+    }
 
     const unlocked = Array.isArray(options.unlockFields)
         ? [...new Set(options.unlockFields.filter(k => PROFILE_FIELDS.includes(k)))]
@@ -321,6 +412,9 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         }
     }
 
+    const underlayKeys = Object.keys(underlayFields);
+    if (underlayKeys.length) changed = true;
+
     if (changed) {
         const dated = recordRevision && Number.isInteger(floor) && floor >= 0;
         const touched = Object.keys(prevChanged);
@@ -346,18 +440,54 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
             prof.updatedAtMsg = prof.revisions.at(-1)?.floor ?? null;
         }
         if (source && (source !== 'lorebook' || !prof.source)) prof.source = source;
+        let loreSeededStamped = false;
+        if (underlayKeys.length) {
+            // Insert L0 static lore baseline underneath existing story revisions so
+            // innate worldbook attributes coexist cleanly with later dynamic changes.
+            let insertIdx = prof.revisions.findIndex(r =>
+                r.source === 'story' && underlayKeys.some(k => hasOwn(r.prev, k) || hasOwn(r.next, k))
+            );
+            const underlayFloor = insertIdx >= 0
+                ? prof.revisions[insertIdx].floor
+                : (Number.isInteger(floor) && floor >= 0 ? floor : 0);
+            if (insertIdx < 0) {
+                insertIdx = prof.revisions.findIndex(r => r.floor >= underlayFloor);
+                if (insertIdx < 0) insertIdx = prof.revisions.length;
+            }
+            const existingBase = insertIdx > 0 ? prof.revisions[insertIdx - 1] : null;
+            if (existingBase && existingBase.source === 'lorebook' && !existingBase.stageId && !existingBase.originEvent && existingBase.floor === underlayFloor) {
+                for (const k of underlayKeys) {
+                    if (!hasOwn(existingBase.prev, k)) existingBase.prev[k] = '';
+                    (existingBase.next ??= {})[k] = underlayFields[k];
+                }
+                if (loreSeededApplied) { existingBase.loreSeeded = true; loreSeededStamped = true; }
+            } else {
+                prof.revisions.splice(insertIdx, 0, {
+                    floor: underlayFloor,
+                    prev: Object.fromEntries(underlayKeys.map(k => [k, ''])),
+                    next: { ...underlayFields },
+                    source: 'lorebook',
+                    ...(loreSeededApplied ? { loreSeeded: true } : {})
+                });
+                if (loreSeededApplied) loreSeededStamped = true;
+            }
+            const { values, rebased } = computeProfileStateFromRevisions(prof, prof.revisions, { rebase: true });
+            Object.assign(prof, values, { revisions: rebased });
+        }
         if (Number.isInteger(floor) && floor >= 0 && (source !== 'manual' || dated)) {
             prof.updatedAtMsg = Number.isInteger(prof.updatedAtMsg) ? Math.max(prof.updatedAtMsg, floor) : floor;
-            if (dated && (touched.length || loreSeededApplied || abilityOps.length)) {
-                // Do not coalesce across a manual edit or another source on the same floor.
+            const needSeedFlag = loreSeededApplied && !loreSeededStamped;
+            if (dated && (touched.length || needSeedFlag || abilityOps.length)) {
+                // Do not coalesce across a manual edit, a different source, or a different stage on the same floor.
                 const latest = prof.revisions.findLast(r => r.floor === floor);
-                const evidence = source === 'story' || (source==='lorebook' && originEvent) ? profileProofs(options.proofs,nextChanged) : {};
+                const evidence = source === 'story' || (source==='lorebook' && (originEvent || cleanStageId)) ? profileProofs(options.proofs,nextChanged) : {};
                 // A same-floor promotion after a job introduction is a separate
                 // dated change. Other fields may still share the same revision.
                 const separate = touched.some(key=>latest?.proofs?.[key] ||
                     (evidence.proofs?.[key] && hasOwn(latest?.next,key)));
                 const sameFloor = !separate && source !== 'manual' && latest?.source === source &&
-                    (latest.originEvent??null)===originEvent ? latest : null;
+                    (latest.originEvent??null)===originEvent &&
+                    (latest.stageId || '') === cleanStageId ? latest : null;
                 if (sameFloor) {
                     for (const [k, v] of Object.entries(prevChanged)) {
                         if (!hasOwn(sameFloor.prev, k)) sameFloor.prev[k] = v;
@@ -368,7 +498,7 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                     }
                     if (evidence.proofs) Object.assign(sameFloor.proofs ??= {},evidence.proofs);
                     if (abilityOps.length) (sameFloor.abilityOps ??= []).push(...abilityOps);
-                    if (loreSeededApplied) sameFloor.loreSeeded = true;
+                    if (needSeedFlag) sameFloor.loreSeeded = true;
                 } else {
                     prof.revisions.push({
                         floor,
@@ -377,8 +507,11 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
                         ...evidence,
                         source,
                         ...(originEvent && {originEvent}),
+                        ...(cleanStageId && {stageId: cleanStageId}),
+                        ...(cleanStageLabel && {stageLabel: cleanStageLabel}),
+                        ...(cleanStageOrder !== null && {stageOrder: cleanStageOrder}),
                         ...(abilityOps.length && {abilityOps}),
-                        ...(loreSeededApplied ? { loreSeeded: true } : {})
+                        ...(needSeedFlag ? { loreSeeded: true } : {})
                     });
                     prof.revisions.sort((a, b) => a.floor - b.floor);
                 }
@@ -481,6 +614,140 @@ export function projectProfileChanges(graph, facts, floor, prose, explicit = [],
     return count;
 }
 
+function recomputeActiveLoreStageId(prof) {
+    if (!prof || !Array.isArray(prof.loreStages) || !prof.loreStages.length) {
+        if (prof) delete prof.activeLoreStageId;
+        return '';
+    }
+    const active = prof.loreStages.findLast(s => s && s.unlocked) || null;
+    if (active) prof.activeLoreStageId = active.id;
+    else delete prof.activeLoreStageId;
+    return active?.id || '';
+}
+
+function lockStageEntry(st) {
+    return {
+        id: st.id,
+        order: st.order,
+        label: st.label,
+        ...(st.isInitial ? { isInitial: true } : {}),
+        ...(st.trigger ? { trigger: st.trigger } : {}),
+        ...(st.summaryHash ? { summaryHash: st.summaryHash } : {}),
+        unlocked: false
+    };
+}
+
+export function syncNpcLoreStages(graph, npcId, catalog = []) {
+    const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
+    const npc = resolved ? graph.npcs.get(resolved) : null;
+    if (!npc) return { changed: false, loreStages: [] };
+    if (!npc.profile || typeof npc.profile !== 'object') npc.profile = emptyNpcProfile();
+    const prof = npc.profile;
+    const prevStages = Array.isArray(prof.loreStages) ? prof.loreStages : [];
+    const incoming = Array.isArray(catalog) ? catalog : [];
+    if (!incoming.length) {
+        if (!prevStages.length) return { changed: false, loreStages: [] };
+        delete prof.loreStages;
+        delete prof.activeLoreStageId;
+        graph.graphVersion++;
+        return { changed: true, loreStages: [] };
+    }
+    const nextStages = incoming.map(item => {
+        const prev = prevStages.find(p => p.id === item.id)
+            || prevStages.find(p => p.order === item.order && p.label === item.label)
+            || (item.order === 1 ? prevStages.find(p => p.order === 1) : null);
+        const isInit = Boolean(item.isInitial || item.order === 1);
+        const unlocked = prev ? Boolean(prev.unlocked) : isInit;
+        return {
+            id: item.id,
+            order: item.order,
+            label: item.label,
+            ...(isInit ? { isInitial: true } : {}),
+            ...(item.trigger ? { trigger: item.trigger } : {}),
+            ...(item.summaryHash ? { summaryHash: item.summaryHash } : {}),
+            unlocked,
+            ...(unlocked && Number.isInteger(prev?.unlockedFloor) ? { unlockedFloor: prev.unlockedFloor } : {}),
+            ...(unlocked ? { unlockedBy: prev?.unlockedBy || (isInit ? 'initial' : 'worldbook') } : {}),
+            ...(unlocked && prev?.reason ? { reason: prev.reason } : {}),
+            ...(unlocked && prev?.originEvent ? { originEvent: prev.originEvent } : {}),
+            ...(unlocked && prev?.fields ? { fields: { ...prev.fields } } : {})
+        };
+    });
+    const normalized = normalizeLoreStages(nextStages);
+    const prevSig = JSON.stringify(prevStages);
+    const nextSig = JSON.stringify(normalized);
+    if (prevSig === nextSig) return { changed: false, loreStages: normalized };
+    if (normalized.length) prof.loreStages = normalized;
+    else delete prof.loreStages;
+    recomputeActiveLoreStageId(prof);
+    graph.graphVersion++;
+    return { changed: true, loreStages: normalized };
+}
+
+export function retractLoreStagesAbove(graph, npcId, maxOrder = 1) {
+    const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
+    const npc = resolved ? graph.npcs.get(resolved) : null;
+    const prof = npc?.profile;
+    if (!prof) return { changed: false, retractedCount: 0 };
+    const targetOrder = Number.isInteger(maxOrder) && maxOrder >= 1 ? maxOrder : 1;
+    let changed = false;
+    let retractedCount = 0;
+    const stagesToLock = new Set();
+    if (Array.isArray(prof.loreStages) && prof.loreStages.length) {
+        prof.loreStages = prof.loreStages.map(st => {
+            if (st.order > targetOrder) {
+                stagesToLock.add(st.id);
+                if (st.unlocked) {
+                    changed = true;
+                    retractedCount++;
+                }
+                return lockStageEntry(st);
+            }
+            return st;
+        });
+    }
+    const matchesRev = r => r?.source === 'lorebook' && (
+        (Number.isInteger(r.stageOrder) && r.stageOrder > targetOrder) ||
+        (r.stageId && stagesToLock.has(r.stageId))
+    );
+    if (Array.isArray(prof.revisions) && prof.revisions.some(matchesRev)) {
+        const keep = prof.revisions.filter(r => !matchesRev(r));
+        const { values, rebased } = computeProfileStateFromRevisions(prof, keep, { rebase: true });
+        Object.assign(prof, values, {
+            revisions: rebased,
+            updatedAtMsg: rebased.at(-1)?.floor ?? null,
+            source: rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || ''
+        });
+        refreshSkills(npc);
+        changed = true;
+    }
+    if (changed) {
+        recomputeActiveLoreStageId(prof);
+        graph.graphVersion++;
+    }
+    return { changed, retractedCount };
+}
+
+function rollbackStagesByCondition(prof, removedRevs, survivingRevs, matchesFloor) {
+    if (!prof || !Array.isArray(prof.loreStages) || !prof.loreStages.length) return;
+    const removedStageIds = new Set(removedRevs.map(r => r?.stageId).filter(Boolean));
+    const removedEvents = new Set(removedRevs.map(r => r?.originEvent).filter(Boolean));
+    const survivingStageIds = new Set(survivingRevs.map(r => r?.stageId).filter(Boolean));
+    let dirty = false;
+    prof.loreStages = prof.loreStages.map(st => {
+        if (!st?.unlocked || st.isInitial || st.order <= 1) return st;
+        const hitFloor = Number.isInteger(st.unlockedFloor) && matchesFloor(st.unlockedFloor);
+        const hitStage = removedStageIds.has(st.id) && !survivingStageIds.has(st.id);
+        const hitEvent = st.originEvent && removedEvents.has(st.originEvent);
+        if (hitFloor || hitStage || hitEvent) {
+            dirty = true;
+            return lockStageEntry(st);
+        }
+        return st;
+    });
+    if (dirty) recomputeActiveLoreStageId(prof);
+}
+
 // A retired raw backfill can share its floor with a manual edit or a
 // second source. Remove only its attributed changes and replay later edits.
 export function retractProfileSources(graph, eventIds) {
@@ -507,10 +774,12 @@ function retractRevisions(graph, matches) {
     for (const [id,npc] of graph.npcs) {
         const prof=npc.profile;
         if (!prof?.revisions?.some(r=>matches(id,r))) continue;
+        const removed = prof.revisions.filter(r => matches(id, r));
         const keep=prof.revisions.filter(r=>!matches(id,r));
         const {values,rebased}=computeProfileStateFromRevisions(prof,keep,{rebase:true});
         Object.assign(prof,values,{revisions:rebased,updatedAtMsg:rebased.at(-1)?.floor??null,
             source:rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || ''});
+        rollbackStagesByCondition(prof, removed, rebased, () => false);
         refreshSkills(npc);
         graph.graphVersion++;
     }
@@ -520,20 +789,33 @@ export function rollbackProfileAtFloor(graph, floorIndex) {
     if (!Number.isInteger(floorIndex)) return;
     for (const npc of graph.npcs.values()) {
         const prof = npc?.profile;
-        if (!prof || !Array.isArray(prof.revisions) || !prof.revisions.length) continue;
+        if (!prof) continue;
+        if (prof.loreStageEvalFloor === floorIndex) delete prof.loreStageEvalFloor;
+        if (!Array.isArray(prof.revisions) || !prof.revisions.length) {
+            rollbackStagesByCondition(prof, [], [], f => f === floorIndex);
+            continue;
+        }
         const removed = prof.revisions.filter(r => r.floor === floorIndex);
-        if (!removed.length) continue;
+        if (!removed.length) {
+            rollbackStagesByCondition(prof, [], prof.revisions, f => f === floorIndex);
+            continue;
+        }
         const surviving = prof.revisions.filter(r => r.floor !== floorIndex);
         const { values, rebased } = computeProfileStateFromRevisions(prof, surviving, { rebase: true });
         for (const k of PROFILE_FIELDS) prof[k] = values[k];
         prof.revisions = rebased;
         refreshSkills(npc);
-        if (removed.some(r=>r.abilityOps)) prof.loreEntryHash='';
+        if (removed.some(r=>r.abilityOps)) {
+            prof.loreEntryHash='';
+            delete prof.loreLlmTriedHash;
+        }
         prof.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
         prof.source = rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || '';
+        rollbackStagesByCondition(prof, removed, rebased, f => f === floorIndex);
         if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
             prof.loreSeeded = false;
             prof.loreEntryHash = '';
+            delete prof.loreLlmTriedHash;
             prof.loreStatus='waiting';
         }
     }
@@ -543,20 +825,35 @@ export function rollbackProfileFromFloor(graph, minFloor) {
     if (!Number.isInteger(minFloor)) return;
     for (const npc of graph.npcs.values()) {
         const prof = npc?.profile;
-        if (!prof || !Array.isArray(prof.revisions) || !prof.revisions.length) continue;
+        if (!prof) continue;
+        if (Number.isInteger(prof.loreStageEvalFloor) && prof.loreStageEvalFloor >= minFloor) {
+            delete prof.loreStageEvalFloor;
+        }
+        if (!Array.isArray(prof.revisions) || !prof.revisions.length) {
+            rollbackStagesByCondition(prof, [], [], f => f >= minFloor);
+            continue;
+        }
         const removed = prof.revisions.filter(r => r.floor >= minFloor);
-        if (!removed.length) continue;
+        if (!removed.length) {
+            rollbackStagesByCondition(prof, [], prof.revisions, f => f >= minFloor);
+            continue;
+        }
         const surviving = prof.revisions.filter(r => r.floor < minFloor);
         const { values, rebased } = computeProfileStateFromRevisions(prof, surviving, { rebase: true });
         for (const k of PROFILE_FIELDS) prof[k] = values[k];
         prof.revisions = rebased;
         refreshSkills(npc);
-        if (removed.some(r=>r.abilityOps)) prof.loreEntryHash='';
+        if (removed.some(r=>r.abilityOps)) {
+            prof.loreEntryHash='';
+            delete prof.loreLlmTriedHash;
+        }
         prof.updatedAtMsg = rebased.length ? rebased[rebased.length - 1].floor : null;
         prof.source = rebased.at(-1)?.source || Object.values(prof.baselineSources || {})[0] || '';
+        rollbackStagesByCondition(prof, removed, rebased, f => f >= minFloor);
         if (removed.some(r => r.loreSeeded) && !rebased.some(r => r.loreSeeded)) {
             prof.loreSeeded = false;
             prof.loreEntryHash = '';
+            delete prof.loreLlmTriedHash;
             prof.loreStatus='waiting';
         }
     }
@@ -572,6 +869,25 @@ export function shiftProfileRevisionsAfterDelete(graph, deletedIndex) {
                 .filter(r => r.floor !== deletedIndex)
                 .map(r => ({ ...r, floor: r.floor > deletedIndex ? r.floor - 1 : r.floor }));
             refreshSkills(npc);
+        }
+        if (Array.isArray(prof.loreStages) && prof.loreStages.length) {
+            let dirty = false;
+            prof.loreStages = prof.loreStages.map(st => {
+                if (!st?.unlocked || !Number.isInteger(st.unlockedFloor)) return st;
+                if (st.unlockedFloor === deletedIndex) {
+                    dirty = true;
+                    return lockStageEntry(st);
+                }
+                if (st.unlockedFloor > deletedIndex) {
+                    return { ...st, unlockedFloor: st.unlockedFloor - 1 };
+                }
+                return st;
+            });
+            if (dirty) recomputeActiveLoreStageId(prof);
+        }
+        if (Number.isInteger(prof.loreStageEvalFloor)) {
+            if (prof.loreStageEvalFloor === deletedIndex) delete prof.loreStageEvalFloor;
+            else if (prof.loreStageEvalFloor > deletedIndex) prof.loreStageEvalFloor -= 1;
         }
         if (Number.isInteger(prof.updatedAtMsg)) {
             if (prof.updatedAtMsg === deletedIndex) {
