@@ -21,7 +21,6 @@ import { retireBackfillEvents } from './backfill_stage.js';
 import { seedBackfillNpcsLocally } from './profile_tasks.js';
 import { appendWriteAudit, createWriteAudit } from './write_audit.js';
 import { resolveCustomPrompt } from './prompt_registry.js';
-import { reconcileTransamSyncState } from './transam_sync_state.js';
 
 export async function startNpcRepair(npcId, mode='smart') {
     if (archiveState.backfillJob || jobState.turnTasks.size || rubyBusy(currentChatId()) || scoreState.recallJudgeJob) throw Error('请先结束当前记忆任务或分析');
@@ -189,7 +188,6 @@ export async function startNpcRepair(npcId, mode='smart') {
     }finally{
         if (!liveOp.settled) liveOp.discard();
         finishManualJob(job);
-        reconcileTransamSyncState(getContext(), { notify: false });
         syncHaroBridgeState();
         refreshMemoryPanel();uiHooks.syncHaroFab();
         drainDeferredSilentJobs();

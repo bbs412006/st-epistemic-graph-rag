@@ -21,7 +21,7 @@ export async function syncGhostHiddenFloors(ctx = getContext(), { save = true } 
     const s = getSettings();
     if (!s.enabled || !s.autoHideCoveredFloors || transamWindowCoordinated(ctx,s)) return [];
     const presence = detectTransAmPresence(ctx, globalThis);
-    if (!presence.live && presence.detected && s.transamWindowOwner !== 'haro') return [];
+    if (!presence.live && presence.detected) return [];
     if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !Array.isArray(ctx.chat)) return [];
     const targets = computeSteppedHideTargets(ctx.chat, graph, {
         recentWindow: s.recentWindowSize,

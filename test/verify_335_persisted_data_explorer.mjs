@@ -120,31 +120,20 @@ function buildRichGraph() {
         prerequisiteFactIds: ['f_new']
     });
 
-    g.coexistBackdrops.set('bk:batch1', {
-        key: 'bk:batch1',
-        sourceLabel: '事件｜第1–5楼',
-        floorRange: [1, 5],
-        batch: 'batch1',
-        clean: false,
-        publicBackdrop: '雾港雨夜，众人在码头附近调查旧船厂往事。',
-        gatedDetails: [{ text: '陆离私藏皇室密诏。', factIds: ['f_secret'], secret: true }],
-        sourceStamp: 'stamp-abc',
-        factsDigest: 'dig-xyz',
-        model: 'gemini-test',
+    g.setFloorSummary(1, {
+        floor: 1,
+        codeIndex: 'H0001',
+        storyTime: '第1天·夜',
+        location: '北港码头',
+        overview: '雨夜码头交接铜钥匙',
+        segments: [
+            { id: 'seg_1', visibility: 'public', participants: [], factIds: ['f_core'], text: '雾港雨夜，众人在码头附近调查旧船厂往事。' },
+            { id: 'seg_2', visibility: 'private', participants: ['陆离'], factIds: ['f_secret'], text: '陆离私藏皇室密诏。' }
+        ],
+        sourceStamp: 'stamp-1',
+        swipeId: 0,
+        source: 'combined',
         updatedAt: 1767000020000
-    });
-    g.coexistBackdrops.set('bk:batch2', {
-        key: 'bk:batch2',
-        sourceLabel: '事件｜第6–9楼',
-        floorRange: [6, 9],
-        batch: 'batch2',
-        clean: true,
-        publicBackdrop: '船厂清晨放晴，众人核对完旧账册。',
-        gatedDetails: [],
-        sourceStamp: 'stamp-def',
-        factsDigest: 'dig-uvw',
-        model: 'gemini-test',
-        updatedAt: 1767000030000
     });
 
     g.learnedAliases.set('沈星::小玩意儿', {
@@ -184,15 +173,14 @@ test('3.3.5: buildPersistedDataSnapshot projects every persisted bucket & strict
     ];
     const settings = {
         enabled: true,
-        transamArchivePolicy: 'coexist',
         realtimeBuildMode: 'hybrid',
-        recentWindowSize: 16,
         topK: 8,
         maxPromptChars: 3200,
         autoCommitments: true,
         consistencyGuardEnabled: true,
         autoJudgeRecall: true,
         llmRerankEnabled: true,
+        nativeChronicle: { enabled: true, writeMode: 'combined', keepRecentRawFloors: 5, recallMaxCount: 6 },
         customPrompts: { summaryPrompt: '自定义建图提示词' },
         providerProfiles: [{ id: 'p1', name: '主力档' }],
         summaryApi: { mode: 'openai-compatible', model: 'gpt-summary', baseUrl: 'https://api.example.com/v1', savedApiKey: rawSecrets[0], stream: true },
@@ -240,7 +228,7 @@ test('3.3.5: buildPersistedDataSnapshot projects every persisted bucket & strict
                 npcCount: 4,
                 factCount: 5,
                 eventCount: 3,
-                backdropCount: 2,
+                chronicleCount: 1,
                 commitmentCount: 1
             }]
         }
@@ -289,10 +277,10 @@ test('3.3.5: buildPersistedDataSnapshot projects every persisted bucket & strict
     assert.equal(snap.commitments.total, 1);
     assert.equal(snap.commitments.items[0].triggerLocation, '北境关口');
 
-    // Backdrops
-    assert.equal(snap.backdrops.total, 2);
-    assert.equal(snap.backdrops.splitCount, 1);
-    assert.equal(snap.backdrops.cleanCount, 1);
+    // Chronicles
+    assert.equal(snap.chronicles.totalChronicles, 1);
+    assert.equal(snap.chronicles.publicSegmentCount, 1);
+    assert.equal(snap.chronicles.privateSegmentCount, 1);
 
     // Learning
     assert.equal(snap.learning.aliasCount, 1);
@@ -315,13 +303,13 @@ test('3.3.5: buildPersistedDataSnapshot projects every persisted bucket & strict
     assert.ok(snap.settingsSnapshot.apis.every(a => a.keyMasked && a.keyMasked !== '未设置'));
 });
 
-test('3.3.5: stripEmbeddingsFromSerialized preserves coexistBackdrops in backend backup', () => {
+test('3.3.5: stripEmbeddingsFromSerialized preserves floorSummaries in backend backup while stripping embeddings', () => {
     const g = buildRichGraph();
     const raw = g.serialize();
     const stripped = stripEmbeddingsFromSerialized(raw);
-    assert.ok(Array.isArray(stripped.coexistBackdrops), 'coexistBackdrops should be preserved in stripped snapshot');
-    assert.equal(stripped.coexistBackdrops.length, 2);
-    assert.equal(stripped.coexistBackdrops[0][1].publicBackdrop, '雾港雨夜，众人在码头附近调查旧船厂往事。');
+    assert.ok(Array.isArray(stripped.floorSummaries), 'floorSummaries should be preserved in stripped snapshot');
+    assert.equal(stripped.floorSummaries.length, 1);
+    assert.equal(stripped.floorSummaries[0][1].overview, '雨夜码头交接铜钥匙');
     // Embeddings should still be stripped
     assert.ok(stripped.facts.every(([, f]) => !('embedding' in f)));
 });
@@ -333,7 +321,7 @@ test('3.3.5: GraphStorage.listSavedChatsSummary accurately inventories multi-cha
         npcs: [['n1', {}], ['n2', {}]],
         facts: [['f1', {}]],
         events: [['e1', {}]],
-        coexistBackdrops: [['b1', {}]],
+        floorSummaries: [[1, {}]],
         commitments: [['c1', {}]]
     });
     store.memoryFallback.get('uid:uid-a').updatedAt = 1700000100000;
@@ -343,7 +331,7 @@ test('3.3.5: GraphStorage.listSavedChatsSummary accurately inventories multi-cha
         npcs: [['n1', {}]],
         facts: [['f1', {}], ['f2', {}], ['f3', {}]],
         events: [['e1', {}], ['e2', {}]],
-        coexistBackdrops: [],
+        floorSummaries: [],
         commitments: []
     });
     store.memoryFallback.get('uid:uid-b').updatedAt = 1700000900000;
@@ -365,11 +353,11 @@ test('3.3.5: GraphStorage.listSavedChatsSummary accurately inventories multi-cha
     assert.equal(inv.chats[0].factCount, 3);
     assert.equal(inv.chats[0].revision, 9);
     assert.equal(inv.chats[1].chatId, 'chat-alpha');
-    assert.equal(inv.chats[1].backdropCount, 1);
+    assert.equal(inv.chats[1].chronicleCount, 1);
     assert.equal(inv.chats[1].commitmentCount, 1);
 });
 
-test('3.3.5: Data Explorer UI renders all 8 categories, escapes XSS, filters live, jumps to NPC, deletes scoped alias, and resets on chat switch', async () => {
+test('3.3.5: Embedded Data Explorer inside Settings renders all 7 categories, escapes XSS, filters live, jumps to NPC/Chronicles, deletes scoped alias, and resets on chat switch', async () => {
     const xss = '<img src=x onerror="window.__xss=1">';
     const rawKey = 'sk-ui-must-never-leak-55443322';
     const chat = [
@@ -381,7 +369,6 @@ test('3.3.5: Data Explorer UI renders all 8 categories, escapes XSS, filters liv
     Object.assign(ctx, { name1: '林舟', name2: '沈星', async saveMetadata() {}, async saveChat() {} });
     Object.assign(env.getSettings(), {
         enabled: true,
-        transamArchivePolicy: 'coexist',
         summaryApi: { mode: 'openai-compatible', model: 'gpt-4o-mini', baseUrl: 'https://api.test/v1', savedApiKey: rawKey },
         analysisApi: { mode: 'gemini', model: 'gemini-2.5-flash', savedApiKey: rawKey }
     });
@@ -402,19 +389,6 @@ test('3.3.5: Data Explorer UI renders all 8 categories, escapes XSS, filters liv
     }, { skipEmbedding: true });
     graph.coveredFloors.set(1, 'stamp-1');
     graph.addCommitment({ content: `一起查明父亲下落 ${xss}`, createdAtMsg: 1, knowers: ['沈星'], withNpcs: ['沈星'] });
-    graph.coexistBackdrops.set('bk:1', {
-        key: 'bk:1',
-        sourceLabel: '事件｜第1楼',
-        floorRange: [1, 1],
-        batch: 'b1',
-        clean: false,
-        publicBackdrop: `雨夜码头相遇 ${xss}`,
-        gatedDetails: [{ text: '暗藏密信', factIds: ['f_sec'], secret: true }],
-        sourceStamp: 's1',
-        factsDigest: 'd1',
-        model: 'gemini-2.5-flash',
-        updatedAt: Date.now()
-    });
     graph.learnedAliases.set('沈星::小玩意儿', {
         npcId: '沈星',
         term: '小玩意儿',
@@ -423,83 +397,77 @@ test('3.3.5: Data Explorer UI renders all 8 categories, escapes XSS, filters liv
         floor: 1
     });
 
-    // Switch to settings tab first, then jump via gotoData shortcut
-    const { panel } = h;
-    await panel.dispatch('click', panel.querySelector('[data-tab="settings"]'));
-    await tick();
-    const gotoBtn = panel.querySelector('[data-action="gotoData"]');
-    assert.ok(gotoBtn, 'Settings should provide gotoData shortcut button');
-    await panel.dispatch('click', gotoBtn);
+    // openMemoryCenter('data') routes cleanly to Settings and expands embedded Data Explorer fold
+    const { panel, uiSandbox } = h;
+    uiSandbox.openMemoryCenter('data');
     await tick();
 
-    const dataPanel = panel.querySelector('[data-tabpanel="data"]');
-    assert.equal(dataPanel.hidden, false, 'Data tab panel should become visible');
-    assert.equal(panel.querySelector('[data-tab="data"]').getAttribute('aria-selected'), 'true');
+    const settingsPanel = panel.querySelector('[data-tabpanel="settings"]');
+    const dataFold = panel.querySelector('[data-fold="dataExplorer"]');
+    const dataWrap = panel.querySelector('[data-state="dataExplorerWrap"]');
+    assert.equal(settingsPanel.hidden, false, 'Settings tab should be visible when routing to data explorer');
+    assert.equal(panel.querySelector('[data-tab="settings"]').getAttribute('aria-selected'), 'true');
+    assert.equal(dataFold.open, true, 'Embedded Data Explorer fold should expand automatically');
 
-    // Secret must never appear in Data tab DOM
-    const carrierText = dataPanel.querySelector('[data-state="dataCarriers"]').textContent;
-    const allBodyText = dataPanel.querySelector('[data-state="dataBody"]').textContent;
+    // Secret must never appear in Data Explorer DOM
+    const carrierText = dataWrap.querySelector('[data-state="dataCarriers"]').textContent;
+    const allBodyText = dataWrap.querySelector('[data-state="dataBody"]').textContent;
     assert.ok(carrierText.includes('本机图谱库'));
     assert.ok(carrierText.includes('酒馆后端备份'));
     assert.ok(carrierText.includes('本地日志缓存'));
     assert.ok(carrierText.includes('全局扩展设置'));
-    assert.ok(!allBodyText.includes(rawKey), 'Raw API key must never appear in Data tab UI');
+    assert.ok(!allBodyText.includes(rawKey), 'Raw API key must never appear in Data Explorer UI');
 
     // Cycle through every category & verify content + zero unescaped XSS nodes
-    const sections = ['actors', 'facts', 'epistemic', 'commitments', 'backdrops', 'learning', 'floors'];
+    const sections = ['actors', 'facts', 'epistemic', 'commitments', 'learning', 'floors'];
     for (const sec of sections) {
-        const btn = dataPanel.querySelector(`[data-action="setDataSection"][data-data-section="${sec}"]`);
+        const btn = dataWrap.querySelector(`[data-action="setDataSection"][data-data-section="${sec}"]`);
         assert.ok(btn, `Category button ${sec} should exist`);
         await panel.dispatch('click', btn);
         await tick();
-        const body = dataPanel.querySelector('[data-state="dataBody"]');
+        const body = dataWrap.querySelector('[data-state="dataBody"]');
         assert.equal(body.querySelectorAll('img').length, 0, `XSS <img> must be escaped in section ${sec}`);
         if (sec === 'actors') assert.ok(body.textContent.includes('沈星') && body.textContent.includes('船匠'));
         if (sec === 'facts') {
             assert.ok(body.textContent.includes('北闸铜钥匙'));
-            // Test sub-filter: secret
             const secFilter = body.querySelector('[data-action="setDataFactFilter"][data-data-fact-filter="secret"]');
             assert.ok(secFilter);
             await panel.dispatch('click', secFilter);
             await tick();
             assert.ok(body.textContent.includes('暗藏一张密信'));
             assert.ok(!body.textContent.includes('北闸铜钥匙'));
-            // Test sub-filter: events & entities
             await panel.dispatch('click', body.querySelector('[data-data-fact-filter="events"]'));
             await tick();
             assert.ok(body.textContent.includes('北港码头'));
             await panel.dispatch('click', body.querySelector('[data-data-fact-filter="entities"]'));
             await tick();
             assert.ok(body.textContent.includes('密信'));
-            // Restore all filter
             await panel.dispatch('click', body.querySelector('[data-data-fact-filter="all"]'));
             await tick();
         }
         if (sec === 'epistemic') assert.ok(body.textContent.includes('知情途径分布') && body.textContent.includes('沈星'));
         if (sec === 'commitments') assert.ok(body.textContent.includes('一起查明父亲下落'));
-        if (sec === 'backdrops') assert.ok(body.textContent.includes('雨夜码头相遇') && body.textContent.includes('暗藏密信'));
         if (sec === 'learning') {
             assert.ok(body.textContent.includes('小玩意儿') && body.textContent.includes('北闸铜钥匙'));
-            // Click removeLearnedAlias directly from Data tab
             const rmBtn = body.querySelector('[data-action="removeLearnedAlias"]');
             assert.ok(rmBtn);
             assert.equal(rmBtn.dataset.aliasNpc, '沈星');
             await panel.dispatch('click', rmBtn);
             await tick();
             assert.equal(graph.learnedAliases.size, 0, 'Scoped learned alias should be removed');
-            assert.ok(!dataPanel.querySelector('[data-state="dataBody"]').textContent.includes('小玩意儿'));
+            assert.ok(!dataWrap.querySelector('[data-state="dataBody"]').textContent.includes('小玩意儿'));
         }
         if (sec === 'floors') assert.ok(body.textContent.includes('#1') && body.textContent.includes('已覆盖'));
     }
 
     // Search filtering on facts
-    await panel.dispatch('click', dataPanel.querySelector('[data-data-section="facts"]'));
+    await panel.dispatch('click', dataWrap.querySelector('[data-data-section="facts"]'));
     await tick();
-    const searchInput = dataPanel.querySelector('[data-data="search"]');
+    const searchInput = dataWrap.querySelector('[data-data="search"]');
     searchInput.value = '密信';
     await panel.dispatch('input', searchInput);
     await tick();
-    const filteredText = dataPanel.querySelector('[data-state="dataBody"]').textContent;
+    const filteredText = dataWrap.querySelector('[data-state="dataBody"]').textContent;
     assert.ok(filteredText.includes('暗藏一张密信'));
     assert.ok(!filteredText.includes('北闸铜钥匙'));
 
@@ -507,22 +475,22 @@ test('3.3.5: Data Explorer UI renders all 8 categories, escapes XSS, filters liv
     searchInput.value = '';
     await panel.dispatch('input', searchInput);
     await tick();
-    await panel.dispatch('click', dataPanel.querySelector('[data-data-section="actors"]'));
+    await panel.dispatch('click', dataWrap.querySelector('[data-data-section="actors"]'));
     await tick();
-    const openNpcBtn = dataPanel.querySelector('[data-action="dataOpenNpc"][data-npc-id="沈星"]');
+    const openNpcBtn = dataWrap.querySelector('[data-action="dataOpenNpc"][data-npc-id="沈星"]');
     assert.ok(openNpcBtn);
     await panel.dispatch('click', openNpcBtn);
     await tick();
     assert.equal(panel.querySelector('[data-tab="memories"]').getAttribute('aria-selected'), 'true');
-    assert.equal(panel.querySelector('[data-tabpanel="data"]').hidden, true);
+    assert.equal(panel.querySelector('[data-tabpanel="settings"]').hidden, true);
 
-    // Switch back to Data tab and simulate chat switch -> must drop stale chat data
-    await panel.dispatch('click', panel.querySelector('[data-tab="data"]'));
+    // Switch back to Settings Data Explorer and simulate chat switch -> must drop stale chat data
+    uiSandbox.openMemoryCenter('data');
     await tick();
     ctx.chatId = 'chat-ui-data-2';
     ctx.chat = [{ is_user: true, name: '林舟', mes: '新聊天开始', swipe_id: 0, extra: {} }];
     await handlers.get('CHAT_CHANGED')?.();
     await tick();
-    const afterSwitchText = dataPanel.querySelector('[data-state="dataBody"]').textContent;
+    const afterSwitchText = dataWrap.querySelector('[data-state="dataBody"]').textContent;
     assert.ok(!afterSwitchText.includes('北闸铜钥匙'), 'Old chat facts must not linger after chat switch');
 });

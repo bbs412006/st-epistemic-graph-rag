@@ -406,6 +406,7 @@ async function timedOpening(t, durations) {
     h.ctx.characterId=0;
     h.ctx.characters[0].data={character_book:{entries:names.map(n=>({key:[n],comment:n,content:n+'是渡口的船长，擅长开船。'}))}};
     h.env.getSettings().autoSeedProfileFromLore=true;
+    h.env.getSettings().nativeChronicle={enabled:false};
     h.ctx.chat.push(player());
     await h.handlers.get('message_sent')(1);
     await h.generate();

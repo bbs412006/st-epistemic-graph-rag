@@ -620,7 +620,6 @@ export function resolveSceneNpcs(rawChat, { maxFloor = Infinity, queryText = '',
     return { sceneNpcs: ordered, focusNpcs };
 }
 
-export function transamWindowCoordinated(ctx, settings = getSettings()) {
-    if (settings.transamWindowOwner === 'haro') return false;
+export function transamWindowCoordinated(ctx) {
     return detectTransAmPresence(ctx, globalThis).live;
 }

@@ -17,7 +17,6 @@ import { abortSilentJobsForChat, forgetPendingTurn, stageSilentRecovery } from '
 import { enqueueSilentTurnExtraction, parseAndApplyGraphMarkup, peekInlineCandidateNpcs } from './graph_extraction.js';
 import { restoreUncoveredGhostFloors } from './ghost_tasks.js';
 import { recordMemoryOp, setMemoryProgress, traceFlow } from './diagnostics.js';
-import { abortCoexistBackdropJobs } from './coexist_tasks.js';
 
 // Coalesce only not-yet-started edits to the same row. If A → B → C happens
 // behind another write, the live graph still belongs to A, never to B.
@@ -184,7 +183,6 @@ export async function handleChatChange() {
     promptState.regenerationSource = null;
     promptState.generationEpoch++;
     abortActiveRerank();
-    abortCoexistBackdropJobs();
     profileHooks.clearLoreSeedCache?.();
     promptState.rerankLruCache?.clear();
     scoreState.judgeLruCache?.clear();
@@ -213,11 +211,7 @@ export async function handleChatChange() {
     storeState.backendSyncBytes = 0;
     storeState.backendSyncError = '';
     panelState.lastProbeStatus = 'idle';
-    archiveState.transamReport=null;
     archiveState.lastBackfillDiagnostics = null;
-    archiveState.pendingTransamSync = null;
-    archiveState.coexistLastError = '';
-    archiveState.lastTransamSyncResult = null;
     promptState.lastTokenBreakdown = null;
     promptState.lastInterceptorSnapshot = null;
     promptState.pendingRecallContext = null;

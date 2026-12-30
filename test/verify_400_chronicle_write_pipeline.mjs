@@ -433,14 +433,11 @@ test('4.0W.6: 内联 <ta_graph_delta> 附带 <haro_chronicle> 直接落库；tav
     assert.equal(vm.runInNewContext('chronicleState.pendingFloors.size', env.idxSandbox), 0, 'tavern 模式下不得触发后台纪要请求');
 });
 
-test('4.0W.7: 三红历史窗口协同生效时跳过自动纪要调度与合体指令，同时保留手动补齐/重跑与 transamWindowOwner=haro 接管', async () => {
+test('4.0W.7: 检测到三红写作预设时仍正常启用哈罗每楼纪要（彻底解绑三红大总结，合体指令、自动调度与手动补齐均生效）', async () => {
     const env = await createPipelineEnv({
-        withBridge: true,
-        settingsPatch: {
-            transamWindowOwner: 'auto'
-        }
+        withBridge: true
     });
-    assert.equal(env.idxSandbox.isTransAmChronicleCoordinated(env.ctx, env.idxSandbox.getSettings()), true);
+    assert.equal(env.idxSandbox.isTransAmChronicleCoordinated(env.ctx, env.idxSandbox.getSettings()), false);
 
     const calls = [];
     env.idxSandbox.generateSummary = async (_cfg, req) => {
@@ -455,49 +452,32 @@ test('4.0W.7: 三红历史窗口协同生效时跳过自动纪要调度与合体
                     { npcId: '沈星', factId: 'f1', sourceType: 'ACTOR', quoteIds: [1] },
                     { npcId: '林舟', factId: 'f1', sourceType: 'WITNESS', quoteIds: [1] }
                 ]
-            });
+            }) + '\n' + makeValidChronicleXml({ overview: '三红写作预设下合体产出的每楼纪要' });
         }
-        return makeValidChronicleXml({ overview: '三红协同下手动补齐的纪要' });
+        return makeValidChronicleXml({ overview: '三红写作预设下自动调度与补齐的纪要' });
     };
 
-    // 1. 后台建图不附合体纪要指令，也不自动排后台纪要补跑
+    // 1. 后台建图在三红写作预设在线时仍附带合体纪要指令并正常落库
     const stamp1 = floorStamp(env.ctx.chat[1]);
     env.idxSandbox.enqueueSilentTurnExtraction('chronicle-pipe-chat', 1, stamp1, env.idxSandbox.silentSource(env.ctx, 1, false), true);
     await env.drainSilent();
     assert.equal(calls.length, 1);
-    assert.doesNotMatch(calls[0].systemPrompt, /\[HARO_FLOOR_CHRONICLE · 同轮附带每楼纪要\]/, '三红协同下静默建图不得附带合体纪要指令');
-    assert.equal(vm.runInNewContext('chronicleState.pendingFloors.size', env.idxSandbox), 0, '三红协同下不得自动排后台纪要任务');
-    assert.equal(env.idxSandbox.scheduleFloorChronicle('chronicle-pipe-chat', 1, { debounceMs: 0 }), false);
+    assert.match(calls[0].systemPrompt, /\[HARO_FLOOR_CHRONICLE · 同轮附带每楼纪要\]/, '三红写作预设在线时静默建图应正常附带合体纪要指令');
+    assert.equal(env.graph.getFloorSummary(1)?.overview, '三红写作预设下合体产出的每楼纪要');
 
-    // 2. 内联建图同样不自动排后台纪要（但显式 <haro_chronicle> 仍可解析落库）
-    const plainInline = PROSE_1 + '\n<ta_graph_delta>' + JSON.stringify({
-        present: ['沈星', '林舟'],
-        location: '钟楼',
-        facts: [{ id: 'f2', content: '沈星嘱咐林舟子时前看守仓库。', quote: '今晚子时前别让任何人进仓库' }],
-        grants: [
-            { npcId: '沈星', factId: 'f2', sourceType: 'ACTOR', quote: '今晚子时前别让任何人进仓库' },
-            { npcId: '林舟', factId: 'f2', sourceType: 'WITNESS', quote: '今晚子时前别让任何人进仓库' }
-        ]
-    }) + '</ta_graph_delta>';
-    env.ctx.chat[1].mes = plainInline;
-    await env.idxSandbox.parseAndApplyGraphMarkup(plainInline, 1, env.graph, { rawChat: env.ctx.chat });
-    assert.equal(vm.runInNewContext('chronicleState.pendingFloors.size', env.idxSandbox), 0, '三红协同下内联建图不得自动排后台纪要');
+    // 2. 删除该楼纪要后，自动调度与手动补齐/重跑均正常工作
+    env.graph.deleteFloorSummary(1);
+    assert.equal(env.idxSandbox.scheduleFloorChronicle('chronicle-pipe-chat', 1, { debounceMs: 0 }), true);
+    await env.drainChronicle();
+    assert.equal(env.graph.getFloorSummary(1)?.overview, '三红写作预设下自动调度与补齐的纪要');
 
-    // 3. 手动重跑与手动补齐在三红协同下仍正常工作
+    env.graph.deleteFloorSummary(1);
     const bfRes = await env.idxSandbox.backfillMissingChronicles('chronicle-pipe-chat');
     assert.equal(bfRes.ok, true);
     assert.equal(bfRes.processed, 1);
-    assert.equal(env.graph.getFloorSummary(1)?.overview, '三红协同下手动补齐的纪要');
 
     const regenRes = await env.idxSandbox.regenerateFloorChronicle('chronicle-pipe-chat', 1);
     assert.equal(regenRes.ok, true);
-
-    // 4. 切到 transamWindowOwner === 'haro' 后，自动调度恢复可用
-    env.graph.deleteFloorSummary(1);
-    env.idxSandbox.getSettings().transamWindowOwner = 'haro';
-    assert.equal(env.idxSandbox.isTransAmChronicleCoordinated(env.ctx, env.idxSandbox.getSettings()), false);
-    assert.equal(env.idxSandbox.scheduleFloorChronicle('chronicle-pipe-chat', 1, { debounceMs: 0 }), true);
-    await env.drainChronicle();
-    assert.ok(env.graph.getFloorSummary(1), 'transamWindowOwner=haro 时自动纪要调度应正常生效');
 });
+
 

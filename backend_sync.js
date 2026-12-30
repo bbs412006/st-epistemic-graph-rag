@@ -89,8 +89,6 @@ export function stripEmbeddingsFromSerialized(serialized) {
         ...(Array.isArray(serialized.judgeFeedback) && { judgeFeedback: structuredClone(serialized.judgeFeedback) }),
         ...(Array.isArray(serialized.learnedAliases) && { learnedAliases: structuredClone(serialized.learnedAliases) }),
         ...(Array.isArray(serialized.autoLeakCorrections) && { autoLeakCorrections: structuredClone(serialized.autoLeakCorrections) }),
-        ...(Array.isArray(serialized.coexistBackdrops) && serialized.coexistBackdrops.length
-            ? { coexistBackdrops: structuredClone(serialized.coexistBackdrops) } : {}),
         ...(Array.isArray(serialized.floorSummaries) && serialized.floorSummaries.length
             ? { floorSummaries: structuredClone(serialized.floorSummaries) } : {}),
         ...(Array.isArray(serialized.recallLog) && serialized.recallLog.length ? {

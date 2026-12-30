@@ -397,9 +397,6 @@ let capturedWandActions = null;
     await capturedWandActions.revokeNpcFact('陆离', 'turn_1_f1');
     await capturedWandActions.addNpc('林顾问');
 
-    // 5) Trans-AM events
-    listeners.get('transam:big-summary-batch')?.({ detail: { chatId: context.chatId, batch: 'B1', floors: [0, 1] } });
-
     // Verify collected logs
     const logRes = capturedWandActions.getLogs();
     assert.equal(logRes.chatId, 'logs-integration-chat');
@@ -408,7 +405,6 @@ let capturedWandActions = null;
     assert.ok(opTypes.includes('tell'), 'tell op should be logged');
     assert.ok(opTypes.includes('fact_revoke'), 'fact_revoke op should be logged');
     assert.ok(opTypes.includes('npc_add'), 'npc_add op should be logged');
-    assert.ok(opTypes.includes('transam_batch'), 'transam_batch op should be logged');
 
     const recalls = logRes.entries.filter(e => e.kind === 'recall');
     assert.equal(recalls.length, 2, 'both single-NPC and scene recalls must be logged');

@@ -195,7 +195,7 @@ test('无在场名单的旧楼仍可用本人亲历核对，按姓名分段，�
     assert.equal(h.g.facts.size,1);
 });
 
-test('不合规回包可重试，失败与无资料分开记录，回填不在自动归档和仅世界书模式额外请求',async()=>{
+test('不合规回包可重试，失败与无资料分开记录，回填不在仅世界书模式额外请求',async()=>{
     const h=await scenario();
     h.reply(()=>({items:[]}));
     const result=await h.run();
@@ -203,7 +203,6 @@ test('不合规回包可重试，失败与无资料分开记录，回填不在�
     assert.equal(result.profileReview.empty,1);
     assert.equal(result.profileReview.fields,0);
     await h.ui.start('book');
-    await h.ui.start('transam_gaps');
     assert.equal(h.requests.length,1);
     h.reply(({characters})=>({profilePatches:answer(characters[0])}));
     assert.equal((await h.run()).profileReview.fields,5);

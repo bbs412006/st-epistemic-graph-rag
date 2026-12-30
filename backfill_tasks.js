@@ -26,7 +26,6 @@ import { supplementBackfillKnowledge } from './backfill_grants.js';
 import { supplementBackfillRelations } from './backfill_relations.js';
 import { reviewTurn } from './turn_review.js';
 import { settlePendingFloor } from './graph_extraction.js';
-import { reconcileTransamSyncState } from './transam_sync_state.js';
 import { appendWriteAudit, auditWrite, createWriteAudit, grantDecisionLogger, writeSourceLabel } from './write_audit.js';
 
 export function stopMemoryJob() {
@@ -334,7 +333,6 @@ export async function startBackfill(mode = 'gap', approved = null) {
             noFactsCount += quiet;
             emptyCount += empty;
             partialCount += partial;
-            reconcileTransamSyncState(getContext(), { book: lastBook, bookName, notify: false });
             if (panelState.mounted) uiHooks.updateStatus();
             if (regroup) {
                 replacementItems.clear();
@@ -527,7 +525,6 @@ export async function startBackfill(mode = 'gap', approved = null) {
     } finally {
         if (!liveOp.settled) liveOp.discard();
         finishManualJob(job);
-        reconcileTransamSyncState(getContext(), { book: lastBook, bookName, notify: false });
         syncHaroBridgeState();
         refreshMemoryPanel();
         uiHooks.syncHaroFab();

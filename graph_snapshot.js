@@ -12,7 +12,6 @@ import { narratorFields } from './narrator_memory.js';
 import { normalizeCommitment } from './commitment_history.js';
 import { readPersonaEdge } from './persona_knowledge.js';
 import { serializeAutoLeakCorrections, deserializeAutoLeakCorrections } from './leak_review.js';
-import { serializeCoexistBackdrops, deserializeCoexistBackdrops } from './coexist_backdrop.js';
 
 export const FLOOR_CHRONICLE_MAX_SEGMENTS = 64;
 
@@ -194,7 +193,6 @@ export function serialize(graph, { binaryEmbeddings = false, includeEmbeddings =
             [key, {marks:{...state.marks}, missedKeys:[...(state.missedKeys||[])], ...readContribution(state)}])}),
         ...(graph.learnedAliases?.size && {learnedAliases:Array.from(graph.learnedAliases.entries()).map(([k, v]) => [k, { ...v }])}),
         ...(graph.autoLeakCorrections?.size && {autoLeakCorrections:serializeAutoLeakCorrections(graph)}),
-        ...(graph.coexistBackdrops?.size ? (() => { const rows = serializeCoexistBackdrops(graph); return rows ? { coexistBackdrops: rows } : {}; })() : {}),
         ...(graph.floorSummaries?.size ? (() => { const rows = serializeFloorSummaries(graph); return rows ? { floorSummaries: rows } : {}; })() : {}),
         ...(graph.recallLog.size ? {
             recallLog: Array.from(graph.recallLog.entries()).map(([floor, npcMap]) => [
@@ -423,7 +421,6 @@ export function deserialize(graph, data) {
         }
     }
     graph.autoLeakCorrections = deserializeAutoLeakCorrections(data.autoLeakCorrections);
-    graph.coexistBackdrops = deserializeCoexistBackdrops(data.coexistBackdrops);
     graph.floorSummaries = deserializeFloorSummaries(data.floorSummaries);
     graph.recallLog = new Map();
     if (Array.isArray(data.recallLog)) {

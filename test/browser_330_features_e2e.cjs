@@ -456,7 +456,8 @@ async function verifyViewport(browser, width) {
         assert.equal(await settingsTab.locator('[data-action="inspectTransam"]').count(), 0, 'Settings must not duplicate inspectTransam');
         assert.equal(await settingsTab.locator('[data-action="syncTransam"]').count(), 0, 'Settings must not duplicate syncTransam');
         assert.equal(await settingsTab.locator('[data-action="auditMemory"]').count(), 0, 'Settings must not duplicate auditMemory');
-        assert.ok(await settingsTab.locator('[data-action="gotoOverview"]').count() >= 2, 'Settings should provide gotoOverview jump links');
+        assert.ok(await settingsTab.locator('[data-action="gotoOverview"]').count() >= 1, 'Settings should provide gotoOverview jump link');
+        assert.ok(await settingsTab.locator('[data-action="gotoChronicles"]').count() >= 1, 'Settings should provide gotoChronicles jump link');
 
         // 5B. Toggle persistence for consistencyGuard and recallV2.reunionAnchor
         await settingsTab.locator('[data-fold="precision"] > summary').click();
@@ -497,49 +498,26 @@ async function verifyViewport(browser, width) {
         const popBody2 = await popover.locator('[data-state="helpPopoverBody"]').innerText();
         assert.notEqual(popBody2, popBody1, 'Clicking another ! dot should switch popover content');
 
-        // Rich visual diagram popover for transamArchivePolicy (all 4 policies + SVGs + bounds on desktop & 375px mobile)
-        const policyRichDot = settingsTab.locator('[data-help-rich="transamArchivePolicy"]');
-        await policyRichDot.scrollIntoViewIfNeeded();
-        await policyRichDot.click();
-        await popover.waitFor({ state: 'visible' });
-        assert.equal(await popover.evaluate(el => el.classList.contains('is-rich')), true,
-            'Archive policy help popover should have is-rich class');
-        assert.equal(await popover.locator('.egm-policy-card').count(), 4,
-            'Archive policy guide should display all 4 policy cards');
-        const svgs = popover.locator('svg.egm-policy-svg');
-        assert.equal(await svgs.count(), 4, 'Archive policy guide should render 4 SVG flow diagrams');
-        const firstSvgBox = await svgs.nth(0).boundingBox();
-        assert.ok(firstSvgBox && firstSvgBox.width >= 150 && firstSvgBox.height >= 35,
-            `First policy SVG diagram should render visibly: ${JSON.stringify(firstSvgBox)}`);
-        const richPopBox = await popover.boundingBox();
-        assert.ok(richPopBox && richPopBox.x >= 0 && richPopBox.x + richPopBox.width <= width + 1,
-            `Rich help popover must stay inside viewport width ${width}: ${JSON.stringify(richPopBox)}`);
-        await checkNoOverflow(page, `settings-rich-policy-guide@${width}px`);
-
         // Close on Escape
         await page.keyboard.press('Escape');
         await popover.waitFor({ state: 'hidden' });
-        assert.equal(await popover.evaluate(el => el.classList.contains('is-rich')), false,
-            'Closing rich popover should remove is-rich class');
 
         // Open again and close on outside click
         await helpDots.nth(0).click();
         await popover.waitFor({ state: 'visible' });
-        assert.equal(await popover.evaluate(el => el.classList.contains('is-rich')), false,
-            'Plain help dot after rich popover must stay plain');
         await root.locator('.egm-title').click();
         await popover.waitFor({ state: 'hidden' });
 
         // Open again and verify tab switch closes popover
         await helpDots.nth(0).click();
         await popover.waitFor({ state: 'visible' });
-        await settingsTab.locator('[data-action="gotoOverview"][data-focus="transam"]').click();
+        await settingsTab.locator('[data-action="gotoOverview"][data-focus="audit"]').click();
         await popover.waitFor({ state: 'hidden' });
 
         // 5D. Overview canonical diagnostics & audit
         const overviewTab = root.locator('[data-tabpanel="overview"]');
         await overviewTab.waitFor({ state: 'visible' });
-        await overviewTab.locator('[data-state="overviewTaPills"]').waitFor({ state: 'visible' });
+        await overviewTab.locator('[data-state="overviewHealthPills"]').waitFor({ state: 'visible' });
         await overviewTab.locator('[data-action="auditMemory"]').click();
         await overviewTab.locator('[data-state="overviewAuditCard"]').waitFor({ state: 'visible' });
         await overviewTab.locator('[data-state="auditVisual"]').waitFor({ state: 'visible' });
@@ -601,35 +579,13 @@ async function verifyViewport(browser, width) {
 
         await checkNoOverflow(page, `settings@${width}px`);
 
-        // 5F. Settings declutter (no 正文与回填 / no upgradeTransamHistory), Trans-Am card layout integrity,
-        // and moved skipRefusedSources toggle inside Backfill tab
+        // 5F. Settings declutter (no 正文与回填 / no upgradeTransamHistory / no Trans-AM big-summary policy),
+        // External Analysis Plugin card integrity, and moved skipRefusedSources toggle inside Backfill tab
         assert.equal(await settingsTab.locator('[data-action="openExtractRules"]').count(), 0, 'openExtractRules must be removed from Settings');
         assert.equal(await settingsTab.locator('[data-action="upgradeTransamHistory"]').count(), 0, 'upgradeTransamHistory must be removed from Settings');
         assert.equal(await settingsTab.locator('[data-config-field="skipRefusedSources"]').count(), 0, 'skipRefusedSources must be moved out of Settings');
-        const taLayout = await page.evaluate(() => {
-            const card = document.querySelector('#eg-memory-panel [data-tabpanel="settings"] .egm-ta-card');
-            const link = card.querySelector('.egm-pref-link');
-            const grid = card.querySelector('.egm-settings-grid');
-            const legacy = card.querySelector('[data-state="legacyLedgerOption"]');
-            const gridCs = getComputedStyle(grid);
-            const cardRect = card.getBoundingClientRect();
-            const linkRect = link.getBoundingClientRect();
-            const gridRect = grid.getBoundingClientRect();
-            const legacyRect = legacy.getBoundingClientRect();
-            return {
-                gridPaddingTop: parseFloat(gridCs.paddingTop),
-                gridPaddingBottom: parseFloat(gridCs.paddingBottom),
-                gridHasDivider: parseFloat(gridCs.borderTopWidth) > 0,
-                noOverlapLinkGrid: gridRect.top >= linkRect.bottom - 0.5,
-                noOverlapGridLegacy: legacyRect.top >= gridRect.bottom - 0.5,
-                bottomBreathingRoom: cardRect.bottom - legacyRect.bottom
-            };
-        });
-        assert.ok(taLayout.gridPaddingTop >= 8 && taLayout.gridPaddingBottom >= 8, `ta-card grid padding too tight: ${JSON.stringify(taLayout)}`);
-        assert.equal(taLayout.gridHasDivider, true, 'ta-card grid must have top divider');
-        assert.equal(taLayout.noOverlapLinkGrid, true, 'ta-card link and grid must not overlap');
-        assert.equal(taLayout.noOverlapGridLegacy, true, 'ta-card grid and legacy option must not overlap');
-        assert.ok(taLayout.bottomBreathingRoom >= 3, `ta-card bottom padding missing: ${JSON.stringify(taLayout)}`);
+        assert.equal(await settingsTab.locator('[data-config-field="transamArchivePolicy"]').count(), 0, 'transamArchivePolicy must be removed');
+        assert.equal(await settingsTab.locator('.egm-ta-card [data-config-field="analysisAccess"]').count(), 1, 'analysisAccess must remain in External Analysis Plugin card');
 
         // Verify moved skipRefusedSources inside Backfill tab -> backfillBatch fold
         await root.locator('[data-tab="backfill"]').click();

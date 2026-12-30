@@ -522,7 +522,7 @@ export class GraphStorage {
                     npcCount: countOf(g?.npcs),
                     factCount: countOf(g?.facts),
                     eventCount: countOf(g?.events),
-                    backdropCount: countOf(g?.coexistBackdrops),
+                    chronicleCount: countOf(g?.floorSummaries),
                     commitmentCount: countOf(g?.commitments)
                 });
             }
@@ -566,7 +566,7 @@ export class GraphStorage {
                                     npcs: { length: Array.isArray(g?.npcs) ? g.npcs.length : 0 },
                                     facts: { length: Array.isArray(g?.facts) ? g.facts.length : 0 },
                                     events: { length: Array.isArray(g?.events) ? g.events.length : 0 },
-                                    coexistBackdrops: { length: Array.isArray(g?.coexistBackdrops) ? g.coexistBackdrops.length : 0 },
+                                    floorSummaries: { length: Array.isArray(g?.floorSummaries) ? g.floorSummaries.length : 0 },
                                     commitments: { length: Array.isArray(g?.commitments) ? g.commitments.length : 0 }
                                 }
                             });

@@ -6,7 +6,7 @@ import { restorePluginHiddenFloors } from './ghost_tasks.js';
 import { startBackfill, stopMemoryJob } from './backfill_tasks.js';
 import { buildGraphRulesText } from './graph_extraction.js';
 import { exportGraphJson, importGraphJson, seedMvpWarehouseScenario } from './graph_commands.js';
-import { archiveState, panelState, storeState } from './runtime_state.js';
+import { archiveState, buildState, panelState, storeState } from './runtime_state.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { graph } from './runtime_session.js';
 import { askConfirmation } from './ui_dialogs.js';
@@ -522,17 +522,14 @@ export function syncHaroFab() {
     const { pluginHidden } = countGhostHiddenFloors(ctx?.chat);
     const taPresence = detectTransAmPresence(ctx, globalThis);
     const cid = currentChatId();
-    const alertCount =
-        (archiveState.pendingTransamSync?.chatId === cid ? 1 : 0) +
-        (taPresence.detected && !taPresence.patched ? findHaroHiddenBlockingTransAm(ctx?.chat).length : 0) +
-        archiveState.invalidatedTransamBatches.filter(b => b.chatId === cid).length;
+    const alertCount = [...buildState.failedSilentJobs.values()].filter(j => j?.chatId === cid).length;
     const syncText = storeState.backendSyncStatus === 'synced' ? '已同步后端' : (storeState.backendSyncStatus === 'error' ? '后端同步失败' : '待同步');
-    const taSuffix = taPresence.live ? ` · 三红${taPresence.activeTier || ''}${taPresence.patched ? '联动' : '协调'}` : '';
+    const taSuffix = taPresence.live ? ` · 三红${taPresence.activeTier || ''}预设兼容` : '';
     const tooltip = s.enabled === false
         ? '哈罗记忆库：已暂停（点击打开 / 拖拽贴边）'
         : (archiveState.backfillJob
             ? `哈罗记忆库：${panelState.memoryProgress || '正在提取/同步…'}`
-            : `哈罗记忆库：${graph.facts.size} 条记忆 · 历史裁剪标记 ${graph.coveredFloors.size} 楼 · 小幽灵 ${pluginHidden} 楼 · ${syncText}${taSuffix}`);
+            : `哈罗记忆库：${graph.facts.size} 条记忆 · ${graph.floorSummaries?.size || 0} 楼纪要 · ${syncText}${taSuffix}`);
     // U1: 补丁版三红在线且勾选收纳时，哈罗悬浮球默认收纳进三红控制台卡片/魔杖，避免多球重叠
     const hiddenByTransam = Boolean(taPresence.patched && s.autoHideFabWithTransam !== false);
     haroFab.setVisible(s.showHaroFab !== false && !hiddenByTransam);
@@ -540,7 +537,7 @@ export function syncHaroFab() {
         enabled: s.enabled !== false,
         running: Boolean(archiveState.backfillJob),
         panelOpen: typeof isMemoryCenterOpen === 'function' ? isMemoryCenterOpen() : false,
-        transamActive: taPresence.detected && transamWindowCoordinated(ctx, s),
+        transamActive: taPresence.detected && taPresence.live,
         badgeCount: alertCount
     }, tooltip);
 }

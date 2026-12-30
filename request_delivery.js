@@ -2,11 +2,10 @@
 import { currentSceneAudience, finalTurnCue, historySummary, latestStoryIssue, openingChanged, recapOnly, recentNarrativeRows, recentNarrativeStart, recentWriterText, sceneHistoryText, sceneOmission, scopeHistoryBackfill, switchedOpening } from './history_window.js';
 import { getContext } from '../../../extensions.js';
 import { archiveState, promptState, storeState } from './runtime_state.js';
-import { filterConvertedArchive } from './archive_delivery.js';
 import { focusFollowups } from './followup_focus.js';
 import { isTransAmAuxiliaryMessage, outgoingText, replaceOutgoingText } from './outgoing_text.js';
 import { rowData } from './floor_source.js';
-import { ASSISTANT_GENERATION_TYPES, MODULE, currentChatId, currentStoryFilter, getSettings } from './runtime_config.js';
+import { ASSISTANT_GENERATION_TYPES, MODULE, currentChatId, getSettings } from './runtime_config.js';
 import { browsingOpening } from './opening_turn.js';
 import { graphForSend } from './graph_commit.js';
 import { enterGenerationPhase, generationStats, memoryLogStore, nowMs, traceFlow } from './diagnostics.js';
@@ -16,8 +15,6 @@ import { personaStamp } from './turn_source.js';
 import { analysisSnapshot } from './analysis_snapshot.js';
 import { recentEvidence, compactRecentMemory, finalizeStoryContext } from './story_context.js';
 import { isOpen as isMemoryCenterOpen, refreshMemoryPanel } from './memory_panel.js';
-import { reconcileTransamSyncState } from './transam_sync_state.js';
-import { enqueueCoexistBackdropSync } from './coexist_tasks.js';
 
 // Reorder only known, unmodified blocks from this turn. ST can combine the
 // perspective and memory in one system message. Leave mixed prompts, provider
@@ -168,20 +165,8 @@ export async function filterOutgoingArchive(data) {
     const graphReady = storeState.activeGraphChatId && storeState.activeGraphChatId === chatId;
     const { activeNpc, resolvedNpc, isSceneMode } = graphReady
         ? writingPerspective(ctx, s) : { isSceneMode: s.speakerMode === 'scene' };
-    const coexistArchive = s.transamArchivePolicy === 'coexist';
-    const archivePolicy = {
-        coexistArchive,
-        coexistApiRefine: s.coexistApiRefine !== false,
-        strictArchive: coexistArchive ? false : (isSceneMode || s.transamArchivePolicy === 'strict'),
-        haroFollowups: detectTransAmPresence(ctx, globalThis).patched,
-        hideUnresolvedLedger: isSceneMode || Boolean(s.hideUnresolvedLedger),
-        annotateArchive: s.transamArchivePolicy === 'annotated'
-    };
-    // Without a speaker there is no replacement recall. Apply the global
-    // policies, but do not use coverage receipts to trim compatible archives
-    // or consult a previous chat's graph while the new one is loading.
+    const haroFollowups = detectTransAmPresence(ctx, globalThis).patched;
     if (!graphReady || (!isSceneMode && !activeNpc)) {
-        await filterConvertedArchive(data, {}, null, archivePolicy);
         if (delivery && captured === promptState.lastInterceptorSnapshot && pass === captured.deliveryPass &&
             captured.recallLogId && captured.recallLogId === promptState.pendingRecallContext?.recallLogId) {
             enterGenerationPhase(captured.trace, 'after');
@@ -193,17 +178,6 @@ export async function filterOutgoingArchive(data) {
         return;
     }
 
-    // K4 + F8: 过滤所有 [TRANS-AM CHAT EVENT ARCHIVE] 归档与独立待决提醒，支持协同共存/兼容/标注/严格四档
-    const sceneAudience = isSceneMode ? [...(currentSceneAudience(ctx) || [])] : null;
-    const report = await filterConvertedArchive(data, ctx, graph, {
-        ...archivePolicy,
-        requireKnowledge: true,
-        activeNpc: isSceneMode ? '' : resolvedNpc,
-        sceneAudience,
-        storyFilter: currentStoryFilter(s)
-    });
-
-    // #1: 异步等待世界书后必须重新校验当前聊天、图谱、代际与发言角色，杜绝跨聊天事实泄露
     const liveCtx = getContext();
     const liveSettings = getSettings();
     if (!liveSettings.enabled || liveCtx?.chatId !== chatId || storeState.activeGraphChatId !== chatId || startEpoch !== promptState.generationEpoch ||
@@ -213,10 +187,6 @@ export async function filterOutgoingArchive(data) {
             : startEpoch !== promptState.generationEpoch ? '请求已被新一轮生成替代。' : perspectiveChanged;
         if (writing) discardStalePrompt(data, ctx, startEpoch, reason, captured);
         return;
-    }
-    if (coexistArchive && liveSettings.coexistApiRefine !== false && report?.coexistStaleCount > 0 && !data.dryRun) {
-        // Non-blocking background split via analysisApi; current turn already delivered in 0ms.
-        enqueueCoexistBackdropSync(chatId);
     }
     if (delivery && captured.evidence && !graphForSend(chatId).validDeliveryEvidence(captured.evidence))
         return discardStalePrompt(data,ctx,startEpoch,'请求核对期间记忆已撤回或被修订，请重新生成。',captured);
@@ -423,7 +393,7 @@ export async function filterOutgoingArchive(data) {
     // Require the exact locally composed block, never an arbitrary marker match.
     if (delivery && captured === promptState.lastInterceptorSnapshot) {
         const original = logCapture.ownMemory ?? captured.storyMemory;
-        const moved = archivePolicy.haroFollowups && !archiveState.backfillJob && (captured.focusLines?.length || captured.buildHint) && focusFollowups(data.messages, {
+        const moved = haroFollowups && !archiveState.backfillJob && (captured.focusLines?.length || captured.buildHint) && focusFollowups(data.messages, {
             ownMemory: original, focusLines: captured.focusLines, maxPromptChars: captured.maxPromptChars,
             chat: liveCtx.chat, buildHint: captured.buildHint
         });
@@ -466,9 +436,9 @@ export async function filterOutgoingArchive(data) {
         }
     }
 
-    // F10 + 第二轮#21: 估算本轮出站各部分 token 占比（含三红静态 <ta_rule_haro_memory> 规则）
+    // F10 + 第二轮#21: 估算本轮出站各部分 token 占比（含每楼原生纪要与静态规则）
     if (!['quiet', 'impersonate'].includes(data.type)) {
-        let transamArchiveTokens = 0;
+        let chronicleTokens = 0;
         let haroMemoryTokens = 0;
         let haroBuildRulesTokens = 0;
         let historyTokens = 0;
@@ -477,11 +447,12 @@ export async function filterOutgoingArchive(data) {
         for (const msg of data.messages) {
             const text = outgoingText(msg);
             if (!text) continue;
-            if (msg.role === 'system' && text.startsWith('[TRANS-AM CHAT EVENT ARCHIVE]')) {
-                transamArchiveTokens += estimateTokens(text);
-            } else if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory') ||
+            if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory') ||
                 (msg.role === 'system' && text.startsWith('【本轮约定与伏笔】'))) {
-                haroMemoryTokens += estimateTokens(text);
+                const chronBlocks = text.match(/<haro_chronicles\b[^>]*>[\s\S]*?<\/haro_chronicles>/g);
+                const chronTok = chronBlocks ? estimateTokens(chronBlocks.join('\n')) : 0;
+                chronicleTokens += chronTok;
+                haroMemoryTokens += Math.max(0, estimateTokens(text) - chronTok);
                 const epHeaders = text.match(/【事件段 · [^】]+】/g);
                 if (epHeaders) episodeHeaderTokens += estimateTokens(epHeaders.join('\n'));
                 const tomNotes = text.match(/（(?:[^（）\n]*也知道：|你曾向[^（）\n]*转述过)[^（）\n]+）/g);
@@ -497,11 +468,13 @@ export async function filterOutgoingArchive(data) {
             }
         }
         const snap = promptState.lastInterceptorSnapshot?.chatId === chatId ? promptState.lastInterceptorSnapshot : null;
+        const resolvedChronicleTokens = chronicleTokens || snap?.chronicleTokens || 0;
+        const resolvedMemoryTokens = haroMemoryTokens || Math.max(0, (snap?.memoryTokens || 0) - resolvedChronicleTokens);
         promptState.lastTokenBreakdown = {
             chatId,
             activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
-            transamArchiveTokens,
-            haroMemoryTokens: haroMemoryTokens || snap?.memoryTokens || 0,
+            chronicleTokens: resolvedChronicleTokens,
+            haroMemoryTokens: resolvedMemoryTokens,
             haroBuildRulesTokens: haroBuildRulesTokens || snap?.buildRulesTokens || 0,
             episodeHeaderTokens,
             tomAnnotationTokens,
@@ -509,11 +482,5 @@ export async function filterOutgoingArchive(data) {
             maskedSavedTokens: snap ? Math.ceil((snap.maskedSavedChars || 0) * 0.65) : 0,
             updatedAt: Date.now()
         };
-    }
-
-    if (report && currentChatId() === chatId && storeState.activeGraphChatId === chatId) {
-        archiveState.transamReport = { ...report, chatId };
-        const synced = reconcileTransamSyncState(getContext(), { report, notify: true });
-        if (!synced.changed) refreshMemoryPanel();
     }
 }

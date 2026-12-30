@@ -5,125 +5,34 @@ import * as memoryAudit from '../memory_audit.js';
 import {resolveBestGraphSnapshot} from '../backend_sync.js';
 import {bootHarness} from './host_fixture.mjs';
 
-// 1. Fresh chat with TRANS-AM preset detected but NO summary book yet (<25 floors):
-//    Overview inspectTransam button enabled (and deduplicated from settings), clicking refreshes base diagnostic cleanly.
+// 1. Overview deduplicates auditMemory from Settings and exposes native chronicles health pills without Trans-AM big-summary UI
 {
-    const h = await bootHarness({ chatId: 'diag-nobook', bookName: '', withBridge: true, chat: [{ is_user: true, mes: 'hi' }] });
-    const inspectBtns = h.panel.querySelectorAll('[data-action="inspectTransam"]');
-    assert.equal(inspectBtns.length, 1, 'inspectTransam should live in Overview without Settings duplicate');
-    assert.equal(h.panel.querySelector('[data-tabpanel="settings"] [data-action="inspectTransam"]'), null);
-    assert.ok(h.panel.querySelector('[data-tabpanel="settings"] [data-action="gotoOverview"][data-focus="transam"]'));
-    assert.deepEqual(inspectBtns.map(b => b.disabled), [false], 'inspectTransam must stay enabled even before first summary book');
-    await h.panel.dispatch('click', inspectBtns[0]);
-    assert.ok(h.panel.querySelector('[data-state="notice"]').textContent.includes('基础联动诊断完成'));
-    const ovNote = h.panel.querySelector('[data-state="overviewTaNote"]');
-    assert.equal(ovNote.hidden, false, 'overview must display base no-book diagnostic note in place');
-    assert.ok(ovNote.textContent.includes('尚未生成或绑定三红总结书'));
-}
-
-// 2. Multi-button querySelectorAll sync across banner / overview (no duplicate in settings)
-{
-    const chat = [
-        { is_user: true, mes: '楼0内容', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 0 } } },
-        { is_user: false, mes: '楼1内容', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 1 } } }
-    ];
-    const st0 = backfill.floorStamp(chat[0]);
-    const st1 = backfill.floorStamp(chat[1]);
-    const book = {
-        entries: {
-            0: { uid: 0, comment: '事件｜测试（#0-#1）', content: '测试总结内容', disable: false, extra: { ta_big_summary_v1: { batch: 'b1', index: 0, source: [[0, st0], [1, st1]] } } }
-        }
-    };
-    const h = await bootHarness({ chatId: 'diag-multi', bookName: 'book-m', bookData: book, withBridge: true, chat });
-    h.listeners.get('transam:big-summary-batch')?.({ detail: { chatId: 'diag-multi', batch: 'b1', floors: [0, 1] } });
-    h.taBridgeObj.busy = true;
-    h.uiSandbox.refreshMemoryPanel();
-    const syncBtnsBusy = h.panel.querySelectorAll('[data-action="syncTransam"]');
-    assert.equal(syncBtnsBusy.length, 2, 'banner + overview have syncTransam without settings duplicate');
-    assert.deepEqual(syncBtnsBusy.map(b => b.disabled), [true, true], 'ALL syncTransam buttons must be disabled when busy');
-
-    h.taBridgeObj.busy = false;
-    await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="inspectTransam"]'));
-    const syncBtnsGap = h.panel.querySelectorAll('[data-action="syncTransam"]');
-    assert.deepEqual(syncBtnsGap.map(b => b.disabled), [false, false]);
-    assert.equal(syncBtnsGap[1].textContent, '补齐 1 个缺口楼层', 'overview should only count the reply');
-    assert.match(h.panel.querySelector('[data-state="bridgeBanner"]').textContent,/1 条回复待补（#1）/);
-}
-
-// 3. Overview in-place diagnostics visibility when archive gaps exist (no fake "一切正常")
-{
-    const chat = [
-        { is_user: true, mes: '第0楼', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 0 } } },
-        { is_user: false, mes: '第1楼', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 1 } } },
-        { is_user: true, mes: '第2楼', is_system: true, extra: { ta_big_summary_v1: { batch: 'b2', floor: 2 } } },
-        { is_user: false, mes: '第3楼', is_system: true, extra: { ta_big_summary_v1: { batch: 'b2', floor: 3 } } }
-    ];
-    const book = {
-        entries: {
-            0: { uid: 0, comment: '事件｜序幕', content: '沈星拿钥匙', disable: false, extra: { ta_big_summary_v1: { batch: 'b1', index: 0, source: [[0, backfill.floorStamp(chat[0])], [1, backfill.floorStamp(chat[1])]] } } },
-            1: { uid: 1, comment: '事件｜转折', content: '沈星去码头', disable: false, extra: { ta_big_summary_v1: { batch: 'b2', index: 0, source: [[2, backfill.floorStamp(chat[2])], [3, backfill.floorStamp(chat[3])]] } } }
-        }
-    };
-    const h = await bootHarness({ chatId: 'diag-gaps', bookName: 'book-g', bookData: book, withBridge: true, chat });
-    await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="inspectTransam"]'));
-    assert.equal(h.panel.querySelector('[data-tabpanel="overview"]').hidden, false, 'must remain on overview tab');
-    assert.equal(h.panel.querySelector('[data-state="overviewTaProgressWrap"]').hidden, false, 'overview progress bar must become visible');
-    assert.ok(h.panel.querySelector('[data-state="overviewTaProgressMeta"]').textContent.includes('0/2'));
-    assert.ok(h.panel.querySelector('[data-state="overviewTaPills"]').textContent.includes('归档交接：0/2'));
+    const h = await bootHarness({
+        chatId: 'diag-overview-v4',
+        bookName: '',
+        withBridge: true,
+        chat: [
+            { is_user: true, mes: 'hi' },
+            { is_user: false, mes: '沈星在渡口等你。' }
+        ]
+    });
+    assert.equal(h.panel.querySelector('[data-tabpanel="settings"] [data-action="auditMemory"]'), null);
+    assert.equal(h.panel.querySelectorAll('[data-action="inspectTransam"]').length, 0);
+    assert.equal(h.panel.querySelectorAll('[data-action="syncTransam"]').length, 0);
+    assert.ok(h.panel.querySelector('[data-tabpanel="settings"] [data-action="gotoOverview"][data-focus="audit"]'));
+    assert.ok(h.panel.querySelector('[data-tabpanel="settings"] [data-action="gotoChronicles"]'));
+    const pills = h.panel.querySelector('[data-state="overviewHealthPills"]');
+    assert.ok(pills && pills.textContent.includes('已沉淀 0 楼') && pills.textContent.includes('待补 1 楼'), 'overview health pills should report missing native chronicles');
     const todos = h.panel.querySelector('[data-state="overviewTodos"]').textContent;
-    assert.ok(todos.includes('待补三红归档单元') && todos.includes('缺口 2 楼'), 'overviewTodos must report pending reply gaps');
-    assert.match(todos, /#1, #3/);
-    assert.equal(h.panel.querySelector('[data-tab-dot="overview"]').hidden, false, 'overview tab dot must light up on pending gaps');
+    assert.ok(todos.includes('尚未生成每楼纪要'), 'overviewTodos should surface missing native chronicles');
+    assert.equal(h.panel.querySelector('[data-tab-dot="chronicles"]').hidden, false, 'chronicles tab dot lights up when native chronicles are missing');
 }
 
-// 4. Stale pendingSync auto-clears when inspectTransam verifies 100% coverage (and stays when busy)
-{
-    const chat = [
-        { is_user: true, mes: '楼0', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 0 } } },
-        { is_user: false, mes: '楼1', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 1 } } }
-    ];
-    const st0 = backfill.floorStamp(chat[0]);
-    const st1 = backfill.floorStamp(chat[1]);
-    const book = {
-        entries: {
-            0: { uid: 0, comment: '事件｜已全覆盖', content: '沈星拿玉佩', disable: false, extra: { ta_big_summary_v1: { batch: 'b1', index: 0, source: [[0, st0], [1, st1]] } } }
-        }
-    };
-    const h = await bootHarness({ chatId: 'diag-clear', bookName: 'book-c', bookData: book, withBridge: true, chat });
-    h.listeners.get('transam:big-summary-batch')?.({ detail: { chatId: 'diag-clear', batch: 'b1', floors: [0, 1] } });
-    h.graph.registerNpc('沈星');
-    await h.graph.ingestEvent({
-        event: { id: 'ev_rt', messageId: 1, participants: ['沈星'], coveredPairFloors: [0, 1], floorStamp: st1 },
-        facts: [{ id: 'f_rt', content: '沈星拿到玉佩。', entities: ['沈星', '玉佩'] }],
-        epistemicGrants: [{ npcId: '沈星', factId: 'f_rt', sourceType: 'ACTOR' }]
-    }, { skipEmbedding: true });
-    h.graph.coveredFloors.set(0, st0);
-    h.graph.coveredFloors.set(1, st1);
-
-    // When busy=true, must NOT clear pendingSync
-    h.taBridgeObj.busy = true;
-    await h.wandActions.inspectTransam();
-    assert.ok(h.wandActions.getState().inspector.transam.pendingSync, 'must preserve pendingSync while Trans-AM is busy');
-
-    // When busy=false and 100% covered, must clear stale pendingSync banner & dot
-    h.taBridgeObj.busy = false;
-    await h.wandActions.inspectTransam();
-    assert.equal(h.wandActions.getState().inspector.transam.pendingSync, null, 'stale pendingSync must clear on confirmed 100% coverage');
-    assert.equal(h.panel.querySelector('[data-state="bridgeBanner"]').hidden, true);
-    assert.equal(h.panel.querySelector('[data-tab-dot="overview"]').hidden, true);
-}
-
-// 5. Missing ctx.loadWorldInfo throws friendly Chinese error (not TypeError)
-{
-    const h = await bootHarness({ chatId: 'diag-noload', bookName: 'book-x', loadWorldInfoImpl: null, withBridge: true, chat: [] });
-    await assert.rejects(() => h.wandActions.inspectTransam(), /不支持读取总结世界书/);
-}
-
-// 6. No open chat disables Overview auditMemory & inspectTransam buttons
+// 2. No open chat disables Overview auditMemory & overviewBackfillChronicles buttons
 {
     const h = await bootHarness({ chatId: '', bookName: '', withBridge: false, chat: [] });
     assert.deepEqual(h.panel.querySelectorAll('[data-action="auditMemory"]').map(b => b.disabled), [true]);
-    assert.deepEqual(h.panel.querySelectorAll('[data-action="inspectTransam"]').map(b => b.disabled), [true]);
+    assert.deepEqual(h.panel.querySelectorAll('[data-state="overviewBackfillChronicles"]').map(b => b.disabled), [true]);
 }
 
 // 7. Auto-chaining cross-floor location changes on ingestEvent + Epistemic Lag zero-leak preservation
@@ -214,11 +123,10 @@ import {bootHarness} from './host_fixture.mjs';
     h.graph.knowledgeEdges.get('沈星').set('f_dangling', dangling);
     h.graph.rebuildDerivedIndexes();
 
-    // Check inspectTransam graphAudit includes issues & stateEvolutions
-    const taRep = await h.wandActions.inspectTransam();
-    assert.equal(taRep.graphAudit.issues.length, 4, 'graphAudit must include concrete issues array');
-    assert.equal(taRep.graphAudit.stateEvolutions.length, 2, 'graphAudit must include folded stateEvolutions');
-    assert.ok(h.panel.querySelector('[data-state="overviewTodos"]').textContent.includes('结构异常'));
+    // Check memoryAudit includes issues & stateEvolutions
+    const directAudit = memoryAudit.auditMemory(h.graph);
+    assert.equal(directAudit.issues.length, 4, 'auditMemory must include concrete issues array');
+    assert.equal(directAudit.stateEvolutions.length, 2, 'auditMemory must include folded stateEvolutions');
 
     // Click 首页 快速记忆体检 -> renders in-place on Overview (no jump to Settings!)
     await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="auditMemory"]'));
@@ -485,71 +393,6 @@ import {bootHarness} from './host_fixture.mjs';
         assert.equal(g.facts.get('reused_2').supersedesFactId, null);
     }
 
-    // #7 [P2]: Concurrent newer TRANS-AM batch reminder OR post-load busy must NOT be cleared
-    {
-        const chat = [
-            { is_user: true, mes: '楼0', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 0 } } },
-            { is_user: false, mes: '楼1', is_system: true, extra: { ta_big_summary_v1: { batch: 'b1', floor: 1 } } }
-        ];
-        const st0 = backfill.floorStamp(chat[0]);
-        const st1 = backfill.floorStamp(chat[1]);
-        const book = {
-            entries: {
-                0: { uid: 0, comment: '事件｜b1', content: '沈星拿玉佩', disable: false, extra: { ta_big_summary_v1: { batch: 'b1', index: 0, source: [[0, st0], [1, st1]] } } }
-            }
-        };
-        let resolveLoad;
-        const h = await bootHarness({
-            chatId: 'diag-race',
-            bookName: 'book-race',
-            withBridge: true,
-            chat,
-            loadWorldInfoImpl: () => new Promise(res => { resolveLoad = () => res(book); })
-        });
-        h.graph.registerNpc('沈星');
-        await h.graph.ingestEvent({
-            event: { id: 'ev_rt', messageId: 1, participants: ['沈星'], coveredPairFloors: [0, 1], floorStamp: st1 },
-            facts: [{ id: 'f_rt', content: '沈星拿到玉佩。', entities: ['沈星', '玉佩'] }],
-            epistemicGrants: [{ npcId: '沈星', factId: 'f_rt', sourceType: 'ACTOR' }]
-        }, { skipEmbedding: true });
-        h.graph.coveredFloors.set(0, st0);
-        h.graph.coveredFloors.set(1, st1);
-
-        // Start b1 reminder + inspectTransam
-        h.listeners.get('transam:big-summary-batch')?.({ detail: { chatId: 'diag-race', batch: 'b1', floors: [0, 1] } });
-        const inspectPromise = h.wandActions.inspectTransam();
-        // While loadWorldInfo is still pending, a NEWER batch b2 arrives!
-        h.listeners.get('transam:big-summary-batch')?.({ detail: { chatId: 'diag-race', batch: 'b2', floors: [2, 3] } });
-        resolveLoad();
-        await inspectPromise;
-        assert.equal(h.wandActions.getState().inspector.transam.pendingSync?.batch, 'b2', '#7 [P2]: older load snapshot must NOT clear newer b2 reminder');
-
-        // Also test post-load busy recheck: starts not busy, becomes busy while loading
-        let resolveLoad2;
-        const h2 = await bootHarness({
-            chatId: 'diag-race2',
-            bookName: 'book-race2',
-            withBridge: true,
-            chat,
-            loadWorldInfoImpl: () => new Promise(res => { resolveLoad2 = () => res(book); })
-        });
-        h2.listeners.get('transam:big-summary-batch')?.({ detail: { chatId: 'diag-race2', batch: 'b1', floors: [0, 1] } });
-        h2.graph.registerNpc('沈星');
-        await h2.graph.ingestEvent({
-            event: { id: 'ev_rt2', messageId: 1, participants: ['沈星'], coveredPairFloors: [0, 1], floorStamp: st1 },
-            facts: [{ id: 'f_rt2', content: '沈星拿到玉佩。', entities: ['沈星', '玉佩'] }],
-            epistemicGrants: [{ npcId: '沈星', factId: 'f_rt2', sourceType: 'ACTOR' }]
-        }, { skipEmbedding: true });
-        h2.graph.coveredFloors.set(0, st0);
-        h2.graph.coveredFloors.set(1, st1);
-        h2.taBridgeObj.busy = false;
-        const inspectPromise2 = h2.wandActions.inspectTransam();
-        h2.taBridgeObj.busy = true;
-        resolveLoad2();
-        await inspectPromise2;
-        assert.equal(h2.wandActions.getState().inspector.transam.pendingSync?.batch, 'b1', '#7 [P2]: becoming busy during loadWorldInfo must keep pending reminder');
-    }
-
     // #8 [P2]: Same-floor conflict stays visible even if a later floor supersedes one of the conflicting facts
     {
         const g = new LongTermEpistemicGraph();
@@ -637,16 +480,6 @@ import {bootHarness} from './host_fixture.mjs';
         assert.equal(aud.conflicts.length, 1, '#12 [P3]: Location vs location on same floor must be detected as 1 conflict');
         assert.equal(aud.currentStates.length, 1, '#12 [P3]: case-variant keys must map to 1 canonical state');
     }
-
-    // #13 [P3]: Bound summary book with 0 valid archive units must NOT claim "已全覆盖 (0/0)"
-    {
-        const h = await bootHarness({ chatId: 'diag-zero', bookName: 'empty-book', bookData: { entries: {} }, withBridge: true, chat: [{ is_user: true, mes: 'hi' }] });
-        await h.panel.dispatch('click', h.panel.querySelector('[data-tabpanel="overview"] [data-action="inspectTransam"]'));
-        const notice = h.panel.querySelector('[data-state="notice"]').textContent;
-        assert.ok(notice.includes('尚无有效归档单元') && !notice.includes('已全覆盖'), `#13 [P3]: 0 units must not say 已全覆盖 (got "${notice}")`);
-        assert.equal(h.panel.querySelector('[data-state="overviewTaNote"]').hidden, false);
-        assert.ok(h.panel.querySelector('[data-state="overviewTaNote"]').textContent.includes('尚无通过来源校验的有效归档单元'));
-    }
 }
 
-console.log('[PASS] verify_overview_diagnostics_and_audit: all 10 comprehensive suites (diagnostics, multi-button sync, auto-chain, folded evolutions, conflict safety, in-place UI & all 13 Codex review fixes) passed');
+console.log('[PASS] verify_overview_diagnostics_and_audit: overview v4 health, audit deduplication, auto-chain, folded evolutions, conflict safety & in-place UI passed');

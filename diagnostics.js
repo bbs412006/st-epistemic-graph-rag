@@ -110,18 +110,6 @@ export function buildLiveActivities(chatId = currentChatId()) {
             startedAt: Number(judgeJob.startedAt) || Date.now()
         });
     }
-    if (archiveState.coexistRunning && cid === storeState.activeGraphChatId && !seenOps.has('transam_batch') && !seenOps.has('coexist_backdrop')) {
-        seenOps.add('transam_batch');
-        items.push({
-            id: '',
-            kind: 'flow',
-            opType: 'transam_batch',
-            floor: null,
-            title: '协同共存 · 宏观底稿生成',
-            summary: '正在调用记忆分析接口拆分三红归档…',
-            startedAt: Date.now()
-        });
-    }
     const taskPhaseToOp = {
         graph: ['ingest', 'graph'],
         profiles: ['npc_profile', 'profiles'],

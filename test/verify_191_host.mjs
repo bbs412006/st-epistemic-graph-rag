@@ -89,58 +89,19 @@ test('交接遵守分析授权、楼层指纹、建图写锁及聊天切换，�
     }
 });
 
-test('联动检查跳过旧账本及重叠提示，断开桥接后仅有总结书元数据仍可读取原记录', async () => {
-    const { ctx, env, wandActions, panel, taBridgeObj } = await fixture();
-    const owner = panel.querySelector('[data-state="followupOwner"]');
-    const oldOption = panel.querySelector('[data-state="legacyLedgerOption"]');
-    assert.equal(oldOption.hidden, true);
-    assert.match(owner.textContent, /P31/);
-    taBridgeObj.modules.haroFollowups = true;
-    const book = { entries: [{ content: clue, extra: { ta_big_summary_v1: { isPending: true } } }] };
-    const original = structuredClone(book);
-    ctx.chatMetadata.ta_big_summary_v1 = { book: '旧存档' };
-    ctx.loadWorldInfo = async () => book;
-    const active = await wandActions.inspectTransam();
-    assert.equal(owner.hidden, false);
-    assert.match(owner.textContent, /哈啰统一管理/);
-    assert.deepEqual(active.ledger, []);
-    assert.deepEqual(active.possibleOverlap, []);
-    assert.equal(active.openThreads.length, 2);
-    env.window.__taBridge__ = env.__taBridge__ = null;
-    const offline = await wandActions.inspectTransam();
-    assert.equal(oldOption.hidden, false);
-    assert.equal(owner.hidden, true);
-    assert.deepEqual(offline.ledger, [clue]);
-    assert.deepEqual(offline.possibleOverlap, ['鞋印内部编号']);
-    assert.deepEqual(book, original);
-});
-
-test('联动拦截旧预设的两种账本提醒，保留事件与用户原文，暂停哈啰后恢复三红行为', async () => {
-    const { idxSandbox: env, taBridgeObj } = await bootHarness();
-    taBridgeObj.modules.pendingLedger = true;
-    const cfg = env.getSettings();
-    Object.assign(cfg, { hideUnresolvedLedger: false, transamArchivePolicy: 'compatible' });
-    const tag = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
-    const pending = tag + '[ACTIVE PENDING LEDGER — READ-ONLY BOOKKEEPING]\n- 原账本';
-    const events = tag + 'AUTHORITATIVE HISTORICAL CONTINUITY\n码头已封锁。';
-    const messages = [
-        { role: 'system', content: events + '\n\n【当前未决定事项】\n- 原账本' },
-        { role: 'system', content: pending },
-        { role: 'user', content: pending }
-    ];
-    const send = async () => {
-        const request = { type: 'normal', messages: structuredClone(messages) };
-        await env.filterOutgoingArchive(request);
-        return request.messages;
-    };
-    const linked = await send();
-    assert.equal(linked.length, 2);
-    assert.match(linked[0].content, /码头已封锁/);
-    assert.doesNotMatch(linked[0].content, /原账本|当前未决定事项/);
-    assert.deepEqual(linked[1], messages[2]);
-    assert.equal(cfg.hideUnresolvedLedger, false);
-    cfg.enabled = false;
-    assert.deepEqual(await send(), messages);
+test('外置桥接不再暴露已删除的三红大总结接口，并支持直达独立纪要栏与设置内落盘数据', async () => {
+    const { bridge, wandActions, uiSandbox } = await fixture();
+    assert.equal(bridge.syncTransam, undefined);
+    assert.equal(bridge.inspectTransam, undefined);
+    assert.equal(wandActions.syncTransam, undefined);
+    assert.equal(wandActions.inspectTransam, undefined);
+    bridge.openCenter('chronicles');
+    const panel = uiSandbox.document.querySelector('#eg-memory-panel');
+    assert.equal(panel.querySelector('[data-tab="chronicles"]').getAttribute('aria-selected'), 'true');
+    assert.equal(panel.querySelector('[data-tabpanel="chronicles"]').hidden, false);
+    bridge.openCenter('data');
+    assert.equal(panel.querySelector('[data-tab="settings"]').getAttribute('aria-selected'), 'true');
+    assert.equal(panel.querySelector('[data-fold="dataExplorer"]').open, true);
 });
 
 test('从三红直达角色的约定与伏笔，关闭面板后再次打开也能定位', async () => {

@@ -15,7 +15,7 @@ import * as story from '../story_context.js';
 const source = runtimeSource()
     .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
 const cfg = {
-    enabled: true, speakerMode: 'follow', transamArchivePolicy: 'strict', hideUnresolvedLedger: true,
+    enabled: true, speakerMode: 'follow',
     autoSeedProfileFromLore: false, autoHideCoveredFloors: false
 };
 const ctx = { chatId: 'group', groupId: 'group', name2: '', characters: [], chat: [{ is_user: true, mes: '开始。' }] };
@@ -61,56 +61,8 @@ const core = async () => {
 const part = text => ({ type: 'text', text });
 const image = { type: 'image_url', image_url: { url: 'data:,', detail: 'low' } };
 const tool = { type: 'tool_use', id: 'use_1', name: 'status', input: { day: 2 } };
-const marker = '[TRANS-AM CHAT EVENT ARCHIVE]\n';
-const main = marker + 'AUTHORITATIVE HISTORICAL CONTINUITY\n钥匙在花盆。\n\n【当前未决定事项】\n- 取回密函';
-const pending = marker + '[ACTIVE PENDING LEDGER — READ-ONLY BOOKKEEPING]\n- 取回密函';
-const other = marker + 'AUTHORITATIVE CROSS-CHAT CONTINUITY ARCHIVE\n旧档暗号';
 const player = { role: 'user', content: [image, part('不能改写玩家的 <ta_record>原文</ta_record>。')] };
-const archives = () => [
-    { role: 'system', content: [part(main.slice(0, 8)), part(main.slice(8))] },
-    { role: 'system', content: pending },
-    { role: 'system', content: other },
-    player
-];
 
-// Before speaker selection, archive policy and ledger policy still work independently.
-await core();
-assert.deepEqual(await send(archives()), [player]);
-cfg.hideUnresolvedLedger = false;
-assert.doesNotMatch(JSON.stringify(await send(archives())), /取回密函/, '联动时忽略旧的显示账本设置');
-const bridge = sandbox.__taBridge__;
-delete sandbox.__taBridge__;
-const pendingOnly = JSON.stringify(await send(archives()));
-sandbox.__taBridge__ = bridge;
-assert.match(pendingOnly, /取回密函/);
-assert.doesNotMatch(pendingOnly, /花盆|旧档暗号/);
-cfg.hideUnresolvedLedger = true;
-cfg.transamArchivePolicy = 'compatible';
-const withoutPending = await send(archives());
-assert.doesNotMatch(JSON.stringify(withoutPending), /取回密函/);
-assert.match(backfill.outgoingText(withoutPending[0]), /钥匙在花盆/);
-assert.match(backfill.outgoingText(withoutPending[1]), /作者视角背景标注/);
-assert.equal(withoutPending.at(-1), player);
-// A converted paragraph must not disappear if nobody is selected to receive recall.
-const row0 = { name: '旁白', mes: '钥匙在花盆。', is_system: true, extra: { ta_big_summary_v1: { batch: 'b', floor: 0 } } };
-const book = { entries: [{ content: row0.mes, extra: { ta_big_summary_v1: { batch: 'b', index: 0, source: [[0, backfill.floorStamp(row0)]] } } }] };
-ctx.chat = [row0, { is_user: true, mes: '开始。' }];
-ctx.chatMetadata = { world_info: 'book' };
-ctx.loadWorldInfo = async () => book;
-const [sourceRow] = backfill.planSources(ctx, 'book', book, true);
-await graph.ingestEvent({
-    event: { id: sourceRow.key, messageId: 0, participants: ['小周'], backfill: {
-        book: 'book', refs: sourceRow.refs, stamp: sourceRow.stamp, usable: true, archiveComplete: true
-    } },
-    facts: [{ id: 'f1', content: row0.mes }],
-    epistemicGrants: [{ npcId: '小周', factId: 'f1', sourceType: 'ACTOR' }]
-});
-assert.equal(backfill.inspectTransamArchive(ctx, 'book', book, graph).converted, 1);
-assert.match(JSON.stringify(await send(archives())), /花盆/);
-ctx.chatMetadata = {};
-cfg.transamArchivePolicy = 'strict';
-ctx.chatId = 'loading';
-assert.deepEqual(await send(archives()), [player], 'do not consult a stale graph');
 ctx.chatId = 'media';
 ctx.name2 = '小周';
 cfg.speakerMode = 'manual';
@@ -152,17 +104,15 @@ const [two] = await send([{ role: 'assistant', content: [
     part('左<ta_user_record>甲</ta_user_record>'), image, part('右<ta_user_record>乙</ta_user_record>')
 ] }]);
 assert.deepEqual(two.content, [part('左'), image, part('右')]);
-const [archiveMedia] = await send([{ role: 'system', content: [part(pending), image, tool] }]);
-assert.deepEqual(archiveMedia.content, [image, tool]);
 
-// The active continuation must not shift to a different floor after a ledger is removed.
+// Active continuation preserves trailing incomplete graph_delta while stripping older complete graph_delta blocks.
 const delta = '<ta_graph_delta>{"facts":[]}';
 const tail = {role:'assistant', content:[part('末句' + delta)]};
-const [old, last] = await send([{ role:'system', content:pending },
+const [old, last] = await send([
     { role:'assistant', content:[part('早先<ta_gra'), image, part('ph_delta>旧图谱</ta_graph_delta>')] }, tail], 'continue');
 assert.deepEqual(old.content, [part('早先'), image]);
 assert.equal(backfill.outgoingText(last), '末句' + delta);
 cfg.enabled = false;
-const unchanged = archives();
+const unchanged = [player];
 assert.equal(await send(unchanged), unchanged);
-console.log('[PASS] Outbound archive settings, split text parts, attachments and continuation');
+console.log('[PASS] Outbound tag stripping, split text parts, attachments and continuation');

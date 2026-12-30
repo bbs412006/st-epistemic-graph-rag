@@ -16,7 +16,6 @@ import { readTurnDeltas } from './graph_ingest.js';
 import { awaitingOpeningReply, browsingOpening, deferOpening, finishOpeningWork, isCardOpening, isOpeningResponse } from './opening_turn.js';
 import { changedTurnConfig, currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { memoryLogStore, recordMemoryOp, traceFlow } from './diagnostics.js';
-import { reconcileTransamSyncState } from './transam_sync_state.js';
 import { getContext } from '../../../extensions.js';
 
 export function floorIdentity(m) {
@@ -383,7 +382,6 @@ export function reconcileAttributionInChat(ctx, floor = null) {
             (result.verified ? ' · 核实公共状态 ' + result.verified + ' 条' : '') +
             (result.preserved ? ' · 保留手动停用 ' + result.preserved + ' 条' : '')
     });
-    reconcileTransamSyncState(ctx, { notify: false });
     return true;
 }
 

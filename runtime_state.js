@@ -116,15 +116,6 @@ export function abortActiveRerank() {
 export const archiveState = {
     backfillJob: null,
     lastBackfillDiagnostics: null,
-    transamReport: null,
-    pendingTransamSync: null,
-    invalidatedTransamBatches: [],
-    coexistChain: Promise.resolve(),
-    coexistController: null,
-    coexistRunning: false,
-    coexistLastError: '',
-    lastTransamSyncResult: null,
-    coexistFailures: new Map(),
 };
 
 export const floorState = {

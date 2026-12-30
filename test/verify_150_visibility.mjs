@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import { analysisSnapshot } from '../analysis_snapshot.js';
-import { buildFloorCoverageIndex, decodeBatch, filterConvertedArchive, floorStamp, mergeBackfillItem } from '../backfill.js';
+import { buildFloorCoverageIndex, decodeBatch, floorStamp, mergeBackfillItem } from '../backfill.js';
 import { applyNpcRepair, buildNpcRepairPrompt } from '../npc_repair.js';
 import { allowSummaryParaphrase, visibleKnowledge } from '../memory_equivalence.js';
 import {
@@ -112,30 +112,4 @@ test('遗忘标记即使带有旧版获知字段也不能成为覆盖回执或�
     assert.equal(allowSummaryParaphrase(fact, graph.knowledgeEdges), false);
     assert.ok(!buildFloorCoverageIndex(graph).usableEvents.has(fact.eventId));
     assert.equal(visibleKnowledge({ knowledgeEdges: graph.knowledgeEdges }, b, fact.id), null);
-});
-
-test('兼容模式过滤对应楼的三红复述及重复待决提醒，保留无关段落', async () => {
-    const graph = await timeline();
-    const key = 'ta_big_summary_v1';
-    const rows = chat.map(row => ({ ...row }));
-    const linked = '陆离曾得知密信的去向。';
-    const independent = '渡口改为早班船。';
-    const source = [[0, floorStamp(rows[0])]];
-    Object.assign(rows[0], { is_system: true, extra: { [key]: { batch: 'a', floor: 0 } } });
-    graph.events.get('turn0').coverageComplete = false;
-    const ctx = {
-        chat: rows, chatId: 'c', chatMetadata: { [key]: { book: 'archive', ownerChatId: 'c' } },
-        loadWorldInfo: async () => ({ entries: [{ content: linked, extra: { [key]: { batch: 'a', index: 0, source } } }] })
-    };
-    const read = async activeNpc => {
-        const data = { type: 'normal', messages: [{ role: 'system', content:
-            '[TRANS-AM CHAT EVENT ARCHIVE]\nTRANS-AM\n\n' + linked + '\n\n' + independent + '\n\n【当前未决定事项】\n' + rumor }] };
-        await filterConvertedArchive(data, ctx, graph, { activeNpc });
-        return data.messages[0].content;
-    };
-    const filtered = await read(b);
-    assert.ok(filtered.includes(independent));
-    assert.ok(!filtered.includes(linked));
-    assert.ok(!filtered.includes(rumor));
-    assert.ok((await read(a)).includes(linked));
 });

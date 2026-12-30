@@ -22,13 +22,6 @@ const IMPORTANCE_LABELS = {
     temp: '临时细节'
 };
 
-const POLICY_LABELS = {
-    coexist: '协同共存（保留大总结+防剧透）',
-    compatible: '智能交接（默认）',
-    annotated: '智能交接并加注',
-    strict: '严格隔离'
-};
-
 const BUILD_MODE_LABELS = {
     hybrid: '混合模式（副接口优先，回退内联）',
     background: '纯后台副接口静默建图',
@@ -472,51 +465,6 @@ function buildCommitmentsSection(graph) {
     };
 }
 
-function buildBackdropsSection(graph) {
-    const items = [];
-    for (const [key, rec] of graph?.coexistBackdrops?.entries() || []) {
-        if (!rec || typeof rec !== 'object') continue;
-        let sourceLabel = key;
-        let batch = '';
-        try {
-            const parsed = JSON.parse(key);
-            if (Array.isArray(parsed) && parsed[0] === 'book') {
-                batch = String(parsed[2] || '');
-                sourceLabel = `批次 ${batch || '?'} · 条目 #${parsed[3] ?? 0}`;
-            } else if (Array.isArray(parsed) && parsed[0] === 'stage') {
-                sourceLabel = `阶段总结 ${parsed[2] || ''}`;
-            }
-        } catch { /* keep raw key */ }
-        const gated = Array.isArray(rec.gatedDetails) ? rec.gatedDetails : [];
-        const allFloors = [...new Set(gated.flatMap(d => Array.isArray(d?.floors) ? d.floors : []).filter(fl => Number.isInteger(fl) && fl >= 0))].sort((a, b) => a - b);
-        const floorLabel = allFloors.length > 1 ? `#${allFloors[0]}–#${allFloors[allFloors.length - 1]}` : (allFloors.length === 1 ? `#${allFloors[0]}` : '');
-        items.push({
-            key,
-            sourceLabel,
-            floorLabel,
-            batch,
-            clean: Boolean(rec.clean),
-            publicBackdrop: clip(rec.publicBackdrop || '', 2400),
-            gatedDetails: gated.map(d => ({
-                text: clip(d?.text || '', 600),
-                factIds: Array.isArray(d?.factIds) ? [...d.factIds] : [],
-                secret: d?.secret !== false
-            })),
-            model: rec.model || '',
-            sourceStamp: rec.sourceStamp || '',
-            factsDigest: rec.factsDigest || '',
-            updatedAt: Number(rec.updatedAt) || 0
-        });
-    }
-    items.sort((a, b) => b.updatedAt - a.updatedAt || a.sourceLabel.localeCompare(b.sourceLabel, 'zh'));
-    return {
-        total: items.length,
-        cleanCount: items.filter(i => i.clean).length,
-        splitCount: items.filter(i => !i.clean).length,
-        items
-    };
-}
-
 function buildLearningSection(graph) {
     const aliases = [];
     for (const [key, val] of graph?.learnedAliases?.entries() || []) {
@@ -713,7 +661,7 @@ function buildChroniclesSection(graph, chat = null) {
     }
     items.sort((a, b) => a.floor - b.floor);
 
-    let missingAssistantFloors = 0;
+    const missingFloors = [];
     if (Array.isArray(chat)) {
         for (let fl = 0; fl < chat.length; fl++) {
             const msg = chat[fl];
@@ -721,7 +669,19 @@ function buildChroniclesSection(graph, chat = null) {
             const hasValid = typeof graph?.hasValidFloorSummary === 'function'
                 ? graph.hasValidFloorSummary(fl, msg)
                 : Boolean(graph?.floorSummaries?.has(fl));
-            if (!hasValid) missingAssistantFloors++;
+            if (!hasValid) {
+                const rawText = String(msg.mes || '')
+                    .replace(/<(?:ta_plan|ta_inner|ta_npc_inner|ta_graph_delta|graph_op|haro_chronicle|thinking|think|thought|cot)\b[^>]*>[\s\S]*?<\/(?:ta_plan|ta_inner|ta_npc_inner|ta_graph_delta|graph_op|haro_chronicle|thinking|think|thought|cot)\s*>/gi, ' ')
+                    .replace(/<\/?[a-z_][^>]*>/gi, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                missingFloors.push({
+                    floor: fl,
+                    codeIndex: formatChronicleCodeIndex(fl),
+                    preview: clip(rawText || '（本楼正文等待提取）', 140),
+                    charCount: rawText.length
+                });
+            }
         }
     }
 
@@ -731,7 +691,8 @@ function buildChroniclesSection(graph, chat = null) {
         publicSegmentCount: items.reduce((sum, item) => sum + item.publicCount, 0),
         privateSegmentCount: items.reduce((sum, item) => sum + item.privateCount, 0),
         manualEditedCount: items.filter(item => item.manualEdited).length,
-        missingAssistantFloors,
+        missingAssistantFloors: missingFloors.length,
+        missingFloors,
         items
     };
 }
@@ -763,7 +724,6 @@ export function buildPersistedDataSnapshot({
     const factsAndEvents = buildFactsAndEventsSection(graph);
     const epistemic = buildEpistemicSection(graph);
     const commitments = buildCommitmentsSection(graph);
-    const backdrops = buildBackdropsSection(graph);
     const chronicles = buildChroniclesSection(graph, chat);
     const learning = buildLearningSection(graph);
     const floors = buildFloorsAndBranchesSection(graph);
@@ -774,7 +734,6 @@ export function buildPersistedDataSnapshot({
         events: factsAndEvents.events,
         edges: epistemic.edges,
         commitments: commitments.items,
-        backdrops: backdrops.items,
         chronicles: chronicles.items
     });
 
@@ -785,28 +744,26 @@ export function buildPersistedDataSnapshot({
     const nc = settings?.nativeChronicle && typeof settings.nativeChronicle === 'object'
         ? settings.nativeChronicle
         : {};
+    const ncEnabled = nc.enabled !== false;
+    const ncKeep = Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5;
+    const ncMax = Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6;
     const settingsSnapshot = {
         enabled: settings?.enabled !== false,
         realtimeBuildMode: settings?.realtimeBuildMode || 'hybrid',
         realtimeBuildLabel: BUILD_MODE_LABELS[settings?.realtimeBuildMode || 'hybrid'] || (settings?.realtimeBuildMode || 'hybrid'),
-        transamArchivePolicy: settings?.transamArchivePolicy || 'compatible',
-        transamArchiveLabel: POLICY_LABELS[settings?.transamArchivePolicy || 'compatible'] || (settings?.transamArchivePolicy || 'compatible'),
-        coexistApiRefine: settings?.coexistApiRefine !== false,
         speakerMode: settings?.speakerMode || 'follow',
         isolationMode: settings?.isolationMode || 'strict',
-        recentWindowSize: Number(settings?.recentWindowSize) || 16,
         topK: Number(settings?.topK) || 8,
         maxPromptChars: Number(settings?.maxPromptChars) || 3200,
         autoCommitments: settings?.autoCommitments !== false,
         consistencyGuard: settings?.consistencyGuard !== false,
         autoJudgeRecall: Boolean(settings?.autoJudgeRecall),
         llmRerank: Boolean(settings?.llmRerank),
-        autoHideCoveredFloors: settings?.autoHideCoveredFloors !== false,
         nativeChronicle: {
-            enabled: nc.enabled !== false,
+            enabled: ncEnabled,
             writeMode: nc.writeMode === 'relay' ? 'relay' : 'combined',
-            keepRecentRawFloors: Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5,
-            recallMaxCount: Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6,
+            keepRecentRawFloors: ncKeep,
+            recallMaxCount: ncMax,
             recallMaxChars: Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000,
             targetMinChars: Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500,
             autoRetryMissing: nc.autoRetryMissing !== false
@@ -862,7 +819,7 @@ export function buildPersistedDataSnapshot({
             totalApis: settingsSnapshot.apis.length,
             providerProfilesCount: settingsSnapshot.providerProfilesCount,
             customPromptsCount: settingsSnapshot.customPromptsCount,
-            policyLabel: settingsSnapshot.transamArchiveLabel,
+            chronicleLabel: ncEnabled ? `原生纪要 · 近${ncKeep}楼` : '原生纪要已停用',
             buildLabel: settingsSnapshot.realtimeBuildLabel
         }
     };
@@ -880,7 +837,6 @@ export function buildPersistedDataSnapshot({
         factsAndEvents,
         epistemic,
         commitments,
-        backdrops,
         chronicles,
         learning,
         floors

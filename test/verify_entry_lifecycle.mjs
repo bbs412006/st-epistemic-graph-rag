@@ -201,9 +201,8 @@ assert.match(prompts.get('epistemic_graph_rag') || '', /沈星把剧本锁进了
     assert.deepEqual(g.sceneFloorVisibility(1, cast, edited).lines, []);
     assert.deepEqual(g.sceneFloorVisibility(1, [...cast,'林雾'], raw[1]).lines, []);
     assert.deepEqual(g.sceneFloorVisibility(1, [], raw[1]).lines, []);
-    for (const policy of ['compatible','annotated','strict']) {
-        Object.assign(s, { speakerMode: 'follow', transamArchivePolicy: policy,
-            isolationMode: policy === 'strict' ? 'strict' : 'cache_friendly' });
+    for (const isolationMode of ['cache_friendly', 'strict']) {
+        Object.assign(s, { speakerMode: 'follow', isolationMode });
         const copy = raw.slice();
         await interceptor(copy, 8192, () => {}, 'normal');
         assert.equal(copy[1].mes, mixed);
@@ -218,7 +217,6 @@ assert.match(prompts.get('epistemic_graph_rag') || '', /沈星把剧本锁进了
             {role:'assistant', __taFloor:1, content:raw[1].mes},
             {role:'system', __taHistoryBackfilled:true, __taHaroScoped:true,
                 content:'【早先历史摘要补充】\n[#1 AI] '+secret+'\n[#2 AI] '+personal},
-            {role:'system', content:'[TRANS-AM CHAT EVENT ARCHIVE]\n' + secret},
             {role:'user', content:raw[2].mes}
         ]};
         await sandbox.filterOutgoingArchive(data);
@@ -246,7 +244,7 @@ assert.match(prompts.get('epistemic_graph_rag') || '', /沈星把剧本锁进了
     }
     Object.keys(s).forEach(k => delete s[k]);
     Object.assign(s, saved);
-    console.log('[PASS] Scene history, compacted records, backfill and archive retain only common evidence');
+    console.log('[PASS] Scene history, compacted records and backfilled history retain only common evidence');
 }
 
 

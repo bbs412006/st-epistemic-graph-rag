@@ -231,7 +231,7 @@ test('后台仍持有当前回复和对应玩家原文时，预览与回填都�
     await env.preview([2], [0]);
 });
 
-test('三红同步和智能补缺共用开局正文，已回填后不重复请求', async () => {
+test('开局正文和智能补缺共用开局规则，已回填后不重复请求', async () => {
     const env = await fixture(3);
     const { ctx, actions, settings } = env;
     settings.includeTags = 'ta_zh';
@@ -244,18 +244,15 @@ test('三红同步和智能补缺共用开局正文，已回填后不重复请�
     assert.equal(actions.previewFloor(2).status, 'matched');
     const plan = await env.preview([0, 2], []);
     assert.deepEqual([...plan.emptyFloors], []);
-    const report = await actions.syncTransam();
-    assert.equal(report.syncOutcome, 'synced');
-    assert.deepEqual(env.requested.splice(0), [quote(0), quote(2)]);
+    await env.run([quote(0), quote(2)]);
     assert.equal(actions.getState().skipSummary, '');
     await env.preview([], [0, 2]);
     await env.run([]);
-    assert.equal((await actions.syncTransam()).syncOutcome, 'already_covered');
     assert.deepEqual(env.requested, []);
     env.verify([0, 2]);
 });
 
-test('三红大总结混合归档回填无标签开场白，重叠引用只算一次，用户楼不发请求', async () => {
+test('混合归档回填无标签开场白，重叠引用只算一次，用户楼不发请求', async () => {
     const env = await fixture(4);
     const {ctx, actions, settings} = env;
     settings.includeTags = 'ta_zh';
@@ -269,27 +266,22 @@ test('三红大总结混合归档回填无标签开场白，重叠引用只算�
     const plan = await env.preview([0,2], []);
     assert.deepEqual([...plan.userFloors],[1]);
     assert.deepEqual([...plan.emptyFloors],[3]);
-    const report = await actions.syncTransam();
-    assert.deepEqual(env.requested.splice(0),[quote(0),quote(2)]);
-    assert.deepEqual([...report.gapFloors],[3]);
+    await env.run([quote(0), quote(2)]);
     assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#3）');
     assert.doesNotMatch(actions.getState().progress,/未命中正文包含规则/,'回填状态卡只显示一次跳过提示');
     assert.equal(actions.getState().diagnostics.skippedFloors.length,1);
     assert.equal(env.graph.coveredFloors.has(1),false);
-    await env.run([], 'transam_gaps');
-    assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#3）');
     ctx.chat[3].mes = row(3).mes;
     archive(ctx,[0,1,2,3]);
-    assert.equal((await actions.syncTransam()).syncOutcome,'synced');
-    assert.deepEqual(env.requested.splice(0),[quote(3)]);
+    await env.run([quote(3)]);
     assert.equal(actions.getState().skipSummary,'');
-    assert.equal((await actions.syncTransam()).syncOutcome,'already_covered');
+    await env.run([]);
     assert.equal(env.requested.length,0);
 });
 
-test('归档仅含用户楼时不产生补缺、空楼或虚假覆盖，也不删除原始摘要', async () => {
+test('归档仅含用户楼时不产生补缺、空楼或虚假覆盖', async () => {
     const env=await fixture(2);
-    const {ctx,actions,graph}=env;
+    const {ctx,graph}=env;
     ctx.chat.forEach(m => {m.is_user=true});
     archive(ctx,[0,1]);
     const plan = await env.preview([],[]);
@@ -297,16 +289,8 @@ test('归档仅含用户楼时不产生补缺、空楼或虚假覆盖，也不�
     assert.deepEqual([...plan.emptyFloors],[]);
     assert.equal(plan.archiveUnits,0);
     await env.run([]);
-    const report=await actions.syncTransam();
-    assert.equal(report.syncOutcome,'input_only');
-    assert.equal(report.converted,0);
-    assert.equal(report.pending,0);
-    assert.deepEqual([...report.gapFloors],[]);
     assert.deepEqual(env.requested,[]);
     assert.equal(graph.coveredFloors.size,0);
-    const data={type:'normal',messages:[{role:'system',content:'[TRANS-AM CHAT EVENT ARCHIVE]\nSUMMARY\n\n阿宁外出。'}]};
-    await backfill.filterConvertedArchive(data,ctx,graph);
-    assert.ok(data.messages[0].content.includes('阿宁外出。'));
 });
 
 test('用户输入只作归档核验依据，不触发整段回退，真实助手第 1 楼仍应检查', async () => {
@@ -316,14 +300,13 @@ test('用户输入只作归档核验依据，不触发整段回退，真实助�
     for(const i of [0,2,3])ctx.chat[i].is_user=true;
     ctx.chat[1].mes='助手缺少正文标签';
     archive(ctx,[0,1,2,3]);
-    await env.run([], 'transam_gaps');
+    await env.run([]);
     assert.equal(actions.getState().skipSummary,'1 条助手消息未命中正文包含规则（#1）');
     ctx.chat[1].mes=row(1).mes;
     archive(ctx,[0,1,2,3]);
     const plan=await env.preview([1],[]);
     assert.equal(plan.archiveUnits,0);
     await env.run([quote(1)]);
-    await env.run([], 'transam_gaps');
     const book=await ctx.loadWorldInfo();
     assert.equal(backfill.bookSources('summary',book,ctx.chat).length,1);
     ctx.chat[2].mes='改写了用户原文';
@@ -363,16 +346,6 @@ test('当前折叠备份丢失只代表无法核验，不能据此删除或重�
     env.verify([0]);
 });
 
-test('三红缺口同步已提取的两楼不能被同一归档的一句摘要替换', async () => {
-    const env = await fixture(2);
-    archive(env.ctx, [0, 1]);
-    await env.run([quote(0), quote(1)], 'transam_gaps');
-    env.verify([0, 1]);
-    await env.preview([], [0, 1]);
-    await env.run([]);
-    env.verify([0, 1]);
-});
-
 test('世界书归档从两个分片缩短到一个时，撤掉不再存在的末段及其知情授权', async () => {
     const env = await fixture(2);
     archive(env.ctx, [0, 1]);
@@ -387,26 +360,7 @@ test('世界书归档从两个分片缩短到一个时，撤掉不再存在的�
     assert.equal(env.graph.events.has(removed.eventId), false);
     assert.equal(env.graph.knowledgeEdges.get('阿宁').has(removed.id), false);
     assert.deepEqual([...env.graph.facts.values()].map(f => f.content), [original]);
-    assert.equal(backfill.inspectTransamArchive(env.ctx, 'summary', book, env.graph).stale, 0);
     await env.run([], 'book');
-});
-
-test('三红归档原文改写后即使新提取为空，也要撤掉旧事实并保留其他楼', async () => {
-    const env = await fixture(2);
-    archive(env.ctx, [0, 1]);
-    await env.run([quote(0), quote(1)], 'transam_gaps');
-    const old = [...env.graph.facts.values()].find(f => f.content === quote(1));
-    env.ctx.chat[1].mes = row(8).mes;
-    archive(env.ctx, [0, 1]);
-    env.empty.add(quote(8));
-    await env.run([quote(8), '阿宁外出。'], 'transam_gaps');
-    assert.equal(env.graph.facts.has(old.id), false);
-    assert.equal(env.graph.knowledgeEdges.get('阿宁').has(old.id), false);
-    assert.deepEqual([...env.graph.facts.values()].map(f => f.content).sort(), [quote(0), '阿宁外出。'].sort());
-    await env.preview([1], [0]);
-    env.empty.clear();
-    await env.run([quote(8)], 'transam_gaps');
-    await env.preview([], [0, 1]);
 });
 
 test('旧楼只剩 ta_record 且世界书来源可核实时，智能补缺回退到对应摘要', async () => {
@@ -435,7 +389,7 @@ test('回填保存后静默删楼并立即重载，按存档指纹恢复其余�
     env.verify([0, 1, 2], [0, 2, 3]);
 });
 
-test('混合归档缺一楼原文时，智能补缺和三红同步均不能用整段摘要绕过用户正文筛选', async () => {
+test('混合归档缺一楼原文时，智能补缺不能用整段摘要绕过用户正文筛选', async () => {
     const env = await fixture(3);
     const { ctx } = env;
     // Floor 0 is intentionally filtered, floor 1 has lost its original, and
@@ -452,7 +406,6 @@ test('混合归档缺一楼原文时，智能补缺和三红同步均不能用�
     const plan = await env.preview([2], []);
     assert.equal(plan.archiveUnits, 0);
     await env.run([quote(2)]);
-    await env.run([], 'transam_gaps');
     env.verify([2]);
     await env.preview([], [2]);
 });
@@ -622,7 +575,6 @@ test('归档与原文证据同句时仅授予一次，失效摘要不影响独�
     const [fact] = graph.facts.values();
     graph.markTransamBatchInvalidated('part', [0]);
     assert.ok(!graph.isFactSourceDeleted(fact));
-    assert.equal(backfill.inspectTransamArchive(ctx, 'summary', book, graph).stale, 0);
     await env.run([]);
     graph.invalidateChangedSources(0, 'changed');
     assert.ok(graph.isFactSourceDeleted(fact), '原文本身改动后必须失效');

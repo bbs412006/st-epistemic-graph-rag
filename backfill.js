@@ -31,4 +31,3 @@ export { confirmedCandidate, buildFloorCoverageIndex, completeBackfillUnit, sett
 export { assessTransamSourceCoverage, assessFloorsRealtimeCoverage, planTransamGapSources, openGraphThreads,
     inspectTransamArchive, acceptTransamArchiveGaps } from './archive_coverage.js';
 export { outgoingText, isTransAmAuxiliaryMessage, replaceOutgoingText } from './outgoing_text.js';
-export { filterConvertedArchive } from './archive_delivery.js';

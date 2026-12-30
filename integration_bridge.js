@@ -6,8 +6,7 @@ import { buildConnectionPaused } from './task_recovery.js';
 import { graph } from './runtime_session.js';
 import { backgroundSuspended, beginLinkedStage, turnBusy } from './turn_lifecycle.js';
 import { resolveActiveNpc } from './writing_context.js';
-import { archiveState, buildState, promptState, storeState, uiHooks } from './runtime_state.js';
-import { findHaroHiddenBlockingTransAm } from './ghost_hide.js';
+import { archiveState, buildState, promptState, storeState } from './runtime_state.js';
 import { prepareScope, acquireAnalysis, failedTail, hasSettledReply, prepareAnalysis, scopedReadiness } from './task_readiness.js';
 import { realtimeEventAt } from './turn_identity.js';
 import { pendingSilentTurn, silentFailureMatches, turnEvidence } from './turn_source.js';
@@ -22,7 +21,6 @@ import { openMemoryCenter } from './memory_panel.js';
 export function syncHaroBridgeState() {
     const ctx = getContext() || {};
     const s = getSettings();
-    const taPresenceForBridge = detectTransAmPresence(ctx, globalThis);
     const hasSubApiForBuild = (s.summaryApi?.mode || 'tavern') !== 'tavern' && !buildConnectionPaused(s) && !s.pauseBackground;
     const realtimeBuildMode = ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid';
     const inlineBuildEnabled = (s.enabled !== false) && !(realtimeBuildMode === 'background' && hasSubApiForBuild);
@@ -40,15 +38,11 @@ export function syncHaroBridgeState() {
         npcCount: activeNpcCount(),
         archivedNpcCount: graph.archivedNpcs?.size || 0,
         coveredFloorCount: graph.coveredFloors.size,
-        pendingSync: archiveState.pendingTransamSync?.chatId === currentChatId() ? archiveState.pendingTransamSync : null,
-        // 第二轮#20: 仅在检测到三红时统计阻塞楼层
-        blockingHiddenCount: (taPresenceForBridge.detected && !taPresenceForBridge.patched) ? findHaroHiddenBlockingTransAm(ctx.chat).length : 0,
-        invalidatedCount: archiveState.invalidatedTransamBatches.filter(b => b.chatId === currentChatId()).length
+        chronicleCount: graph.floorSummaries?.size || 0
     };
     publishHaroBridge({
         ...status,
         emitsEnabledChange: true,
-        historyWindowOwner: s.transamWindowOwner === 'haro' ? 'haro' : 'auto',
         stageWriting(data, { chatId, resolve, report }) {
             if (!data || typeof data !== 'object' || !chatId || chatId !== currentChatId() ||
                 chatId !== promptState.lastInterceptorSnapshot?.chatId || promptState.storyPlans.has(data) ||
@@ -100,12 +94,11 @@ export function syncHaroBridgeState() {
         recentNarrativeRows,
         status: () => ({ ...status, enabled:getSettings().enabled !== false, activeNpc:resolveActiveNpc(),
             analysisAccess:getSettings().analysisAccess, busy: turnBusy(currentChatId()), chatId: currentChatId(),
-            factCount:graph.facts.size, npcCount:activeNpcCount(), archivedNpcCount:graph.archivedNpcs?.size || 0, coveredFloorCount:graph.coveredFloors.size }),
+            factCount:graph.facts.size, npcCount:activeNpcCount(), archivedNpcCount:graph.archivedNpcs?.size || 0,
+            coveredFloorCount:graph.coveredFloors.size, chronicleCount:graph.floorSummaries?.size || 0 }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }
-        },
-        syncTransam: () => uiHooks.wandActions.syncTransam(),
-        inspectTransam: () => uiHooks.wandActions.inspectTransam()
+        }
     }, globalThis);
     dispatchBridgeEvent('haro:status', status, globalThis);
     return status;

@@ -463,7 +463,7 @@ function _wtInjectMemoryAndTrimHistory({
     }
 
     // Native Per-Floor Chronicles NEVER mutate msg.is_system; chat rows stay 100% visible in SillyTavern.
-    if (!nativeChronicleActive && !coordinated && (!taPresence.detected || s.transamWindowOwner === 'haro') &&
+    if (!nativeChronicleActive && !coordinated && !taPresence.detected &&
         s.autoHideCoveredFloors && Array.isArray(rawChat) && context?.chatId === storeState.activeGraphChatId) {
         const hideSource = replacing && tailIsAssistant ? rawChat.slice(0, targetFloor) : rawChat;
         const targets = computeSteppedHideTargets(hideSource, graph, {
@@ -478,12 +478,13 @@ function _wtInjectMemoryAndTrimHistory({
     }
 
     // #3: 必须先按原始 precomputedFloors 完成已覆盖旧楼裁剪（含原生纪要非隐藏出站裁剪），再合并连续不在场占位，防止下标错位误删未覆盖楼层
-    if (!coordinated && (cutoff > 0 || (chronicleTrimmableFloors && chronicleTrimmableFloors.size > 0))) {
-        const legacyLimit = Math.min(Math.max(0, cutoff), chat.length);
+    const hasChronicleTrim = Boolean(chronicleTrimmableFloors && chronicleTrimmableFloors.size > 0);
+    if (hasChronicleTrim || (!coordinated && cutoff > 0)) {
+        const legacyLimit = !coordinated ? Math.min(Math.max(0, cutoff), chat.length) : 0;
         for (let i = chat.length - 1; i >= 0; i--) {
             const fl = precomputedFloors[i];
             const trimByChronicle = Boolean(chronicleTrimmableFloors?.has(fl));
-            const trimByLegacy = i < legacyLimit && graph.isCoveredFloor(fl, chat[i], rawChat);
+            const trimByLegacy = !coordinated && i < legacyLimit && graph.isCoveredFloor(fl, chat[i], rawChat);
             if (trimByChronicle || trimByLegacy) {
                 chat.splice(i, 1);
             }
@@ -546,6 +547,7 @@ function _wtRecordTurnReceipt({
         ...(chronicleMeta?.chronicleCount > 0 ? {
             chronicleCount: chronicleMeta.chronicleCount,
             chronicleChars: chronicleMeta.chronicleChars,
+            chronicleTokens: Math.ceil((Number(chronicleMeta.chronicleChars) || 0) * 0.65),
             chronicleFloors: chronicleMeta.chronicleFloors,
             chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0
         } : {}),
@@ -783,9 +785,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const expectedPersona = personaStamp(context);
     const followState = writingPerspective(context, s, chat);
     const { activeNpc, resolvedNpc, isSceneMode } = followState;
-    // 尚未选定发言角色时仍要执行严格归档过滤和隐藏待决提醒。
-    if (!isSceneMode && !activeNpc && s.transamArchivePolicy !== 'strict' && !s.hideUnresolvedLedger &&
-        !detectTransAmPresence(context, globalThis).patched) return;
+    if (!isSceneMode && !activeNpc && !detectTransAmPresence(context, globalThis).patched) return;
 
     if (event_types.CHAT_COMPLETION_SETTINGS_READY) {
         eventSource.makeLast?.(event_types.CHAT_COMPLETION_SETTINGS_READY, filterOutgoingArchive);
@@ -878,7 +878,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, effectivePreCutoff, resolvedNpc, isSceneMode, s, graph, preFirstNarrative);
 
     const ncState = _wtNativeChronicleState(graph, s);
-    const chronicleTrimmableFloors = (ncState.active && !coordinatedPre)
+    const chronicleTrimmableFloors = ncState.active
         ? _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, ncState.keepRecentRaw)
         : new Set();
     if (chronicleTrimmableFloors.size > 0) {
@@ -1043,7 +1043,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         chat, rawChat, precomputedFloors, graph, context, s, type, historyType, replacing, targetFloor,
         tailIsAssistant, totalMessages, isSceneMode, resolvedNpc, sceneNpcs, usedPresentNpcs, taPresence, firstNarrative
     });
-    if (!coordinated && chronicleTrimmableFloors.size > 0 && windowFloors instanceof Set) {
+    if (chronicleTrimmableFloors.size > 0 && windowFloors instanceof Set) {
         for (const fl of chronicleTrimmableFloors) windowFloors.delete(fl);
     }
 

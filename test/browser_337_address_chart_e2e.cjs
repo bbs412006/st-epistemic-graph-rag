@@ -290,9 +290,14 @@ async function runViewport(browser, width, theme) {
             `${tag}: clicking 最新 must restore live selfTitle 自称「朕」`
         );
 
-        // 5. Persisted Data Explorer (`data` tab -> `actors`): displays selfTitle badge and searches by it
-        await panel.locator('.egm-tab[data-tab="data"]').click();
+        // 5. Persisted Data Explorer (inside Settings -> dataExplorer fold -> `actors`): displays selfTitle badge and searches by it
+        await panel.locator('.egm-tab[data-tab="settings"]').click();
         await page.waitForTimeout(80);
+        const dataFold = panel.locator('[data-fold="dataExplorer"]');
+        if (!(await dataFold.evaluate(el => el.open))) {
+            await dataFold.locator('> summary').click();
+            await page.waitForTimeout(80);
+        }
         await panel.locator('[data-action="setDataSection"][data-data-section="actors"]').first().click();
         await page.waitForTimeout(60);
 
@@ -352,8 +357,12 @@ async function runViewport(browser, width, theme) {
         await checkNoOverflow(page, `${tag}/relation-chart-variants`);
 
         // Data Explorer searches and renders occasional variants
-        await panel.locator('.egm-tab[data-tab="data"]').click();
+        await panel.locator('.egm-tab[data-tab="settings"]').click();
         await page.waitForTimeout(80);
+        if (!(await dataFold.evaluate(el => el.open))) {
+            await dataFold.locator('> summary').click();
+            await page.waitForTimeout(80);
+        }
         await panel.locator('[data-action="setDataSection"][data-data-section="actors"]').first().click();
         await page.waitForTimeout(60);
         await panel.locator('[data-data="search"]').fill('沈姑娘');

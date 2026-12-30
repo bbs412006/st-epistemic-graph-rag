@@ -1,44 +1,73 @@
 // Haro runtime · Read models for the panel and author edits.
-import { recentNarrativeStart } from './history_window.js';
 import { graph, storage } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
-import { taskRegistry, archiveState, buildState, jobState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
+import { taskRegistry, archiveState, buildState, chronicleState, jobState, panelState, promptState, storeState, uiHooks } from './runtime_state.js';
 import { bindCurrentPersona, relationStamp, silentFailureMatches } from './turn_source.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { buildLiveActivities, recordMemoryOp } from './diagnostics.js';
 import { currentChatId, getSettings } from './runtime_config.js';
-import { followupScope } from './followup_review.js';
-import { ownedLegacyBook } from './followup_legacy.js';
-import { summaryBook } from './floor_source.js';
-import { countGhostHiddenFloors, findHaroHiddenBlockingTransAm } from './ghost_hide.js';
+import { countGhostHiddenFloors } from './ghost_hide.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { resolveActiveNpc } from './writing_context.js';
 import { isSilentFailureResolvedByCoverage } from './task_recovery.js';
 import { listAddressFormsForNpc } from './persona_link.js';
+import { isReadableChatRow } from './floor_source.js';
 
 /* ---------------------------- 面板 -------------------------------- */
-// A connected preset can own trimming without having an active recent window.
-// Read live settings even with no chat, but never promise protection from a
-// version string, saved chat mark or configured size alone.
-export function historyInspector(presence, chat, settings) {
-    const live = Boolean(presence.live);
-    const haroOwns = settings.enabled !== false && settings.transamWindowOwner === 'haro';
-    const scriptReady = typeof presence.recentWindowStart === 'function';
-    const direct = typeof presence.bridge?.openHistorySettings === 'function';
+export function historyInspector(presence) {
+    const live = Boolean(presence?.live);
     return {
-        detected: presence.detected, live, patched: presence.patched,
-        kernelDetected: presence.kernelDetected, kernel: presence.kernel,
-        presetVersion: presence.presetVersion, activeTier: presence.activeTier,
-        tierColor: presence.tierColor, mvuMode: presence.mvuMode || '',
-        historyFloors: presence.historyFloors, historyFold: presence.historyFold,
-        historyStepped: presence.historyStepped, historyUi: presence.historyUi,
-        historyShowRecord: presence.historyShowRecord, scriptReady,
-        canOpenHistory: direct || (live && typeof globalThis.__TA_REQUEST_VARIATION_V1__?.openPanel === 'function'),
-        hasRows: Boolean(chat?.length),
-        recentNarrative: settings.enabled !== false &&
-            recentNarrativeStart(presence, chat, 'normal', settings) !== null,
-        modules: presence.modules, busy: presence.busy,
-        coordinated: live && !haroOwns
+        detected: Boolean(presence?.detected), live, patched: Boolean(presence?.patched),
+        kernelDetected: Boolean(presence?.kernelDetected), kernel: presence?.kernel,
+        presetVersion: presence?.presetVersion || '', activeTier: presence?.activeTier || '',
+        tierColor: presence?.tierColor || '', mvuMode: presence?.mvuMode || '',
+        modules: presence?.modules || {}, busy: Boolean(presence?.busy)
+    };
+}
+
+function summarizeChroniclesInspector(rawChat, settings) {
+    const nc = settings?.nativeChronicle && typeof settings.nativeChronicle === 'object'
+        ? settings.nativeChronicle
+        : {};
+    const summaries = graph?.floorSummaries instanceof Map ? graph.floorSummaries : new Map();
+    let totalChars = 0;
+    let manualEditedCount = 0;
+    let privateFloorCount = 0;
+    for (const rec of summaries.values()) {
+        if (!rec || typeof rec !== 'object') continue;
+        totalChars += Number(rec.totalChars) || 0;
+        if (rec.manualEdited) manualEditedCount++;
+        if (Array.isArray(rec.segments) && rec.segments.some(seg => seg?.visibility === 'private' && String(seg?.text || '').trim())) {
+            privateFloorCount++;
+        }
+    }
+    const missingFloors = [];
+    if (Array.isArray(rawChat)) {
+        for (let fl = 0; fl < rawChat.length; fl++) {
+            const msg = rawChat[fl];
+            if (!isReadableChatRow(msg, { allowArchived: true, allowUser: false })) continue;
+            if (typeof msg.mes !== 'string' || !msg.mes.trim()) continue;
+            const valid = typeof graph?.hasValidFloorSummary === 'function'
+                ? graph.hasValidFloorSummary(fl, msg)
+                : summaries.has(fl);
+            if (!valid) missingFloors.push(fl);
+        }
+    }
+    return {
+        enabled: nc.enabled !== false,
+        writeMode: nc.writeMode === 'relay' ? 'relay' : 'combined',
+        keepRecentRawFloors: Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5,
+        recallMaxCount: Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6,
+        recallMaxChars: Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000,
+        targetMinChars: Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500,
+        total: summaries.size,
+        totalChars,
+        manualEditedCount,
+        privateFloorCount,
+        missingCount: missingFloors.length,
+        missingFloors,
+        running: Boolean(chronicleState?.running || chronicleState?.backfillJob),
+        lastError: String(chronicleState?.lastError || '')
     };
 }
 
@@ -158,13 +187,10 @@ export function inspectNpcAddressForms(npcId, floor = null) {
 export function buildInspectorState(legacyVectorCount) {
     const ctx = getContext() || {};
     const rawChat = ctx.chat;
+    const settings = getSettings();
     const { pluginHidden, totalHidden } = countGhostHiddenFloors(rawChat);
     const taPresence = detectTransAmPresence(ctx, globalThis);
-    const blockingHiddenFloors = taPresence.detected ? findHaroHiddenBlockingTransAm(rawChat) : [];
-    const blockingHiddenNeedsAction = Boolean(taPresence.detected && !taPresence.patched && blockingHiddenFloors.length > 0);
     const cid = currentChatId();
-    const curPendingSync = archiveState.pendingTransamSync?.chatId === cid ? archiveState.pendingTransamSync : null;
-    const curInvalidated = archiveState.invalidatedTransamBatches.filter(b => b.chatId === cid);
     const curTokenBreakdown = promptState.lastTokenBreakdown?.chatId === cid ? promptState.lastTokenBreakdown : null;
     const protagonist = bindCurrentPersona(ctx);
     const activeProtag = protagonist && graph.npcs.has(protagonist.id) && !graph.isNpcArchived?.(protagonist.id) ? protagonist : null;
@@ -187,7 +213,7 @@ export function buildInspectorState(legacyVectorCount) {
         workflow: {
             tasks:taskRegistry.snapshot(cid),
             liveActivities: buildLiveActivities(cid),
-            paused:getSettings().pauseBackground===true, pending:buildState.silentExtractJobs.size+buildState.deferredSilentJobs.size,
+            paused:settings.pauseBackground===true, pending:buildState.silentExtractJobs.size+buildState.deferredSilentJobs.size,
             phase:jobState.turnActivity?.chatId===cid?jobState.turnActivity.phase:'',
             revision:storeState.activeGraphRevision, saved:storeState.unsavedGraph===cid ? 'failed':storage.memoryOnly ? 'session':storeState.backendSyncStatus
         },
@@ -221,22 +247,9 @@ export function buildInspectorState(legacyVectorCount) {
         coveredFloorCount: graph.coveredFloors.size,
         pluginHiddenCount: pluginHidden,
         totalHiddenCount: totalHidden,
-        autoHideCoveredFloors: Boolean(getSettings().autoHideCoveredFloors),
-        transam: {
-            ...historyInspector(taPresence, rawChat, getSettings()),
-            followupImport: graph.followupImport && graph.followupImport.scope === followupScope(cid, ownedLegacyBook(ctx))
-                ? {...graph.followupImport} : null,
-            book: summaryBook(ctx),
-            blockingHiddenFloors,
-            blockingHiddenNeedsAction,
-            pendingSync: curPendingSync,
-            invalidatedBatches: curInvalidated,
-            coexistRunning: Boolean(archiveState.coexistRunning),
-            coexistLastError: String(archiveState.coexistLastError || ''),
-            cachedBackdropCount: graph.coexistBackdrops?.size || 0,
-            lastSyncResult: archiveState.lastTransamSyncResult?.chatId === cid ? archiveState.lastTransamSyncResult : null,
-            report: archiveState.transamReport?.chatId === cid ? archiveState.transamReport : null
-        },
+        autoHideCoveredFloors: Boolean(settings.autoHideCoveredFloors),
+        chronicles: summarizeChroniclesInspector(rawChat, settings),
+        transam: historyInspector(taPresence),
         tokenBreakdown: curTokenBreakdown,
         backendSyncStatus: storeState.backendSyncStatus,
         backendSyncBytes: storeState.backendSyncBytes,

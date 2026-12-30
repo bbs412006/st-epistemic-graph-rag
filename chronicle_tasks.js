@@ -18,7 +18,6 @@ import { boundedTurnWait, createLinkedAbort } from './turn_lifecycle.js';
 import { currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { graph } from './runtime_session.js';
 import { chronicleState, runtimeBus, storeState, uiHooks } from './runtime_state.js';
-import { detectTransAmPresence } from './transam_bridge.js';
 
 const CHRONICLE_TASK_TIMEOUT_MS = 120000;
 const CHRONICLE_DEFAULT_DEBOUNCE_MS = 600;
@@ -31,8 +30,6 @@ const CHRONICLE_SKIP_MESSAGES = {
     tavern_only: '未配置独立副 API（记忆分析或建图接口），无法在后台单独生成纪要',
     incomplete_api: '纪要生成接口配置不完整（请先选择连接档或填写 Base URL 与模型名）',
     no_chat: '当前聊天的图谱尚未载入',
-    busy: '三红大总结正在运行，请稍后重试',
-    transam_coordinated: '三红历史窗口协同生效中，自动纪要已让位于三红总结',
     already_running: '每楼纪要补齐任务正在运行中',
     empty_floor: '该楼层无可读剧情正文',
     manual_protected: '该楼层纪要已人工编辑，已跳过自动覆盖',
@@ -41,9 +38,8 @@ const CHRONICLE_SKIP_MESSAGES = {
     aborted: '生成已取消或聊天已切换'
 };
 
-export function isTransAmChronicleCoordinated(ctx = getContext(), settings = getSettings()) {
-    if (settings?.transamWindowOwner === 'haro') return false;
-    return Boolean(detectTransAmPresence(ctx, globalThis).live);
+export function isTransAmChronicleCoordinated() {
+    return false;
 }
 
 function chronicleConfigComplete(cfg) {
@@ -247,18 +243,6 @@ async function chronicleRunSingleFloor(chatId, floor, {
     const cid = chatId || ctx?.chatId || '';
     if (!cid || cid !== currentChatId() || cid !== storeState.activeGraphChatId) {
         return { ok: false, skipped: true, floor, reason: 'no_chat', error: CHRONICLE_SKIP_MESSAGES.no_chat };
-    }
-    if (!manual && isTransAmChronicleCoordinated(ctx, settings)) {
-        return {
-            ok: false,
-            skipped: true,
-            floor,
-            reason: 'transam_coordinated',
-            error: CHRONICLE_SKIP_MESSAGES.transam_coordinated
-        };
-    }
-    if (!manual && detectTransAmPresence(ctx, globalThis).busy) {
-        return { ok: false, skipped: true, floor, reason: 'busy', error: CHRONICLE_SKIP_MESSAGES.busy };
     }
 
     const input = chronicleCollectFloorInput(ctx, floor, settings);
@@ -504,7 +488,6 @@ export function scheduleFloorChronicle(chatId, floor, {
         if (!resolveChronicleProvider(settings, { manual: false }).ok) return false;
 
         const ctx = getContext();
-        if (isTransAmChronicleCoordinated(ctx, settings)) return false;
         const msg = ctx?.chat?.[floor];
         if (!isReadableChatRow(msg, { allowArchived: true, allowUser: false })) return false;
         if (chronicleShouldSkipExisting(floor, msg, { force, retryTruncated })) return false;

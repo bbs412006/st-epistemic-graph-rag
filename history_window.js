@@ -23,9 +23,7 @@ export function recentNarrativeStart(presence, rows, type, settings) {
     try {
         const first = presence.recentWindowStart(count);
         if (!Number.isSafeInteger(first) || first < 0 || first >= count) return null;
-        if (settings.transamWindowOwner !== 'haro') return first;
-        const start = Math.max(0, count - Math.max(4, Number(settings.recentWindowSize) || 16));
-        return settings.steppedWindow ? Math.floor(start / 6) * 6 : start;
+        return first;
     } catch { return null; } // e.g. a preset was unloaded during generation
 }
 

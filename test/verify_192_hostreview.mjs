@@ -141,7 +141,8 @@ test('旧书首次接管共用一次读取，未确认内容留在原书，重�
     const event=wandActions.getLogs().entries.find(e=>e.opType==='followup_review');
     assert.equal(event.stats.skipped,1);
     assert.equal(event.stats.duplicates,1);
-    assert.match(panel.querySelector('[data-state="followupOwner"]').textContent,/补入 2 条.*未确认 1 条/);
+    assert.equal(graph.followupImport.applied,2);
+    assert.equal(graph.followupImport.total,4);
     const reloaded=new LongTermEpistemicGraph();
     reloaded.deserialize(stripEmbeddingsFromSerialized(saves[0]));
     assert.equal(reloaded.followupImport.total,4);

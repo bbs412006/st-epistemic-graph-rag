@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EmbeddingService } from '../embedding_service.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
 import {
-    floorStamp, summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules, filterConvertedArchive,
+    floorStamp, summaryBook, planSources, nextBatch, decodeBatch, updateCoverage, extractionRules,
     extractJsonPayload, sanitizeJsonStringControls, repairUnescapedInnerQuotes, detectRefusalText,
     encodeUnicodeEscapes, buildEscapedBackfillPrompt, previewBackfillFloor, formatBackfillSkipSummary,
     compileBackfillStoryFilter
@@ -92,21 +92,6 @@ coverage.events.set('src', { backfill: { stamp: 'stamp', usable: false } });
 updateCoverage(coverage, batch);
 assert.equal(coverage.coveredFloors.has(1), false, 'book receipt without usable extraction does not cover raw history');
 assert.equal(coverage.coveredFloors.has(2), false, 'unprocessed old floors remain uncovered');
-
-const archiveMessage = { role: 'system', content: `[TRANS-AM CHAT EVENT ARCHIVE]\nTRANS-AM L1\n\n${valid.content}\n\n【当前未决定事项】\nkeep this pending ledger` };
-const settingsMessage = { role: 'system', content: 'unrelated settings' };
-const archiveData = { type: 'normal', messages: [archiveMessage, settingsMessage] };
-const archiveCtx = { ...ctx, async loadWorldInfo() { return activeBook; } };
-const archiveGraph = makeGraph();
-addVerifiedReceipt(archiveGraph, planned[0]);
-await filterConvertedArchive(archiveData, archiveCtx, archiveGraph);
-assert.equal(archiveMessage.content.includes(valid.content), false, 'validated converted archive paragraph is removed');
-assert.match(archiveMessage.content, /keep this pending ledger/, 'pending ledger survives archive cleanup');
-assert.equal(archiveData.messages[1], settingsMessage, 'unrelated settings message is preserved');
-const unreceipted = { role: 'system', content: `[TRANS-AM CHAT EVENT ARCHIVE]\nTRANS-AM L1\n\n${valid.content}` };
-const untouchedData = { type: 'normal', messages: [unreceipted] };
-await filterConvertedArchive(untouchedData, archiveCtx, { events: new Map() });
-assert.equal(unreceipted.content.includes(valid.content), true, 'archive paragraph stays when its usable receipt is missing');
 
 const boundaryGraph = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
 const coveredFloor = { mes_id: 98, name: 'Narrator', mes: 'Cy hid the brass key in the west tower.' };

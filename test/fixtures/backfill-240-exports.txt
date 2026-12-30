@@ -51,7 +51,6 @@ extractQueryFloorText
 extractTransAmTimeFromText
 extractionRules
 factRankingRule
-filterConvertedArchive
 findQuoteSpan
 floorStamp
 floorStatusLists

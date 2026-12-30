@@ -57,13 +57,13 @@ test('旧设置和面板均将候选数量限制为 1 至 24 的整数', async (
 });
 
 test('重生成与换页仅按保留的正文划分隐藏范围，不用待替换尾楼推动阶梯', async () => {
-    const {ctx,graph,idxSandbox:env}=await bootHarness({chat:[]});
+    const {ctx,graph,idxSandbox:env}=await bootHarness({chat:[],withBridge:false});
     ctx.saveChat=async()=>{};
     env.refreshMemoryPanel=()=>{};
     env.isMemoryCenterOpen=()=>false;
     const settings=env.getSettings();
     Object.assign(settings,{speakerMode:'manual',activeSpeaker:'沈星',realtimeBuildMode:'inline',
-        autoHideCoveredFloors:true,transamWindowOwner:'haro',recentWindowSize:5,maskAbsentHistory:false});
+        nativeChronicle:{enabled:false},autoHideCoveredFloors:true,recentWindowSize:5,maskAbsentHistory:false});
     for (const steppedWindow of [true,false]) for (const type of ['regenerate','swipe']) {
         settings.steppedWindow=steppedWindow;
         ctx.chat=Array.from({length:11},(_,i)=>({name:i%2?'林舟':'沈星',is_user:Boolean(i%2),

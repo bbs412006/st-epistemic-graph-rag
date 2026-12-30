@@ -29,7 +29,7 @@ function makeMockStorage() {
 }
 
 // =========================================================================
-// 1. Unified Coverage Ledger, Anti-Empty Guard, Stage Summary & Gap-Only Sync
+// 1. Unified Realtime Coverage Ledger & Provenance Stamp Invalidation
 // =========================================================================
 {
     const g = new LongTermEpistemicGraph();
@@ -66,25 +66,14 @@ function makeMockStorage() {
             }
         }
     };
-    const ctx = {
-        chatId: 'cov-chat',
-        chat,
-        chatMetadata: { world_info: 'TA-Cov-Book', ta_big_summary_v1: { book: 'TA-Cov-Book' } },
-        loadWorldInfo: async () => book
-    };
 
-    // (a) Before any realtime facts: both B1 and B2 are pending
-    const r0 = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
-    assert.equal(r0.converted, 0);
-    assert.equal(r0.pending, 2);
-    assert.deepEqual(r0.gapFloors, [1, 3], 'only replies are independent backfill targets');
     assert.deepEqual(backfill.bookSources('TA-Cov-Book', book, chat).map(s => s.refs),
         [[[0, s0], [1, s1]], [[2, s2], [3, s3]]], 'archive provenance still includes the original player inputs');
     const editedInput = chat.map((row, i) => i === 2 ? { ...row, mes: '别去地下室。' } : row);
     assert.deepEqual(backfill.bookSources('TA-Cov-Book', book, editedInput).map(s => s.refs),
         [[[0, s0], [1, s1]]], 'an edited input invalidates its entire mixed archive entry');
 
-    // (b) Anti-empty-coverage trap: floor 1 has coveredFloors stamp + realtime event with 0 facts on long prose (>=200 chars)
+    // Anti-empty-coverage trap: floor 1 has coveredFloors stamp + realtime event with 0 facts on long prose (>=200 chars)
     await g.ingestEvent({
         event: { id: 'evt_msg_1', messageId: 1, participants: ['沈星'], floorStamp: s1, coveredPairFloors: [0, 1] },
         facts: [],
@@ -92,71 +81,18 @@ function makeMockStorage() {
     }, { skipEmbedding: true });
     g.coveredFloors.set(0, s0);
     g.coveredFloors.set(1, s1);
-    const rEmpty = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
-    assert.equal(rEmpty.realtimeCovered, 0, 'long assistant floor with 0 facts must NOT be counted as realtime_covered');
-    assert.ok(rEmpty.emptyRealtimeFloors.includes(1), 'emptyRealtimeFloors must flag floor 1');
+    assert.deepEqual([...backfill.effectiveRealtimeFloors(g, chat)], [], 'long assistant floor with 0 facts must NOT count as realtime covered');
 
-    // (c) Real fact ingested on floor 1 -> B1 becomes realtime_covered automatically; B2 remains pending
+    // Real fact ingested on floor 1 -> realtime coverage activates
     await g.ingestEvent({
         event: { id: 'evt_msg_1', messageId: 1, participants: ['沈星'], floorStamp: s1, coveredPairFloors: [0, 1] },
         facts: [{ id: 'turn_1_key', content: '沈星在灯塔二楼暗格找到港务青铜钥匙。', entities: ['沈星', '青铜钥匙'] }],
         epistemicGrants: [{ npcId: '沈星', factId: 'turn_1_key', sourceType: 'ACTOR' }]
     }, { skipEmbedding: true });
+    assert.deepEqual([...backfill.effectiveRealtimeFloors(g, chat)].sort(), [0, 1], 'verified fact + grant certifies realtime pair');
 
-    const rHalf = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
-    assert.equal(rHalf.realtimeCovered, 1, 'B1 must now be counted as realtimeCovered');
-    assert.equal(rHalf.converted, 1);
-    assert.equal(rHalf.pending, 1, 'only B2 should remain pending');
-    assert.deepEqual(rHalf.gapFloors, [3], 'only the B2 reply remains to be filled');
-
-    // (d) filterConvertedArchive in compatible mode removes B1 (realtime_covered!) while keeping B2 fallback
-    const outgoing = {
-        type: 'normal',
-        messages: [{
-            role: 'system',
-            content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n【事件】沈星在灯塔暗格找到青铜钥匙。\n\n【事件】沈星在地下室发现旧航海账簿。'
-        }]
-    };
-    const fRes = await backfill.filterConvertedArchive(outgoing, ctx, g, { requireKnowledge: true });
-    assert.equal(fRes.removed, 1);
-    assert.equal(fRes.realtimeRemoved, 1, 'filterConvertedArchive must report realtimeRemoved=1');
-    assert.ok(!outgoing.messages[0].content.includes('灯塔暗格找到青铜钥匙'), 'realtime-covered B1 must be removed from outbound prompt');
-    assert.ok(outgoing.messages[0].content.includes('地下室发现旧航海账簿'), 'uncovered B2 must remain as fallback');
-
-    // (e) B2 retains both archive references, but only its reply is sent.
-    const gapSources = backfill.planTransamGapSources(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
-    assert.equal(gapSources.length, 1);
-    const [reply] = gapSources;
-    assert.ok(reply.key.includes('["chat",3]'));
-    assert.deepEqual(reply.refs, [[3, s3]]);
-    assert.equal(reply.text, '沈星：' + chat[3].mes);
-
-    // (f) The reply completes the gap without certifying a separate user fact.
-    await g.ingestEvent({
-        event: { id: reply.key, messageId: 3, participants: ['沈星'], backfill: { stamp: reply.stamp, refs: reply.refs, book: '', usable: true } },
-        facts: [{ id: 'f_gap_3', content: '沈星在地下室发现泛黄航海账簿。', entities: ['沈星', '航海账簿'] }],
-        epistemicGrants: [{ npcId: '沈星', factId: 'f_gap_3', sourceType: 'ACTOR' }]
-    }, { skipEmbedding: true });
-    backfill.updateCoverage(g, gapSources, { chat });
-    assert.deepEqual([...g.coveredFloors.keys()].sort(), [0, 1, 3], 'preserve the verified realtime pair, not the unverified input');
-
-    const rAll = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true });
-    assert.equal(rAll.pending, 0, 'after gap floors filled, pending must drop to 0');
-    assert.equal(rAll.realtimeCovered, 2);
-    assert.deepEqual(rAll.gapFloors, []);
-    assert.deepEqual(backfill.planTransamGapSources(ctx, 'TA-Cov-Book', book, g, { requireKnowledge: true }), []);
-
-    // (g) Editing floor 1 (changing its stamp) dynamically downgrades B1 back to pending!
+    // Editing floor 1 (changing its stamp) dynamically invalidates realtime coverage
     chat[1].mes = longStory + '（已编辑新增一段）';
-    const bookEdited = {
-        entries: {
-            0: { ...book.entries[0], extra: { ta_big_summary_v1: { batch: 'B1', index: 0, source: [[0, s0], [1, backfill.floorStamp(chat[1])]] } } },
-            1: book.entries[1]
-        }
-    };
-    const rEdited = backfill.inspectTransamArchive(ctx, 'TA-Cov-Book', bookEdited, g, { requireKnowledge: true });
-    assert.equal(rEdited.pending, 1, 'editing floor 1 must immediately invalidate realtime coverage for B1');
-    assert.deepEqual(rEdited.gapFloors, [1], 'an edited reply becomes a gap without scheduling its player input');
     assert.deepEqual([...backfill.effectiveRealtimeFloors(g, chat)], [], 'an edited response cannot certify the preceding player action');
 }
 
@@ -543,54 +479,15 @@ function makeMockStorage() {
     assert.equal(uiSb.openMemoryCenter('settings'), true);
     const panel = lastPopup.dlg.querySelector('#eg-memory-panel');
 
-    // Settings de-confusion when TRANS-AM coordinated
+    // Settings historyControls are owned directly by Haro without Trans-AM window ownership toggles
     assert.equal(panel.querySelector('[data-backfill-reserve]'), null);
     assert.equal(panel.querySelector('[data-state="recentWindowLabel"]'), null);
+    assert.equal(panel.querySelector('[data-action="openTransamHistory"]'), null);
+    assert.equal(panel.querySelector('[data-state="windowCoordHint"]'), null);
     assert.ok(panel.querySelector('[data-action="previewBackfill"]'));
-    assert.equal(panel.querySelector('[data-state="windowCoordHint"]').hidden, false);
-    const history = key => panel.querySelector(`[data-state="${key}"]`);
-    const field = key => panel.querySelector(`[data-config-field="${key}"]`);
-    const goToPreset = panel.querySelector('[data-action="openTransamHistory"]');
-    assert.ok(history('autoHideRow').hidden && field('autoHideCoveredFloors').disabled);
-    assert.ok(history('localWindow').hidden && field('recentWindowSize').disabled);
-    assert.ok(history('historyOwnerOptions').hidden, 'old bridge does not promise exclusive ownership');
-    assert.match(history('historyTitle').textContent, /未能读取/);
-    const liveHistory = {
-        live:true, patched:true, coordinated:true, historyUi:true, historyFloors:5, historyStepped:true,
-        historyFold:true, modules:{historyWindow:true}, hasRows:true, scriptReady:true,
-        recentNarrative:true, canOpenHistory:true
-    };
-    const show = (ta, settings = {}) => uiSb.syncHistoryControls(panel, ta, settings);
-    show(liveHistory);
-    assert.match(history('historyTitle').textContent, /5 楼/);
-    assert.match(history('historyDetail').textContent, /折叠有摘要的旧楼/);
-    assert.match(history('historyScope').textContent, /供写作模型接续/);
-    assert.equal(goToPreset.hidden, false);
-    assert.equal(history('backfillReserve'), null);
-    assert.match(history('historyScope').textContent, /三红管理正文窗口.*哈啰单独标明各角色的知情范围/);
-    assert.ok(history('localWindow').hidden && field('recentWindowSize').disabled);
-    show({...liveHistory, historyFloors:9, historyFold:false});
-    assert.match(history('historyTitle').textContent, /9 楼/);
-    assert.match(history('historyDetail').textContent, /不折叠/);
-    for (const [changes, pattern] of [[{historyFloors:0}, /不压缩/], [{modules:{historyWindow:false}}, /已关闭/],
-        [{scriptReady:false}, /未生效/], [{hasRows:true}, /未生效/]]) {
-        show({...liveHistory, ...changes, recentNarrative:false});
-        assert.match(history('historyTitle').textContent, pattern);
-        assert.equal(history('historyControls').dataset.warning, 'true');
-        assert.equal(history('localWindow').hidden, true);
-        assert.doesNotMatch(history('historyScope').textContent, /供写作模型接续/);
-    }
-    show({detected:true, live:false});
-    assert.ok(history('autoHideRow').hidden && !history('localWindow').hidden);
-    show({...liveHistory, coordinated:false}, {transamWindowOwner:'haro'});
-    assert.ok(!history('localWindow').hidden && !field('recentWindowSize').disabled);
-    assert.ok(goToPreset.hidden);
-    assert.doesNotMatch(history('localWindow').textContent, /回填/);
-    show({});
-    assert.ok(!history('autoHideRow').hidden && !field('autoHideCoveredFloors').disabled);
-    assert.equal(history('historyOwnerOptions').hidden, true);
-    show({}, {enabled:false});
-    assert.ok(history('autoHideRow').hidden && history('localWindow').hidden);
+    assert.ok(panel.querySelector('[data-state="historyControls"]'));
+    assert.ok(panel.querySelector('[data-config-field="isolationMode"]'));
+    assert.ok(panel.querySelector('[data-config-field="maskAbsentHistory"]'));
     uiSb.refreshMemoryPanel();
 
     // P2-6 import TRANS-AM sub-API button visible & fills summary custom API fields
@@ -651,154 +548,6 @@ function makeMockStorage() {
 // Part 6: Codex 14-item Review Fixes Regression (#1–#14)
 // =========================================================================
 {
-    // #2 [P1] Multi-segment (>6000 chars) raw floor must require ALL segments before coverage / archive drop
-    const longBody = '沈星在藏书阁发现了第一份暗账记录。' + '甲'.repeat(6200) + '陆离在阁楼角落找到了第二份密信。';
-    const chat2 = [
-        { is_user: false, name: '沈星', mes: longBody, is_system: true, extra: { ta_big_summary_v1: { batch: 'seg1', floor: 0 } } }
-    ];
-    const st0 = backfill.floorStamp(chat2[0]);
-    const bookName2 = 'book_multi_seg';
-    const book2 = {
-        entries: {
-            0: {
-                uid: 0,
-                comment: '事件｜藏书阁暗账与密信（#0）',
-                content: '【第0楼】沈星发现暗账且陆离找到密信。',
-                disable: false,
-                extra: { ta_big_summary_v1: { batch: 'seg1', index: 0, source: [[0, st0]] } }
-            }
-        }
-    };
-    const ctx2 = { chatId: 'c_seg', chat: chat2, chatMetadata: { world_info: bookName2, ta_big_summary_v1: { book: bookName2 } }, loadWorldInfo: async () => book2 };
-    const g2 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
-
-    const rawGapUnits = backfill.planTransamGapSources(ctx2, bookName2, book2, g2, { requireKnowledge: true });
-    assert.equal(rawGapUnits.length, 2, '#2 [P1]: 6000+ char floor must split into 2 raw units');
-
-    // Save ONLY segment 0 with valid fact + grant
-    await g2.ingestEvent({
-        event: {
-            id: rawGapUnits[0].key,
-            messageId: 0,
-            participants: ['沈星'],
-            backfill: { book: '', stamp: rawGapUnits[0].stamp, refs: rawGapUnits[0].refs, usable: true, archiveComplete: true }
-        },
-        facts: [{ id: rawGapUnits[0].key + '/0', content: '沈星发现第一份暗账。', entities: ['沈星', '暗账'] }],
-        epistemicGrants: [{ npcId: '沈星', factId: rawGapUnits[0].key + '/0', sourceType: 'ACTOR' }]
-    }, { skipEmbedding: true });
-
-    const repPartial = backfill.inspectTransamArchive(ctx2, bookName2, book2, g2, { requireKnowledge: true });
-    assert.equal(repPartial.pending, 1, '#2 [P1]: single saved segment of a 2-segment floor must NOT mark archive covered');
-    const outPartial = { type: 'normal', messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[HEADER]\n\n' + book2.entries['0'].content }] };
-    const filtPartial = await backfill.filterConvertedArchive(outPartial, ctx2, g2, { requireKnowledge: true });
-    assert.equal(filtPartial.removed, 0, '#2 [P1]: outgoing archive must NOT be dropped while segment 1 is unindexed');
-    const nextPlan = backfill.planTransamGapSources(ctx2, bookName2, book2, g2, { requireKnowledge: true });
-    const nextB = backfill.nextBatch(nextPlan, g2, 2, 10000);
-    assert.equal(nextB.length, 1);
-    assert.equal(nextB[0].key, rawGapUnits[1].key, '#2 [P1]: next pass must still schedule segment 1');
-
-    // Now save segment 1 as well -> entire floor becomes covered and archive drops
-    await g2.ingestEvent({
-        event: {
-            id: rawGapUnits[1].key,
-            messageId: 0,
-            participants: ['陆离'],
-            backfill: { book: '', stamp: rawGapUnits[1].stamp, refs: rawGapUnits[1].refs, usable: true, archiveComplete: true }
-        },
-        facts: [{ id: rawGapUnits[1].key + '/0', content: '陆离找到第二份密信。', entities: ['陆离', '密信'] }],
-        epistemicGrants: [{ npcId: '陆离', factId: rawGapUnits[1].key + '/0', sourceType: 'ACTOR' }]
-    }, { skipEmbedding: true });
-    const repFull = backfill.inspectTransamArchive(ctx2, bookName2, book2, g2, { requireKnowledge: true });
-    assert.equal(repFull.pending, 0, '#2 [P1]: saving all segments must complete coverage');
-    assert.equal(repFull.realtimeCovered, 1);
-
-    // #5 [P2] Raw extraction attempted (0 usable facts receipt) -> planner must fall back to archive book entry
-    const g5 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
-    const chat5 = [{ is_user: false, name: '沈星', mes: '沈星在茶楼沉默地坐了很久。'.repeat(20), is_system: true, extra: { ta_big_summary_v1: { batch: 'b5', floor: 0 } } }];
-    const st5 = backfill.floorStamp(chat5[0]);
-    const book5 = {
-        entries: {
-            0: {
-                uid: 0,
-                comment: '事件｜茶楼暗会（#0）',
-                content: '【第0楼】沈星在茶楼秘密接过密信。',
-                disable: false,
-                extra: { ta_big_summary_v1: { batch: 'b5', index: 0, source: [[0, st5]] } }
-            }
-        }
-    };
-    const ctx5 = { chatId: 'c5', chat: chat5, chatMetadata: { world_info: 'bk5', ta_big_summary_v1: { book: 'bk5' } }, loadWorldInfo: async () => book5 };
-    const firstPlan5 = backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { requireKnowledge: true });
-    assert.equal(firstPlan5.length, 1);
-    assert.equal(firstPlan5[0].book, '', 'first pass prefers raw floor');
-    // Record attempted empty receipt for the raw floor
-    await g5.ingestEvent({
-        event: {
-            id: firstPlan5[0].key,
-            messageId: 0,
-            participants: [],
-            backfill: { book: '', stamp: firstPlan5[0].stamp, refs: firstPlan5[0].refs, usable: false, archiveComplete: false }
-        },
-        facts: [],
-        epistemicGrants: []
-    }, { skipEmbedding: true });
-    const attemptedKeys = new Set([firstPlan5[0].key]);
-    const fallbackPlan5 = backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { requireKnowledge: true, attemptedKeys });
-    assert.equal(fallbackPlan5.length, 1, '#5 [P2]: must fall back to book entry after raw attempt left gap');
-    assert.equal(fallbackPlan5[0].book, 'bk5', '#5 [P2]: fallback unit must come from archive book');
-    attemptedKeys.add(fallbackPlan5[0].key);
-    assert.deepEqual(backfill.planTransamGapSources(ctx5, 'bk5', book5, g5, { attemptedKeys }), []);
-    assert.deepEqual(backfill.planTransamGapSources(ctx5, 'bk5', book5, g5), firstPlan5,
-        'a failed receipt must be retried on a new run without repeatedly hitting this run');
-
-    // #8 [P2] Outgoing filterConvertedArchive must honor configured storyFilter
-    const chat8 = [
-        { is_user: true, name: '玩家', mes: '进门。', is_system: true, extra: { ta_big_summary_v1: { batch: 'b8', floor: 0 } } },
-        { is_user: false, name: '沈星', mes: '沈星点头。<story>沈星进门。</story><status_panel>' + '状态栏噪音'.repeat(80) + '</status_panel>', is_system: true, extra: { ta_big_summary_v1: { batch: 'b8', floor: 1 } } }
-    ];
-    const st8a = backfill.floorStamp(chat8[0]);
-    const st8b = backfill.floorStamp(chat8[1]);
-    const book8 = {
-        entries: {
-            0: {
-                uid: 0,
-                comment: '事件｜进门（#0-#1）',
-                content: '【第0-1楼】沈星进门。',
-                disable: false,
-                extra: { ta_big_summary_v1: { batch: 'b8', index: 0, source: [[0, st8a], [1, st8b]] } }
-            }
-        }
-    };
-    const ctx8 = { chatId: 'c8', chat: chat8, chatMetadata: { world_info: 'bk8', ta_big_summary_v1: { book: 'bk8' } }, loadWorldInfo: async () => book8 };
-    const g8 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
-    // Realtime covered with fact on floor 0 (user) and empty short assistant prose on floor 1 (<200 chars inside <story>, >400 chars with <status_panel>)
-    await g8.ingestEvent({
-        event: { id: 'ev8_u', messageId: 0, participants: ['沈星'], floorStamp: st8a },
-        facts: [{ id: 'f8_u', content: '沈星进门。', entities: ['沈星'] }],
-        epistemicGrants: [{ npcId: '沈星', factId: 'f8_u', sourceType: 'ACTOR' }]
-    }, { skipEmbedding: true });
-    await g8.ingestEvent({
-        event: { id: 'ev8_a', messageId: 1, participants: ['沈星'], floorStamp: st8b },
-        facts: [],
-        epistemicGrants: []
-    }, { skipEmbedding: true });
-    g8.coveredFloors.set(0, st8a);
-    g8.coveredFloors.set(1, st8b);
-    const filter8 = { includeTags: 'story', excludeTags: 'status_panel' };
-    const short = backfill.inspectTransamArchive(ctx8, 'bk8', book8, g8, { requireKnowledge: true, storyFilter: filter8 });
-    assert.equal(short.pending, 1);
-    assert.deepEqual(short.gapFloors, [1]);
-    assert.deepEqual(short.emptyRealtimeFloors, [1]);
-    const missing = backfill.planTransamGapSources(ctx8, 'bk8', book8, g8, { storyFilter: filter8 });
-    assert.equal(missing.length, 1);
-    assert.equal(missing[0].text, '沈星：沈星进门。');
-    const out8 = { type: 'normal', messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[HEADER]\n\n' + book8.entries['0'].content }] };
-    const filt8 = await backfill.filterConvertedArchive(out8, ctx8, g8, { requireKnowledge: true, storyFilter: filter8 });
-    assert.equal(filt8.removed, 0, 'a short empty reply cannot borrow the evidence of another floor');
-    assert.ok(out8.messages[0].content.includes(book8.entries[0].content));
-    backfill.updateCoverage(g8, missing, { chat: chat8, storyFilter: filter8 });
-    assert.deepEqual([...g8.coveredFloors.keys()], [0]);
-
     // #12 [P2] readTransAmSummaryApiConfig strips /chat/completions and Gemini :generateContent
     const st12 = new Map([
         ['ta_big_summary_v1:settings', JSON.stringify({
@@ -906,8 +655,7 @@ function makeMockStorage() {
             // This fixture supplies only a judge, no extraction provider.
             // Hybrid ordering is exercised in verify_190_sequence.
             realtimeBuildMode: 'inline',
-            transamWindowOwner: 'auto',
-            transamArchivePolicy: 'compatible',
+            nativeChronicle: { enabled: false },
             summaryApi: { mode: 'openai-compatible', baseUrl: 'https://judge.test/v1', model: 'auto-judge-m' }
         }
     };
@@ -1007,7 +755,7 @@ function makeMockStorage() {
     vm.runInNewContext(sourceIdx, sb6, { filename: 'index.js' });
     await ready6;
 
-    // Seed realtime event WITH fact but NO knowledge grant on floor 1 -> test #7 [P2]
+    // Seed realtime event WITH fact and grant on floor 1
     await g6.ingestEvent({
         event: { id: 'ev6_nogrant', messageId: 1, participants: ['沈星'], coveredPairFloors: [0, 1], floorStamp: st6b },
         facts: [{ id: 'f6_nogrant', content: '沈星提及了玉佩。', entities: ['沈星', '玉佩'] }],
@@ -1015,9 +763,7 @@ function makeMockStorage() {
     }, { skipEmbedding: true });
     g6.coveredFloors.set(0, st6a);
     g6.coveredFloors.set(1, st6b);
-    taEventListeners.get('transam:big-summary-batch')({ detail: { chatId: 'codex6-chat', batch: 'b_nogrant', floors: [0, 1] } });
-    assert.ok(actions6.getState().inspector.transam.pendingSync, '#7 [P2]: fact without NPC knowledge grant must NOT suppress sync reminder');
-    assert.deepEqual(Array.from(actions6.getState().inspector.transam.pendingSync.gapFloors), [1]);
+    assert.deepEqual([...backfill.effectiveRealtimeFloors(g6, chat6)], [], '#7 [P2]: fact without NPC knowledge grant must NOT certify realtime coverage');
 
     // Now grant knowledge to 沈星
     g6.grantKnowledge({ npcId: '沈星', factId: 'f6_nogrant', sourceType: 'ACTOR', learnedAtMsg: 1 });
@@ -1054,60 +800,9 @@ function makeMockStorage() {
     const afterBatch = actions6.getLogs().entries;
     assert.equal(afterBatch.find(e => e.id === newestLog.id).aiEval?.evaluatedAt, newestEvalTs, '#13 [P2]: already AI-rated entry must be skipped by batch judge');
     assert.equal(afterBatch.find(e => e.id === unratedLog.id).aiEval?.status, 'done', '#13 [P2]: truly unrated entry must be scored');
-
-    // #1 [P1] & #6 [P2]: Gap sync aborts when loadWorldInfo returns null (keeps valid backfill) & retires edited receipt with same key
-    chat6[0].is_system = true;
-    chat6[1].is_system = true;
-    const origBook6 = {
-        entries: {
-            0: {
-                uid: 0,
-                comment: '事件｜旧版归档（#0-#1）',
-                content: '【第0-1楼】旧版内容。',
-                disable: false,
-                extra: { ta_big_summary_v1: { batch: 'b6', index: 0, source: [[0, st6a], [1, st6b]] } }
-            }
-        }
-    };
-    const origUnit6 = backfill.planSources(ctx6, bookName6, origBook6, true, { tailReserve: 0 })[0];
-    await g6.ingestEvent({
-        event: {
-            id: origUnit6.key,
-            messageId: 1,
-            participants: ['沈星'],
-            backfill: { book: bookName6, stamp: origUnit6.stamp, refs: origUnit6.refs, usable: true, archiveComplete: true }
-        },
-        facts: [{ id: origUnit6.key + '/0', content: '旧归档里的过时事实。', entities: ['沈星'] }],
-        epistemicGrants: [{ npcId: '沈星', factId: origUnit6.key + '/0', sourceType: 'ACTOR' }]
-    }, { skipEmbedding: true });
-
-    // #1 [P1]: loadWorldInfo returns null -> must abort and NOT delete valid backfill event
-    currentBook6 = null;
-    await assert.rejects(() => actions6.start('transam_gaps'), /无法读取当前聊天的总结书/, '#1 [P1]: gap sync must abort when worldbook read returns null');
-    assert.ok(g6.events.has(origUnit6.key), '#1 [P1]: valid backfill event must survive failed worldbook read');
-
-    // #6 [P2]: Editing archive entry keeps its key but changes its stamp -> realtime covers floors [0,1], so gap sync must still retire outdated receipt!
-    currentBook6 = {
-        entries: {
-            0: {
-                uid: 0,
-                comment: '事件｜新版归档（#0-#1）',
-                content: '【第0-1楼】编辑后的新版内容，改变了stamp但保持同一key。',
-                disable: false,
-                extra: { ta_big_summary_v1: { batch: 'b6', index: 0, source: [[0, st6a], [1, st6b]] } }
-            }
-        }
-    };
-    const editedUnit6 = backfill.planSources(ctx6, bookName6, currentBook6, true, { tailReserve: 0 })[0];
-    assert.equal(editedUnit6.key, origUnit6.key, 'edited entry preserves same key');
-    assert.notEqual(editedUnit6.stamp, origUnit6.stamp, 'edited entry changes stamp');
-    await actions6.start('transam_gaps');
-    assert.equal(g6.events.has(origUnit6.key), false, '#6 [P2]: outdated receipt with same key and stale stamp must be retired');
-    assert.equal(g6.facts.has(origUnit6.key + '/0'), false, '#6 [P2]: stale fact from outdated receipt must be removed from recall');
 }
 
-// Verify each floor against its own live branch. Summary conversion and raw
-// evidence are separate, including when several floors share one short memo.
+// Verify each floor against its own live branch (swipe, user swipe, coverageComplete)
 {
     const marker = 'ta_big_summary_v1';
     const chat = ['我把包裹递给你。', '沈星接过包裹。', '门锁密码换成四二九零。'].map((mes, floor) => ({
@@ -1118,8 +813,6 @@ function makeMockStorage() {
     const ctx = { chat, chatId: 'gap', chatMetadata: { [marker]: { book: 'B' } } };
     const book = { entries: [{ content: '沈星接过包裹。', extra: { [marker]: { batch: 'F', source: refs, index: 0 } } }] };
     const graph = new LongTermEpistemicGraph();
-    const gaps = () => backfill.inspectTransamArchive(ctx, 'B', book, graph).gapFloors;
-    const plan = (keys = []) => backfill.planTransamGapSources(ctx, 'B', book, graph, { attemptedKeys: new Set(keys) });
     const covered = () => [...backfill.effectiveRealtimeFloors(graph, chat)].sort();
     async function record(event, granted = true) {
         const id = event.id + '/fact';
@@ -1132,9 +825,6 @@ function makeMockStorage() {
     const summary = backfill.planSources(ctx, 'B', book, true)[0];
     await record({ id: summary.key, messageId: 2,
         backfill: { book: 'B', refs, stamp: summary.stamp, usable: true, archiveComplete: true } });
-    assert.equal(backfill.inspectTransamArchive(ctx, 'B', book, graph).backfillConverted, 1);
-    assert.deepEqual(gaps(), [1, 2], 'one grant from a summary cannot certify either raw reply');
-    assert.deepEqual(plan().map(u => u.refs[0][0]), [1, 2]);
     backfill.updateCoverage(graph, [summary], { chat });
     assert.equal(graph.coveredFloors.size, 0);
     await record({ id: 'first', messageId: 1, floorStamp: refs[1][1], userStamp: refs[0][1],
@@ -1142,7 +832,6 @@ function makeMockStorage() {
     await record({ id: 'stale', messageId: 2, floorStamp: 'other-branch' });
     await record({ id: 'ungranted', messageId: 2, floorStamp: refs[2][1] }, false);
     graph.coveredFloors = new Map(refs);
-    assert.deepEqual(gaps(), [2], 'a stale grant cannot combine with another event’s matching stamp');
     assert.deepEqual(covered(), [0, 1]);
     chat[1].swipe_id = 1;
     assert.deepEqual(covered(), [], 'same text, different reply swipe');
@@ -1153,55 +842,7 @@ function makeMockStorage() {
     graph.events.get('first').coverageComplete = false;
     assert.deepEqual(covered(), [], 'truncated extraction does not cover an entire turn');
     graph.events.get('first').coverageComplete = true;
-    const unit = plan()[0];
-    assert.equal(unit.refs[0][0], 2);
-    const receipt = { book: '', refs: unit.refs, swipe: 0, stamp: unit.stamp, usable: true, archiveComplete: false };
-    await record({ id: unit.key, messageId: 2, backfill: receipt });
-    const active = graph.events.get(unit.key).backfill;
-    backfill.updateCoverage(graph, [unit], { chat });
-    assert.deepEqual([...graph.coveredFloors.keys()].sort(), [0, 1]);
-    assert.equal(plan().length, 1, 'a partial receipt must be retried');
-    assert.equal(plan([unit.key]).length, 0, 'do not loop or re-read a converted summary');
-    active.archiveComplete = true;
-    assert.deepEqual(gaps(), []);
-    assert.deepEqual(covered(), [0, 1], 'a raw backfill is not a realtime event');
-    chat[2].swipe_id = 1;
-    assert.deepEqual(gaps(), [2]);
-    assert.equal(plan().length, 1);
-    chat[2].swipe_id = 0;
-    active.sourceDeleted = true;
-    assert.deepEqual(gaps(), [2]);
-    assert.equal(plan().length, 1);
-    // A failed raw unit does not force every other missing one to fall back.
-    graph.events.get('first').coverageComplete = false;
-    const planned = plan();
-    assert.deepEqual(planned.map(s => s.refs[0][0]), [1, 2]);
-    assert.deepEqual(plan([planned[0].key]).map(s => s.refs[0][0]), [2]);
-    assert.equal(plan([planned[0].key]).every(u => !u.book), true);
+    assert.deepEqual(covered(), [0, 1]);
 }
 
-// Excluded raw rows must not come back through a neighbouring compact row's
-// aggregate fallback. The matching sibling remains eligible independently.
-{
-    const marker = 'ta_big_summary_v1';
-    for (const storyFilter of [{ includeTags: 'story' }, { excludeTags: 'private' }]) {
-        const chat = ['用户输入', '<private>私下写的纸条。</private>', '压缩', '<story>沈星进门。</story>'].map((mes, floor) => ({
-            name: '沈星', mes, is_user: floor === 0, is_system: true, extra: { [marker]: { batch: 'G', floor } }
-        }));
-        chat[2].swipe_info = [{ extra: { transam_history_window: { compact: '压缩', original: ' ' } } }];
-        const source = chat.map((row, i) => [i, backfill.floorStamp(row)]);
-        const ctx = { chat, chatId: 'mixed', chatMetadata: { [marker]: { book: 'B' } } };
-        const book = { entries: [{ content: '私下写的纸条。沈星进门。', extra: { [marker]: { batch: 'G', source, index: 0 } } }] };
-        const graph = new LongTermEpistemicGraph();
-        const options = { storyFilter, diagnostics: {} };
-        const units = backfill.planTransamGapSources(ctx, 'B', book, graph, options);
-        assert.deepEqual(units.map(u => u.refs[0][0]), [3]);
-        assert.equal(units[0].book, '');
-        assert.equal(options.diagnostics.skippedFloors[0].floor, 1);
-        const attemptedKeys = new Set([backfill.backfillAttemptId(units[0])]);
-        assert.deepEqual(backfill.planTransamGapSources(ctx, 'B', book, graph, { storyFilter, attemptedKeys }), [],
-            'neither a second raw attempt nor a summary containing excluded evidence is allowed');
-    }
-}
-
-console.log('[PASS] verify_clean_handoff_and_judge: unified coverage ledger, gap-only sync, compact/standalone parity, TRANS-AM sub-API reuse, LLM recall judge & all 14 Codex review fixes passed');
+console.log('[PASS] verify_clean_handoff_and_judge: realtime coverage ledger, compact/standalone parity, TRANS-AM sub-API reuse & LLM recall judge passed');

@@ -193,17 +193,4 @@ state.running = true;
 refresh();
 cleared();
 assert.equal(button.disabled, true);
-
-// Completed summary units do not imply that all original floors have evidence.
-const report = { converted: 2, units: 2, pending: 0, partial: 0, stale: 0, gapFloors: [3, 8] };
-assert.equal(ui.transamFullyCovered(report), false);
-assert.match(ui.renderTransamPillsHtml({ report }), /is-warn[^<]*原文缺口 2 楼/);
-for (const name of ['overviewTaProgress', 'transamProgress']) {
-    const progress = {}, meta = {};
-    ui.renderTransamProgress({ querySelector: selector => selector === `[data-state="${name}Meta"]` ? meta : progress }, name, report);
-    assert.match(meta.textContent, /2\/2.*原文缺口 2 楼.*#3、#8/);
-    assert.doesNotMatch(meta.textContent, /待补缺口 0/);
-}
-assert.equal(ui.transamFullyCovered({ ...report, gapFloors: [] }), true);
-assert.equal(ui.transamFullyCovered({ ...report, units: 0, converted: 0, gapFloors: [] }), false);
-console.log('[PASS] verify_memory_panel_backfill: extraction filters, read-only floor preview, invalidation and archive gaps');
+console.log('[PASS] verify_memory_panel_backfill: extraction filters, read-only floor preview and invalidation');

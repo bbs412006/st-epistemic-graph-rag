@@ -333,9 +333,11 @@ async function runViewport(browser, width, theme) {
         await ncCard.waitFor({ state: 'visible' });
         await checkNoOverflow(page, `${tag}/settings-initial`);
 
-        // Verify recentWindowSize min is 2
-        const recentWindowMin = await panel.locator('[data-config-field="recentWindowSize"]').getAttribute('min');
-        assert.equal(recentWindowMin, '2', `${tag}: recentWindowSize min must be 2`);
+        // Verify Settings has NO Trans-AM big-summary controls and NO duplicate floorChronicle editor
+        assert.equal(await panel.locator('.egm-tabs > .egm-tab').count(), 7, `${tag}: should have 7 top-level tabs`);
+        assert.equal(await panel.locator('.egm-tab[data-tab="chronicles"]').count(), 1, `${tag}: Chronicles must be a dedicated top-level tab`);
+        assert.equal(await panel.locator('.egm-tab[data-tab="data"]').count(), 0, `${tag}: Data must be moved inside Settings`);
+        assert.equal(await panel.locator('[data-action="syncTransam"], [data-action="inspectTransam"], [data-config-field="transamArchivePolicy"], [data-config-field="transamWindowOwner"]').count(), 0, `${tag}: Trans-AM big-summary controls must be completely removed`);
 
         // Toggle ncEnabled OFF -> dependent rows hidden & persisted
         const ncEnabledBox = ncCard.locator('[data-config-field="ncEnabled"]');
@@ -391,47 +393,6 @@ async function runViewport(browser, width, theme) {
         assert.equal(persistedNc.autoRetryMissing, false, `${tag}: ncAutoRetryMissing=false must persist`);
         await autoRetryBox.check();
         await page.waitForTimeout(70);
-
-        // Prompt editor: [data-prompt-editor="floorChronicle"] default, edit/save, reset
-        const promptFold = ncCard.locator('[data-prompt-group="chronicle"]');
-        await promptFold.locator('summary').click();
-        await page.waitForTimeout(60);
-        const promptEditor = ncCard.locator('[data-prompt-editor="floorChronicle"]');
-        await promptEditor.waitFor({ state: 'visible' });
-        const defaultPromptText = await promptEditor.inputValue();
-        assert.ok(defaultPromptText.includes('<haro_chronicle>'), `${tag}: default floorChronicle prompt must include <haro_chronicle>`);
-        assert.ok(defaultPromptText.includes('{{targetMinChars}}'), `${tag}: default floorChronicle prompt must include {{targetMinChars}}`);
-        await checkNoOverflow(page, `${tag}/settings-prompt-open`);
-
-        const customPromptText = '自定义每楼纪要规范（{{targetMinChars}}字） <img src=x onerror="window.__xssTriggered++">\n<haro_chronicle>\noverview: 概览\n---public---\n正文\n</haro_chronicle>';
-        await promptEditor.fill(customPromptText);
-        await promptEditor.dispatchEvent('input');
-        await ncCard.locator('[data-action="savePrompt"][data-prompt-key="floorChronicle"]').click();
-        await page.waitForTimeout(80);
-        assert.equal(
-            await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].customPrompts?.floorChronicle),
-            customPromptText,
-            `${tag}: custom floorChronicle prompt must persist`
-        );
-        assert.equal(
-            (await ncCard.locator('[data-prompt-status="floorChronicle"]').first().textContent()).trim(),
-            '已自定义',
-            `${tag}: floorChronicle status pill must show 已自定义`
-        );
-
-        await ncCard.locator('[data-action="resetPrompt"][data-prompt-key="floorChronicle"]').click();
-        await page.waitForTimeout(80);
-        assert.equal(await promptEditor.inputValue(), defaultPromptText, `${tag}: resetPrompt must restore default floorChronicle template`);
-        assert.equal(
-            await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].customPrompts?.floorChronicle ?? null),
-            null,
-            `${tag}: resetPrompt must clear customPrompts.floorChronicle`
-        );
-        assert.equal(
-            (await ncCard.locator('[data-prompt-status="floorChronicle"]').first().textContent()).trim(),
-            '默认',
-            `${tag}: floorChronicle status pill must return to 默认`
-        );
 
         // Verify settings persistence across full panel close + reopen
         await panel.locator('.egm-close').click();
@@ -520,58 +481,114 @@ async function runViewport(browser, width, theme) {
         assert.ok(pKnow.includes('沈星将黄金虎符藏进了钟楼暗格'), `${tag}: secret fact f_priv_2 must stay intact for knowing NPC 沈星`);
 
         // =========================================================================
-        // 3. Persisted Data Explorer (`data` -> `chronicles`)
+        // 3. Dedicated Top-Level Chronicles Tab (`[data-tab="chronicles"]`)
         // =========================================================================
-        await panel.locator('.egm-tab[data-tab="data"]').click();
+        await panel.locator('[data-state="nativeChronicleCard"] [data-action="gotoChronicles"]').click();
         await page.waitForTimeout(100);
-        const chronTabBtn = panel.locator('[data-action="setDataSection"][data-data-section="chronicles"]').first();
-        await chronTabBtn.waitFor({ state: 'visible' });
-        assert.match((await chronTabBtn.innerText()).trim(), /每楼纪要[\s\S]*5/, `${tag}: chronicles section tab badge must show count 5`);
+        const chronPanel = panel.locator('[data-tabpanel="chronicles"]');
+        await chronPanel.waitFor({ state: 'visible' });
+        assert.equal(await panel.locator('.egm-tab[data-tab="chronicles"]').getAttribute('aria-selected'), 'true', `${tag}: gotoChronicles must select Chronicles tab`);
+        await checkNoOverflow(page, `${tag}/chronicles-initial`);
 
-        await chronTabBtn.click();
+        // Prompt editor lives nearby inside the Chronicles tab
+        const promptFold = chronPanel.locator('[data-prompt-group="chronicle"]');
+        await promptFold.locator('summary').click();
+        await page.waitForTimeout(60);
+        const promptEditor = chronPanel.locator('[data-prompt-editor="floorChronicle"]');
+        await promptEditor.waitFor({ state: 'visible' });
+        const defaultPromptText = await promptEditor.inputValue();
+        assert.ok(defaultPromptText.includes('<haro_chronicle>'), `${tag}: default floorChronicle prompt must include <haro_chronicle>`);
+        assert.ok(defaultPromptText.includes('{{targetMinChars}}'), `${tag}: default floorChronicle prompt must include {{targetMinChars}}`);
+        await checkNoOverflow(page, `${tag}/chronicles-prompt-open`);
+
+        const customPromptText = '自定义每楼纪要规范（{{targetMinChars}}字） <img src=x onerror="window.__xssTriggered++">\n<haro_chronicle>\noverview: 概览\n---public---\n正文\n</haro_chronicle>';
+        await promptEditor.fill(customPromptText);
+        await promptEditor.dispatchEvent('input');
+        await chronPanel.locator('[data-action="savePrompt"][data-prompt-key="floorChronicle"]').click();
         await page.waitForTimeout(80);
-        await checkNoOverflow(page, `${tag}/data-chronicles-list`);
-        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 5, `${tag}: should render 5 chronicle cards initially`);
+        assert.equal(
+            await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].customPrompts?.floorChronicle),
+            customPromptText,
+            `${tag}: custom floorChronicle prompt must persist`
+        );
+        assert.equal(
+            (await chronPanel.locator('[data-prompt-status="floorChronicle"]').first().textContent()).trim(),
+            '已自定义',
+            `${tag}: floorChronicle status pill must show 已自定义`
+        );
+        await chronPanel.locator('[data-action="resetPrompt"][data-prompt-key="floorChronicle"]').click();
+        await page.waitForTimeout(80);
+        assert.equal(await promptEditor.inputValue(), defaultPromptText, `${tag}: resetPrompt must restore default floorChronicle template`);
+        assert.equal(
+            await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].customPrompts?.floorChronicle ?? null),
+            null,
+            `${tag}: resetPrompt must clear customPrompts.floorChronicle`
+        );
+        await promptFold.locator('summary').click();
+        await page.waitForTimeout(50);
+
+        // Summary pills & initial 5 cards
+        const summaryText = await chronPanel.locator('[data-state="chroniclesSummary"]').innerText();
+        assert.ok(summaryText.includes('已沉淀 5 楼'), `${tag}: summary must show 5 chronicles`);
+        assert.ok(summaryText.includes('待补 1 楼'), `${tag}: summary must show 1 missing floor`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 5, `${tag}: should render 5 chronicle cards initially`);
+
+        // Filter pills: private -> 1 card, missing -> Floor 10 preview card, all -> 5 cards
+        await chronPanel.locator('[data-action="setChronicleFilter"][data-chronicle-filter="private"]').click();
+        await page.waitForTimeout(60);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 1, `${tag}: private filter must show only Floor 2`);
+        await chronPanel.locator('[data-action="setChronicleFilter"][data-chronicle-filter="missing"]').click();
+        await page.waitForTimeout(60);
+        assert.equal(await chronPanel.locator('[data-chronicle-missing-floor="10"]').count(), 1, `${tag}: missing filter must list Floor 10`);
+        await checkNoOverflow(page, `${tag}/chronicles-missing`);
+        await chronPanel.locator('[data-action="setChronicleFilter"][data-chronicle-filter="all"]').click();
+        await page.waitForTimeout(60);
+
+        // Sort toggle (asc -> desc -> asc)
+        await chronPanel.locator('[data-action="toggleChronicleSort"]').click();
+        await page.waitForTimeout(50);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').first().getAttribute('data-chronicle-floor'), '8', `${tag}: desc sort must show Floor 8 first`);
+        await chronPanel.locator('[data-action="toggleChronicleSort"]').click();
+        await page.waitForTimeout(50);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').first().getAttribute('data-chronicle-floor'), '0', `${tag}: asc sort must show Floor 0 first`);
 
         // Search by codeIndex (`H0002`), overview (`封锁令`), and segment text (`黄金虎符`)
-        const searchInput = panel.locator('[data-data="search"]');
+        const searchInput = chronPanel.locator('[data-chronicles="search"]');
         await searchInput.fill('H0002');
         await page.waitForTimeout(60);
-        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 1, `${tag}: search by codeIndex H0002 should match 1 card`);
-        assert.equal(await panel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: search H0002 must match floor 2`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 1, `${tag}: search by codeIndex H0002 should match 1 card`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: search H0002 must match floor 2`);
 
         await searchInput.fill('封锁令');
         await page.waitForTimeout(60);
-        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 1, `${tag}: search by overview 封锁令 should match 1 card`);
-        assert.equal(await panel.locator('[data-chronicle-floor="6"]').count(), 1, `${tag}: search 封锁令 must match floor 6`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 1, `${tag}: search by overview 封锁令 should match 1 card`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor="6"]').count(), 1, `${tag}: search 封锁令 must match floor 6`);
 
         await searchInput.fill('黄金虎符');
         await page.waitForTimeout(60);
-        assert.equal(await panel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: search by private text 黄金虎符 must match floor 2`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor="2"]').count(), 1, `${tag}: search by private text 黄金虎符 must match floor 2`);
 
         await searchInput.fill('');
         await page.waitForTimeout(60);
-        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 5, `${tag}: clearing search must restore all 5 cards`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 5, `${tag}: clearing search must restore all 5 cards`);
 
-        // Expand Floor 2 card -> verify public/private badges, knowers, factIds
-        const card2 = panel.locator('[data-chronicle-floor="2"]');
-        await card2.locator('[data-chronicle-details="2"] > summary').click();
-        await page.waitForTimeout(60);
-        await card2.locator('.egm-chronicle-seg.is-public').waitFor({ state: 'visible' });
-        await card2.locator('.egm-chronicle-seg.is-private').waitFor({ state: 'visible' });
+        // Reading-first Floor 2 card shows public/private segments directly
+        const card2 = chronPanel.locator('[data-chronicle-floor="2"]');
+        await card2.locator('.egm-chron-seg.is-public').waitFor({ state: 'visible' });
+        await card2.locator('.egm-chron-seg.is-private').waitFor({ state: 'visible' });
         const card2Text = await card2.innerText();
-        assert.ok(card2Text.includes('公开纪要'), `${tag}: expanded card must display 公开纪要 badge`);
-        assert.ok(card2Text.includes('私密段'), `${tag}: expanded card must display 私密段 badge`);
-        assert.ok(card2Text.includes('知情: 沈星'), `${tag}: expanded card must display private segment knower 沈星`);
-        assert.ok(card2Text.includes('f_priv_2'), `${tag}: expanded card must display private segment factId`);
-        await checkNoOverflow(page, `${tag}/data-chronicles-expanded`);
+        assert.ok(card2Text.includes('公开纪要'), `${tag}: card must display 公开纪要 badge`);
+        assert.ok(card2Text.includes('私密段'), `${tag}: card must display 私密段 badge`);
+        assert.ok(card2Text.includes('知情：') && card2Text.includes('沈星'), `${tag}: card must display private segment knower 沈星`);
+        assert.ok(card2Text.includes('f_priv_2'), `${tag}: card must display private segment factId`);
+        await checkNoOverflow(page, `${tag}/chronicles-reading`);
 
         // Inline edit Floor 2 + save -> sets manualEdited badge & persists
         await card2.locator('[data-action="toggleChronicleEdit"][data-floor="2"]').click();
         await page.waitForTimeout(80);
-        const editor2 = panel.locator('[data-chronicle-editor="2"]');
+        const editor2 = chronPanel.locator('[data-chronicle-editor="2"]');
         await editor2.waitFor({ state: 'visible' });
-        await checkNoOverflow(page, `${tag}/data-chronicles-editor`);
+        await checkNoOverflow(page, `${tag}/chronicles-editor`);
 
         await editor2.locator('[data-chronicle-edit="overview"]').fill('人工修订：码头货单交接');
         await editor2.locator('[data-chronicle-edit="location"]').fill('北港一号栈桥');
@@ -581,37 +598,35 @@ async function runViewport(browser, width, theme) {
         await editor2.locator('[data-action="saveFloorChronicle"][data-floor="2"]').click();
         await page.waitForTimeout(100);
 
-        const updatedCard2Text = await panel.locator('[data-chronicle-floor="2"]').innerText();
-        assert.ok(updatedCard2Text.includes('已人工编辑'), `${tag}: saving inline edit must show 已人工编辑 badge`);
+        const updatedCard2Text = await chronPanel.locator('[data-chronicle-floor="2"]').innerText();
+        assert.ok(updatedCard2Text.includes('人工锁定'), `${tag}: saving inline edit must show 人工锁定 badge`);
         assert.ok(updatedCard2Text.includes('人工修订：码头货单交接'), `${tag}: updated overview must render`);
         assert.ok(updatedCard2Text.includes('北港一号栈桥'), `${tag}: updated location must render`);
         assert.ok(updatedCard2Text.includes('逐箱核对海图与货单'), `${tag}: updated public text must render`);
         const savedFloor2 = await page.evaluate(() => window.story.g.getFloorSummary(2));
         assert.equal(savedFloor2?.manualEdited, true, `${tag}: g.getFloorSummary(2).manualEdited must persist as true`);
         assert.equal(savedFloor2?.overview, '人工修订：码头货单交接', `${tag}: edited overview must persist in graph`);
-        await checkNoOverflow(page, `${tag}/data-chronicles-after-save`);
+        await checkNoOverflow(page, `${tag}/chronicles-after-save`);
 
         // Click regenerateFloorChronicle on Floor 4 (with mocked custom endpoint fetch)
-        const card4 = panel.locator('[data-chronicle-floor="4"]');
-        await card4.locator('[data-chronicle-details="4"] > summary').click();
-        await page.waitForTimeout(60);
+        const card4 = chronPanel.locator('[data-chronicle-floor="4"]');
         await card4.locator('[data-action="regenerateFloorChronicle"][data-floor="4"]').click();
         await page.waitForFunction(() => window.__chronicleFetchCalls.some(c => c.floor === 4), { timeout: 6000 });
         await page.waitForTimeout(120);
-        const regenCard4Text = await panel.locator('[data-chronicle-floor="4"]').innerText();
+        const regenCard4Text = await chronPanel.locator('[data-chronicle-floor="4"]').innerText();
         assert.ok(regenCard4Text.includes('第4楼接口生成纪要'), `${tag}: regenerated Floor 4 overview must update in UI`);
         assert.ok(regenCard4Text.includes('通过自定义副接口生成的详尽公开纪要正文'), `${tag}: regenerated Floor 4 body must update in UI`);
 
         // Click backfillMissingChronicles -> fills missing assistant Floor 10, preserves manual Floor 2
-        await panel.locator('[data-action="backfillMissingChronicles"]').click();
+        await chronPanel.locator('[data-state="chroniclesBackfillBtn"]').click();
         await page.waitForFunction(() => window.story.g.getFloorSummary(10) != null, { timeout: 6000 });
         await page.waitForTimeout(150);
-        assert.equal(await panel.locator('[data-chronicle-floor="10"]').count(), 1, `${tag}: backfill must generate missing Floor 10 card`);
-        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 6, `${tag}: total chronicle cards must increase from 5 to 6`);
-        assert.match((await chronTabBtn.innerText()).trim(), /每楼纪要[\s\S]*6/, `${tag}: tab badge must update to 6 after backfill`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor="10"]').count(), 1, `${tag}: backfill must generate missing Floor 10 card`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 6, `${tag}: total chronicle cards must increase from 5 to 6`);
+        assert.ok((await chronPanel.locator('[data-state="chroniclesSummary"]').innerText()).includes('已沉淀 6 楼'), `${tag}: summary must update to 6 after backfill`);
         const floor2AfterBackfill = await page.evaluate(() => window.story.g.getFloorSummary(2));
         assert.equal(floor2AfterBackfill?.overview, '人工修订：码头货单交接', `${tag}: backfill must never overwrite manualEdited Floor 2`);
-        await checkNoOverflow(page, `${tag}/data-chronicles-after-backfill`);
+        await checkNoOverflow(page, `${tag}/chronicles-after-backfill`);
 
         // Click exportChroniclesWorldbook -> public-only, read-only, ZERO graph mutation!
         const beforeExportSnap = await page.evaluate(() => ({
@@ -619,7 +634,7 @@ async function runViewport(browser, width, theme) {
             count: window.story.g.floorSummaries.size,
             serialized: JSON.stringify(window.story.g.serialize({ includeEmbeddings: false }))
         }));
-        await panel.locator('[data-action="exportChroniclesWorldbook"]').click();
+        await chronPanel.locator('[data-state="chroniclesExportBtn"]').click();
         await page.waitForFunction(() => window.__exportedWorldbook !== null, { timeout: 5000 });
         await page.waitForTimeout(80);
         const afterExport = await page.evaluate(() => ({
@@ -637,16 +652,14 @@ async function runViewport(browser, width, theme) {
         assert.ok(!exportedJsonStr.includes('钟楼暗格'), `${tag}: exported worldbook MUST strip private segment 钟楼暗格`);
 
         // Click deleteFloorChronicle on Floor 6
-        const card6 = panel.locator('[data-chronicle-floor="6"]');
-        await card6.locator('[data-chronicle-details="6"] > summary').click();
-        await page.waitForTimeout(60);
+        const card6 = chronPanel.locator('[data-chronicle-floor="6"]');
         await card6.locator('[data-action="deleteFloorChronicle"][data-floor="6"]').click();
         await page.waitForTimeout(120);
-        assert.equal(await panel.locator('[data-chronicle-floor="6"]').count(), 0, `${tag}: Floor 6 card must be removed after delete`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor="6"]').count(), 0, `${tag}: Floor 6 card must be removed after delete`);
         assert.equal(await page.evaluate(() => window.story.g.getFloorSummary(6)), null, `${tag}: Floor 6 must be deleted from graph`);
-        assert.equal(await panel.locator('[data-chronicle-floor]').count(), 5, `${tag}: card count must decrement to 5 after delete`);
-        assert.match((await chronTabBtn.innerText()).trim(), /每楼纪要[\s\S]*5/, `${tag}: tab badge must decrement to 5 after delete`);
-        await checkNoOverflow(page, `${tag}/data-chronicles-after-delete`);
+        assert.equal(await chronPanel.locator('[data-chronicle-floor]').count(), 5, `${tag}: card count must decrement to 5 after delete`);
+        assert.ok((await chronPanel.locator('[data-state="chroniclesSummary"]').innerText()).includes('已沉淀 5 楼'), `${tag}: summary must decrement to 5 after delete`);
+        await checkNoOverflow(page, `${tag}/chronicles-after-delete`);
 
         // =========================================================================
         // 4. Zero XSS & zero console/page errors

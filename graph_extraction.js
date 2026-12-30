@@ -34,7 +34,6 @@ import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWait
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { syncGhostHiddenFloors } from './ghost_tasks.js';
-import { reconcileTransamSyncState } from './transam_sync_state.js';
 
 function hasNonTavernChronicleApi(settings) {
     if (!settings || settings.enabled === false) return false;
@@ -45,11 +44,6 @@ function hasNonTavernChronicleApi(settings) {
         return false;
     };
     return ready(settings.analysisApi) || ready(settings.summaryApi);
-}
-
-function isTransAmAutoChronicleCoordinated(ctx, settings) {
-    if (settings?.transamWindowOwner === 'haro') return false;
-    return Boolean(detectTransAmPresence(ctx, globalThis).live);
 }
 
 // Legacy facts can omit an excerpt. A supplied excerpt must be in this
@@ -329,7 +323,6 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         const wantCombinedChronicle = Boolean(
             nc.enabled &&
             nc.writeMode !== 'relay' &&
-            !isTransAmAutoChronicleCoordinated(ctx, settings) &&
             !gaps.length &&
             parts.length === 1 &&
             part.assistantText
@@ -674,7 +667,7 @@ async function _geCommitSilentExtractResult({
             const isRelay = nc.writeMode === 'relay';
             const truncatedCombined = Boolean(chronicleResult?.truncated);
             const needChronicleRetry = !chronicleCommitted || truncatedCombined;
-            if (nc.enabled && !isTransAmAutoChronicleCoordinated(liveCtx, liveSettings) &&
+            if (nc.enabled &&
                 (isRelay || (nc.autoRetryMissing !== false && needChronicleRetry)) && hasNonTavernChronicleApi(liveSettings)) {
                 const existingSummary = graph.getFloorSummary?.(messageIndex);
                 const manualLocked = existingSummary?.manualEdited === true;
@@ -703,8 +696,7 @@ async function _geCommitSilentExtractResult({
         // A display error must not request a second extraction of a saved turn.
         try {
             await syncGhostHiddenFloors(getContext());
-            const synced = reconcileTransamSyncState(getContext(), { notify: false });
-            if (synced.changed || (panelState.mounted && currentChatId() === chatId)) uiHooks.updateStatus();
+            if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
         } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
         return followUp ? missing : [];
     });
@@ -930,8 +922,7 @@ export function enqueueSilentTurnExtraction(chatId, messageIndex, expectedStamp,
                         await persistCurrentGraph(chatId);
                         try {
                             await syncGhostHiddenFloors(getContext());
-                            const synced = reconcileTransamSyncState(getContext(), { notify: false });
-                            if (synced.changed || (panelState.mounted && currentChatId() === chatId)) uiHooks.updateStatus();
+                            if (panelState.mounted && currentChatId() === chatId) uiHooks.updateStatus();
                         } catch (err) { log('建图已保存，界面刷新失败', err?.name); }
                     });
                 }
@@ -1202,7 +1193,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         if (targetGraph === graph && !options.silent && liveMsg) {
             const liveSettings = getSettings();
             const nc = liveSettings?.nativeChronicle || {};
-            if (nc.enabled && !isTransAmAutoChronicleCoordinated(getContext(), liveSettings) &&
+            if (nc.enabled &&
                 (nc.writeMode === 'relay' || nc.autoRetryMissing !== false) && hasNonTavernChronicleApi(liveSettings)) {
                 const existingSummary = targetGraph.getFloorSummary?.(messageId);
                 if (existingSummary?.manualEdited !== true && !targetGraph.hasValidFloorSummary?.(messageId, liveMsg)) {

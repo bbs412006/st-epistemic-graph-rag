@@ -123,22 +123,6 @@ test('群像重点保留私人范围，共同的约定只发一次，分别给�
     assert.equal(h.count('clue',b),undefined);
 });
 
-test('旧预设已注入清单时保留归档事件，并在原提醒位置只保留哈啰本轮重点',async()=>{
-    const h=await prepare();
-    h.taBridgeObj.modules.haroFollowups=false;
-    h.taBridgeObj.modules.pendingLedger=true;
-    const archive='[TRANS-AM CHAT EVENT ARCHIVE]\n';
-    h.messages.splice(-1,0,
-        {role:'system',content:archive+'AUTHORITATIVE HISTORICAL CONTINUITY\n旧桥已经修好。\n\n【当前未决定事项】\n- 旧清单'},
-        {role:'system',content:archive+'[ACTIVE PENDING LEDGER — READ-ONLY BOOKKEEPING]\n- 旧清单\n<ta_resolve>'});
-    const data={type:'normal',messages:h.messages};
-    await h.handlers.get('chat_completion_settings_ready')(data);
-    const text=JSON.stringify(data.messages);
-    assert.match(text,/旧桥已经修好/);
-    assert.doesNotMatch(text,/旧清单|ACTIVE PENDING LEDGER|ta_resolve/);
-    assert.ok(verifyFocus({...h,messages:data.messages}).includes(oath));
-});
-
 test('RUBY 协同和近期正文去重后，重点仍紧靠真实玩家，保留楼层引用与私密边界',async()=>{
     const h=await prepare({recent:true});
     h.idxSandbox.analysisSnapshot=analysisSnapshot;

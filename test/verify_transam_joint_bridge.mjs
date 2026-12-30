@@ -58,44 +58,6 @@ let syntheticConsole;
     const sourcesAfter = backfill.bookSources('TA-Book', book, chatAfter);
     assert.equal(sourcesAfter.length, 1, '删早期楼层后必须按 (batch, floor) + 指纹找回三红总结');
     assert.deepEqual(sourcesAfter[0].refs.map(([idx]) => idx), [0, 1], 'refs 必须映射到当前最新楼层下标');
-
-    const reportAfter = backfill.inspectTransamArchive(ctxAfter, 'TA-Book', book, g);
-    assert.equal(reportAfter.converted, 1, '删早期楼层后已转换批次不可被误判为过期');
-    assert.equal(reportAfter.stale, 0, '删早期楼层后 stale 必须保持 0');
-
-    // 归档过滤在平移后仍能精准移除已转换段落，防全知回流
-    const outgoing = {
-        type: 'normal',
-        messages: [
-            { role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n沈星把密信藏进书架夹层，并约好明晚在码头见面。\n\n【当前未决定事项】\n- 明晚码头见面' },
-            { role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[ACTIVE PENDING LEDGER — READ-ONLY BOOKKEEPING]\n- 明晚码头见面' }
-        ]
-    };
-    const filterRes = await backfill.filterConvertedArchive(outgoing, ctxAfter, g, { hideUnresolvedLedger: true, requireKnowledge: true });
-    assert.equal(filterRes.removed, 1, '平移后已转换段落必须继续被归档过滤移除');
-    assert.equal(filterRes.ledgerHidden, 2, 'hideUnresolvedLedger 必须同时移除主归档末尾与独立 [ACTIVE PENDING LEDGER] 两条待决消息');
-    assert.equal(outgoing.messages.length, 0, '归档段落与两条待决消息都被移除后不应留空系统消息');
-}
-
-// 2. 跨聊天只读归档 + annotated 标注策略（K4 + F8）
-{
-    const g = new LongTermEpistemicGraph();
-    g.registerNpc('陆离');
-    const ctx = { chat: [], chatId: 'cross-chat', chatMetadata: {} };
-    const outgoing = {
-        type: 'normal',
-        messages: [
-            {
-                role: 'system',
-                content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE CROSS-CHAT CONTINUITY ARCHIVE (read-only prior-chat memory)\n\n上一周目沈星曾偷走金钥匙。'
-            }
-        ]
-    };
-    const res = await backfill.filterConvertedArchive(outgoing, ctx, g, { annotateArchive: true, activeNpc: '陆离' });
-    assert.equal(res.crossChatArchive, true);
-    assert.equal(res.annotated, 1);
-    assert.ok(outgoing.messages[0].content.includes('【作者视角背景标注：'));
-    assert.ok(outgoing.messages[0].content.includes('[HARO CHARACTER KNOWLEDGE]'));
 }
 
 // 3. K3 小幽灵防误恢复（识别 v1.4 ta_big_summary_v1.batch）+ 阻塞楼层检测
@@ -359,37 +321,6 @@ let syntheticConsole;
     assert.equal(st.inspector.transam.patched, true);
     assert.equal(st.inspector.transam.activeTier, '4H');
 
-    // H7 + 统一覆盖账本：已由实时建图全覆盖的批次静默交接不弹待同步提醒；含缺口楼层的批次才产生 pendingSync（不自动调用模型）
-    emitBridge('transam:big-summary-batch', { batch: 'b9_covered', floors: [0, 1], count: 2 });
-    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '实时图谱已全覆盖的批次应静默交接，不再弹待同步红点');
-    assert.equal(graphInstance.coveredFloors.has(4), false);
-    emitBridge('transam:big-summary-batch', { batch: 'b9_user', floors: [4], count: 1 });
-    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '纯用户输入批次不产生待同步提醒');
-    emitBridge('transam:big-summary-batch', { batch: 'b9_mixed', floors: [0, 1, 4], count: 3 });
-    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, '已核验回复和未覆盖输入混合时无需补用户楼');
-    context.chat.push({ is_user: false, name: '陆离', mes: '<ta_zh>陆离找到了旧航海图。</ta_zh>' });
-    emitBridge('transam:big-summary-batch', { batch: 'b9', floors: [0, 1, 4, 5], count: 4 });
-    assert.equal(mountedActions.getState().inspector.transam.pendingSync?.batch, 'b9');
-    assert.deepEqual(Array.from(mountedActions.getState().inspector.transam.pendingSync.gapFloors), [5],
-        '混合批次只补未覆盖的助手楼，不依赖楼号奇偶');
-    assert.equal(graphInstance.coveredFloors.has(4), false, '不补用户楼不能把用户原文标记为已核验');
-    context.chat.pop();
-    mountedActions.dismissPendingSync();
-    assert.equal(mountedActions.getState().inspector.transam.pendingSync, null);
-
-    // D7: 三红大总结 busy 时拒绝并发回填/补缺
-    mockBridge.busy = true;
-    await assert.rejects(() => mountedActions.repairNpc('陆离', 'smart'), /三红大总结正在运行/);
-    mockBridge.busy = false;
-
-    // D5: 三红批次失效事件 -> 标记 sourceDeleted 并释放 coveredFloors
-    graphInstance.events.set('eg-backfill:["book","TA","b9",0]:0', { id: 'eg-backfill:["book","TA","b9",0]:0', messageId: 1, backfill: { book: 'TA', batch: 'b9', stamp: 's', usable: true } });
-    graphInstance.coveredFloors.set(1, 'fp1');
-    emitBridge('transam:summary-invalidated', { batch: 'b9', restoredFloors: [1] });
-    await new Promise(r => setTimeout(r, 30));
-    assert.equal(graphInstance.events.get('eg-backfill:["book","TA","b9",0]:0').backfill.sourceDeleted, true, 'D5: 失效批次事件必须标记 sourceDeleted');
-    assert.equal(graphInstance.coveredFloors.has(1), false, 'D5: 恢复显示的楼层必须移除覆盖标记');
-
     // D2: 不连续多选删楼（同时删除楼 0 和楼 2，保留楼 1、3、4）
     context.chat = [context.chat[1], context.chat[3], context.chat[4]];
     await handlers.get('message_deleted')();
@@ -410,49 +341,12 @@ let syntheticConsole;
     const matrix = mountedActions.inspectMatrix(20);
     assert.ok(matrix.npcs.length >= 1 && matrix.facts.some(f => f.content.includes('航海图')));
 
-    // #1: 异步读取世界书期间切换聊天，出站收口绝不能把新聊天事实泄露进旧聊天请求
-    {
-        let switchDuringRead = null;
-        context.chatId = 'chat-A';
-        context.chatMetadata = { [META]: { book: 'BookA', ownerChatId: 'chat-A' } };
-        context.chat = [
-            { is_user: false, name: '旁白', mes: '<ta_zh>A楼正文</ta_zh><ta_record>【历史摘要】\nA楼原始小结</ta_record>' }
-        ];
-        context.loadWorldInfo = async () => {
-            // 在 await 世界书期间模拟用户切到了 chat-B，并加载了 chat-B 的秘密事实在楼 0
-            context.chatId = 'chat-B';
-            await handlers.get('chat_changed')();
-            await graphInstance.ingestEvent({
-                event: { id: 'evt_b0', messageId: 0, participants: ['陆离'] },
-                facts: [{ id: 'f_b_secret', content: 'CHAT_B_TOP_SECRET_LEAK', isSecret: false }],
-                epistemicGrants: [{ npcId: '陆离', factId: 'f_b_secret', sourceType: 'ACTOR' }]
-            });
-            return { entries: {} };
-        };
-        await handlers.get('chat_changed')();
-        await graphInstance.ingestEvent({
-            event: { id: 'evt_a0', messageId: 0, participants: ['沈星'] },
-            facts: [{ id: 'f_a_secret', content: 'A秘密', isSecret: true }],
-            epistemicGrants: [{ npcId: '沈星', factId: 'f_a_secret', sourceType: 'ACTOR' }]
-        });
-        const reqFromA = {
-            type: 'normal',
-            messages: [
-                { role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\nA段' },
-                { role: 'assistant', __taFloor: 0, content: '<ta_zh>A楼正文</ta_zh><ta_record>【历史摘要】\nA楼原始小结</ta_record>' }
-            ]
-        };
-        await handlers.get('chat_completion_settings_ready')(reqFromA);
-        assert.doesNotMatch(JSON.stringify(reqFromA.messages), /CHAT_B_TOP_SECRET_LEAK|A楼原始小结/);
-        assert.equal(reqFromA.messages.length, 0, '#1: 切聊天后应停止旧请求，不把任何一侧的内容带进另一聊天');
-        context.loadWorldInfo = undefined;
-    }
-
     // #3: 哈罗自管历史窗口时，先裁剪已覆盖楼层再合并连续不在场占位，绝不误删未覆盖楼层
     {
         context.chatId = 'trim-before-merge';
         context.chatMetadata = {};
-        settings['st-epistemic-graph-rag'].transamWindowOwner = 'haro';
+        const savedBridge = sandbox.__taBridge__;
+        delete sandbox.__taBridge__;
         settings['st-epistemic-graph-rag'].recentWindowSize = 4;
         settings['st-epistemic-graph-rag'].steppedWindow = false;
         settings['st-epistemic-graph-rag'].isolationMode = 'strict';
@@ -476,7 +370,7 @@ let syntheticConsole;
         const outCopy = chatArr.map(m => ({ ...m }));
         await sandbox.epistemicGraphInterceptor(outCopy, 8192, () => {}, 'normal');
         assert.ok(outCopy.some(m => m.mes.includes('第2楼未覆盖必须保留')), '#3: 裁剪后合并占位时绝不能误删紧随其后的未覆盖楼层');
-        settings['st-epistemic-graph-rag'].transamWindowOwner = 'auto';
+        sandbox.__taBridge__ = savedBridge;
         settings['st-epistemic-graph-rag'].recentWindowSize = 16;
         settings['st-epistemic-graph-rag'].steppedWindow = true;
     }
@@ -536,24 +430,6 @@ let syntheticConsole;
         ];
         await handlers.get('message_deleted')();
         assert.equal([...graphInstance.facts.values()].some(f => f.content.includes('幽灵事实')), false, '#6: 当前文本不等于 compact 时绝不可回退读旧 original 重建');
-    }
-
-    // #14: 三红 busy 时调 syncTransam、以及向量重建/回填失败都不得清除 pendingTransamSync
-    {
-        context.chatId = 'pending-sync-guard';
-        context.chatMetadata = { [META]: { book: 'SyncBook', ownerChatId: 'pending-sync-guard' } };
-        context.chat = [{ is_user: false, name: '沈星', mes: '测试楼' }];
-        context.loadWorldInfo = async () => ({ entries: {} });
-        await handlers.get('chat_changed')();
-        emitBridge('transam:big-summary-batch', { batch: 'b14', floors: [0], count: 1, _taBridgeEvtId: 9001 });
-        assert.equal(mountedActions.getState().inspector.transam.pendingSync?.batch, 'b14');
-
-        // 触发三红 busy，syncTransam 提前返回不应清除提醒
-        mockBridge.busy = true;
-        await mountedActions.syncTransam();
-        assert.equal(mountedActions.getState().inspector.transam.pendingSync?.batch, 'b14', '#14: 三红正忙提前返回不得清除 pendingTransamSync');
-        mockBridge.busy = false;
-        context.loadWorldInfo = undefined;
     }
 
     // 1.5.0.3 切换接管模式后，单人物补缺立即采用新路由，旧版未联调内核才需要 SOURCE 0。
@@ -1154,34 +1030,7 @@ let syntheticConsole;
             assert.ok(!graph.events.get('other').backfill.sourceDeleted);
         }
 
-        await fresh('empty-book');
-        context.chat = [assistant('沈星在门口微笑。')];
-        context.chatMetadata = { [META]: { book: 'demo' } };
-        context.loadWorldInfo = async () => ({ entries: {} });
-        emitBridge('transam:big-summary-batch', { chatId: context.chatId, batch: 'demo1', floors: [0], count: 1, bookName: 'demo' });
-        const sync = await mountedActions.syncTransam();
-        assert.equal(sync.syncOutcome, 'unverified');
-        assert.equal(sandbox.__haroMemory__.pendingSync?.batch, 'demo1');
-        const archive = content => ({ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n' + content });
-        for (const load of [async () => null, async () => ({ entries: { broken: null } }), async () => { throw Error('故障注入'); }, async () => {
-            context.chatMetadata[META].book = 'changed';
-            return { entries: {} };
-        }]) {
-            context.loadWorldInfo = load;
-            assert.doesNotMatch(await outgoing(archive('秘密')), /秘密/);
-        }
-        context.loadWorldInfo = async () => ({ entries: {} });
-        cfg.hideUnresolvedLedger = true;
-        for (const policy of ['compatible', 'annotated', 'strict']) {
-            cfg.transamArchivePolicy = policy;
-            const ledger = '【当前未决定事项】\n- 请归还印章';
-            for (const prefix of ['', '此前的剧情。\n\n']) {
-                assert.doesNotMatch(await outgoing(archive(prefix + ledger), {
-                    role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\n[ACTIVE PENDING LEDGER — READ-ONLY BOOKKEEPING]\n- 请归还印章'
-                }), /印章/);
-            }
-        }
-
+        cfg.nativeChronicle = { enabled: false };
         cfg.realtimeBuildMode = 'background';
         await fresh('silent');
         assert.equal(sandbox.__haroMemory__.backgroundFallback, true);
@@ -1244,30 +1093,8 @@ let syntheticConsole;
     }
 }
 
-// 6. 专项单元测试：#2 双保险、#5 删光尾部回填清理、#10 阶段总结失效、#12 $& 字面量替换、#15 实时快照、#16/#21 路径安全、#17 事件去重、#18 合成三红夹具必测、#20 factsByFloor 索引
+// 6. 专项单元测试：#5 删光尾部回填清理、#10 阶段总结失效、#12 $& 字面量替换、#15 实时快照、#16/#21 路径安全、#17 事件去重、#18 合成三红夹具必测、#20 factsByFloor 索引
 {
-    // #2 双保险：即使老版补丁把 HARO EPISTEMIC PRECEDENCE 单独放在第二行，第一段已转换总结仍被精准移除
-    {
-        const f0 = { is_user: false, name: '旁白', is_system: true, mes: '第一段剧情。', extra: { [META]: { batch: 'p2', floor: 0 } } };
-        const book = { entries: { 0: { content: '第一段剧情。', extra: { [META]: { batch: 'p2', index: 0, source: [[0, backfill.floorStamp(f0)]] } } } } };
-        const ctx = { chat: [f0], chatId: 'p2', chatMetadata: { [META]: { book: 'B2', ownerChatId: 'p2' } }, loadWorldInfo: async () => book };
-        const g = new LongTermEpistemicGraph();
-        g.registerNpc('沈星');
-        const units = backfill.planSources(ctx, 'B2', book, true);
-        await g.ingestEvent({
-            event: { id: units[0].key, messageId: 0, participants: ['沈星'], backfill: { book: 'B2', stamp: units[0].stamp, refs: units[0].refs, usable: true, archiveComplete: true } },
-            facts: [{ id: 'fp2', content: '第一段剧情。' }],
-            epistemicGrants: [{ npcId: '沈星', factId: 'fp2', sourceType: 'ACTOR' }]
-        });
-        const msgWithNewlineNote = {
-            type: 'normal',
-            messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\nHARO EPISTEMIC PRECEDENCE: old newline style\n第一段剧情。' }]
-        };
-        const r = await backfill.filterConvertedArchive(msgWithNewlineNote, ctx, g, { requireKnowledge: true });
-        assert.equal(r.removed, 1, '#2: 无论优先级说明在同一行还是独立行，第一段已转换总结都必须被移除');
-        assert.equal(msgWithNewlineNote.messages.length, 0);
-    }
-
     // #5: 删空尾部某回填批次的所有来源楼层后，回填事件与事实被彻底清理
     {
         const g = new LongTermEpistemicGraph();
@@ -1960,14 +1787,13 @@ const inspectIncomplete = text => {
         assert.throws(() => ensureManualFail(), /目标楼层已变化/, `${filename}: R2-#1 手动隐藏楼层仍应被 ensureUnchanged 拒绝`);
     }
 
-    // #19 + R2-#12 + R2-#15: 校验 memory_panel.js 对矩阵撤销会话绑定、返回值及同步结果的防护
+    // #19 + R2-#12: 校验 memory_panel.js 对矩阵撤销会话绑定与返回值的防护
     {
         const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
         assert.ok(panelSrc.includes('const revoked = await actions.revokeNpcFact?.(npcId, factId);'), '#19: 矩阵撤销必须检查返回值');
         assert.ok(panelSrc.includes('if (!revoked)'), '#19: 撤销失败时不得误报成功或隐藏详情');
         assert.ok(panelSrc.includes('matrixDetailChatId') && panelSrc.includes('data-chat-id'), 'R2-#12: 矩阵详情撤销必须绑定打开详情时的 chatId');
         assert.ok(panelSrc.includes('liveChatId !== targetChatId'), 'R2-#12: 切换聊天后点击撤销必须拦截并拒绝跨会话删除');
-        assert.ok(panelSrc.includes("report?.syncOutcome === 'busy'") && panelSrc.includes("report?.syncOutcome === 'aborted'"), 'R2-#15: 面板必须按 syncOutcome 区分成功、忙碌跳过与中止');
     }
 }
 
@@ -2064,39 +1890,6 @@ const inspectIncomplete = text => {
         assert.equal(sources.length, 1, 'R2-#6: 按原始楼层号排序计算哈希后，有效阶段总结必须通过校验');
         assert.equal(sources[0].key, JSON.stringify(['stage', 'StageBook', 'st_reorder']));
         assert.equal(sources[0].text, '阶段合并总览：包含两批事件。');
-    }
-
-    // R2-#11: 正文引用 [ACTIVE PENDING LEDGER 的主归档不得被误判为独立待决提醒
-    {
-        const f0 = { is_user: false, name: '旁白', is_system: true, mes: '正文引用了 [ACTIVE PENDING LEDGER 标记。', extra: { [META]: { batch: 'b11', floor: 0 } } };
-        const book11 = { entries: { 0: { content: '正文引用了 [ACTIVE PENDING LEDGER 标记。', extra: { [META]: { batch: 'b11', index: 0, source: [[0, backfill.floorStamp(f0)]] } } } } };
-        const ctx11 = { chat: [f0], chatId: 'p11', chatMetadata: { [META]: { book: 'B11', ownerChatId: 'p11' } }, loadWorldInfo: async () => book11 };
-        const g11 = new LongTermEpistemicGraph();
-        g11.registerNpc('陆离');
-        const units11 = backfill.planSources(ctx11, 'B11', book11, true);
-        await g11.ingestEvent({
-            event: { id: units11[0].key, messageId: 0, participants: ['陆离'], backfill: { book: 'B11', stamp: units11[0].stamp, refs: units11[0].refs, usable: true, archiveComplete: true } },
-            facts: [{ id: 'f11', content: '正文引用了待决标记。' }],
-            epistemicGrants: [{ npcId: '陆离', factId: 'f11', sourceType: 'ACTOR' }]
-        });
-
-        // hideUnresolvedLedger: false 时，仍应作为主归档被正常过滤（而非跳过）
-        const outOff = {
-            type: 'normal',
-            messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n正文引用了 [ACTIVE PENDING LEDGER 标记。' }]
-        };
-        const rOff = await backfill.filterConvertedArchive(outOff, ctx11, g11, { hideUnresolvedLedger: false, requireKnowledge: true });
-        assert.equal(rOff.removed, 1, 'R2-#11: 正文引用 [ACTIVE PENDING LEDGER 的主归档在未勾选隐藏账本时仍必须正常过滤');
-        assert.equal(rOff.ledgerHidden, 0);
-
-        // hideUnresolvedLedger: true 时，未转换段落不可因正文引用该词而被整条当作独立账本删除
-        const outOn = {
-            type: 'normal',
-            messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n尚未转换的剧情提到 [ACTIVE PENDING LEDGER 规则。' }]
-        };
-        const rOn = await backfill.filterConvertedArchive(outOn, ctx11, g11, { hideUnresolvedLedger: true, requireKnowledge: true });
-        assert.equal(rOn.ledgerHidden, 0, 'R2-#11: 正文引用 [ACTIVE PENDING LEDGER 不得触发独立账本整条删除');
-        assert.equal(outOn.messages.length, 1);
     }
 
     // R2-#2, R2-#4, R2-#5: 真实执行补丁后的 reconcileOnMessageMutation（批级失效、切聊竞态、并发排队）
@@ -2455,19 +2248,6 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         vm.runInNewContext(source, sandbox, { filename: 'index.js' });
         await readyPromise;
 
-        // R2-#2 (接收端): 聊天 A 发出的事件在当前为聊天 B 时必须被彻底忽略
-        context.chatId = 'r2-chat-B';
-        context.chat = [{ is_user: false, name: '沈星', mes: 'B0' }];
-        await handlers.get('chat_changed')();
-        graphInstance.events.set('eg-backfill:["book","TA","bX",0]:0', { id: 'eg-backfill:["book","TA","bX",0]:0', messageId: 0, backfill: { book: 'TA', batch: 'bX', stamp: 's', usable: true } });
-        graphInstance.coveredFloors.set(0, 'fp0');
-        emitBridge('transam:big-summary-batch', { chatId: 'r2-chat-A', batch: 'bX', floors: [0], count: 1, _taBridgeInstanceId: 'r2', _taBridgeEvtId: 1 });
-        assert.equal(mountedActions.getState().inspector.transam.pendingSync, null, 'R2-#2: 非当前 chatId 的大总结完成事件不得污染当前聊天的 pendingSync');
-        emitBridge('transam:summary-invalidated', { chatId: 'r2-chat-A', batch: 'bX', restoredFloors: [0], _taBridgeInstanceId: 'r2', _taBridgeEvtId: 2 });
-        await new Promise(r => setTimeout(r, 20));
-        assert.equal(graphInstance.coveredFloors.has(0), true, 'R2-#2: 非当前 chatId 的失效事件不得清掉当前聊天的 coveredFloors');
-        assert.equal(graphInstance.events.get('eg-backfill:["book","TA","bX",0]:0').backfill.sourceDeleted, undefined, 'R2-#2: 非当前 chatId 的失效事件不得误标当前聊天的回执');
-
         // R2-#3 (floorIdentity 区分同文本不同时间戳楼层)
         context.chatId = 'r2-repeat';
         context.chatMetadata = {};
@@ -2578,16 +2358,6 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.equal(outPaused.messages[0].content, rawKeep, 'R2-#14: 哈罗暂停时不得剥离出站助手历史中的建图块');
         settings['st-epistemic-graph-rag'].enabled = true;
 
-        // R2-#15: syncTransam 在三红忙碌时必须返回 syncOutcome='busy' 与 syncCompleted=false
-        context.chatMetadata = { [META]: { book: 'SyncBookR2', ownerChatId: context.chatId } };
-        context.loadWorldInfo = async () => ({ entries: {} });
-        mockBridge.busy = true;
-        const busySyncRes = await mountedActions.syncTransam();
-        assert.equal(busySyncRes.syncOutcome, 'busy', 'R2-#15: 三红忙碌时 syncTransam 必须报告 syncOutcome=busy');
-        assert.equal(busySyncRes.syncCompleted, 0);
-        mockBridge.busy = false;
-        context.loadWorldInfo = undefined;
-
         // R2-#18: inspectMatrix 的 onlySecret 必须在应用 limit 截断前过滤
         context.chatId = 'r2-matrix-secret';
         context.chatMetadata = {};
@@ -2611,7 +2381,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.equal(secMatrix.facts.length, 1, 'R2-#18: 45 条更新的公开事实之后，仅秘密筛选仍必须找回第 0 楼的秘密事实');
         assert.equal(secMatrix.facts[0].factId, 'f_only_secret');
 
-        // R2-#20: 纯哈罗聊天（无三红运行态与标记）下，哈罗自动隐藏楼层绝不能产生三红阻塞告警
+        // R2-#20: 纯哈罗聊天（无三红运行态与标记）下，悬浮球红点计数必须为 0
         delete sandbox.__taBridge__;
         delete sandbox.__taCoreKernel__;
         context.chatId = 'r2-haro-only';
@@ -2623,7 +2393,6 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         await handlers.get('chat_changed')();
         const haroOnlyTransam = mountedActions.getState().inspector.transam;
         assert.equal(haroOnlyTransam.detected, false);
-        assert.equal(haroOnlyTransam.blockingHiddenFloors.length, 0, 'R2-#20: 非三红聊天不得把哈罗隐藏楼层算作三红阻塞告警');
         assert.equal(lastFabState?.badgeCount, 0, 'R2-#20: 非三红聊天悬浮球红点计数必须为 0');
     }
 }
@@ -2771,23 +2540,18 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         await readyPromise;
         await handlers.get('chat_changed')();
 
-        // 补丁版三红下：有历史小幽灵楼层，但不需要红点告警，且 mvuMode='external' 正确透传
+        // 补丁版三红下：mvuMode='external' 正确透传，悬浮球红点为 0
         const stPatched = mountedActions.getState().inspector.transam;
         assert.equal(stPatched.patched, true);
         assert.equal(stPatched.mvuMode, 'external', 'v1.4.1.2: 必须透传三红的 mvuMode');
-        assert.equal(stPatched.blockingHiddenFloors.length, 1);
-        assert.equal(stPatched.blockingHiddenNeedsAction, false, 'v1.4.1.2: 补丁版三红下小幽灵楼层不应标记为阻塞待办');
         assert.equal(lastFabState?.badgeCount, 0, 'v1.4.1.2: 补丁版三红下历史小幽灵楼层不得点亮悬浮球红点');
-        assert.equal(sandbox.__haroMemory__?.status?.().blockingHiddenCount, 0);
 
-        // 切为未打补丁三红（仅 __taCoreKernel__，无 __taBridge__）时，小幽灵楼层恢复为需要告警
+        // 切为未打补丁三红（仅 __taCoreKernel__，无 __taBridge__）时，detected=true 且 patched=false
         delete sandbox.__taBridge__;
         await handlers.get('chat_changed')();
         const stUnpatched = mountedActions.getState().inspector.transam;
         assert.equal(stUnpatched.detected, true);
         assert.equal(stUnpatched.patched, false);
-        assert.equal(stUnpatched.blockingHiddenNeedsAction, true, 'v1.4.1.2: 原版未打补丁三红仍必须告警小幽灵阻塞');
-        assert.equal(lastFabState?.badgeCount, 1, 'v1.4.1.2: 原版未打补丁三红下悬浮球红点应计入阻塞楼层');
 
         // 切回补丁版三红，验证单人场无前缀 <ta_inner> 放行、动态约束含 Slot 8 & 玩家心声 0% 红线，以及回复收尾立刻清空提示词
         sandbox.__taBridge__ = patchedBridge;
@@ -2826,11 +2590,11 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.equal(prompts.get('epistemic_graph_rag_build'), '', 'v1.4.1.2: GENERATION_ENDED 必须清空残留提示词');
     }
 
-    // 8.3 核对 memory_panel.js 对补丁版三红小幽灵的温和蓝色横幅与 MVU 胶囊
+    // 8.3 核对 memory_panel.js 已移除三红大总结 UI，并保留外置分析插件权限与独立纪要页
     {
         const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
-        assert.ok(panelSrc.includes('补丁版三红大总结会自动纳入并接管隐藏归属'), 'v1.4.1.2: 补丁版三红横幅必须降级为温和说明');
-        assert.ok(panelSrc.includes('MVU：外部二次更新'), 'v1.4.1.2: 总览胶囊应展示外部 MVU 状态');
+        assert.ok(!panelSrc.includes('补丁版三红大总结会自动纳入并接管隐藏归属'), 'v4.0: 三红大总结横幅已彻底移除');
+        assert.ok(panelSrc.includes('data-config-field="analysisAccess"'), 'v4.0: 必须保留外置分析插件读取权限');
     }
 }
 
@@ -2882,38 +2646,6 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.equal(g.events.has('e_sw4'), false, 'R3-#2: 重算坐标后 rollbackFloor(2) 必须清掉恢复事件');
         assert.equal(g.facts.has('f_sw4'), false, 'R3-#2: 重算坐标后 rollbackFloor(2) 必须清掉恢复事实');
         assert.equal(g.knowledgeEdges.get('陆离')?.has('f_sw4'), false, 'R3-#2: 重算坐标后 rollbackFloor(2) 必须清掉恢复认知边');
-    }
-
-    // R3-#5: filterConvertedArchive 在 loadWorldInfo 返回 null 时仍必须执行 strict/annotated 策略
-    {
-        const g5 = new LongTermEpistemicGraph(new EmbeddingService({ enableRemoteVector: false }));
-        const ctxNullBook = {
-            chatId: 'r3-null-book',
-            getCurrentChatId: () => 'r3-null-book',
-            chat: [{ is_user: false, name: '旁白', mes: '第0楼' }],
-            chatMetadata: { [META]: { book: 'MissingBook', ownerChatId: 'r3-null-book' } },
-            loadWorldInfo: async () => null
-        };
-        const outStrict = {
-            type: 'normal',
-            messages: [
-                { role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n未可读世界书的归档正文。' }
-            ]
-        };
-        const rStrict = await backfill.filterConvertedArchive(outStrict, ctxNullBook, g5, { strictArchive: true });
-        assert.equal(outStrict.messages.length, 0, 'R3-#5: strict 模式下即使 loadWorldInfo 返回 null 也必须移除原始归档防止泄密');
-        assert.equal(rStrict.unknownArchive, true);
-
-        const outAnnot = {
-            type: 'normal',
-            messages: [
-                { role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n未可读世界书的归档正文。' }
-            ]
-        };
-        const rAnnot = await backfill.filterConvertedArchive(outAnnot, ctxNullBook, g5, { annotateArchive: true });
-        assert.equal(outAnnot.messages.length, 1);
-        assert.ok(outAnnot.messages[0].content.includes('【作者视角背景标注：'), 'R3-#5: annotated 模式下即使 loadWorldInfo 返回 null 也必须注入认知防泄密警示');
-        assert.equal(rAnnot.annotated, 1);
     }
 
     // R3-#8: excludeNpcRecord / removeNpc 不得因重叠别名误删或封锁另一位已登记 NPC
@@ -3179,15 +2911,6 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.ok(bfEv, 'R3-#10: 回填事件应成功入库');
         assert.equal(bfEv.backfill.refusedGrantCount, 1, 'R3-#10: 被 ingestEvent 拒绝的授权数必须记入 refusedGrantCount');
         assert.equal(bfEv.backfill.archiveComplete, false, 'R3-#10: 只要存在被拒授权，archiveComplete 必须为 false');
-
-        // 验证兼容模式 filterConvertedArchive 不会移除该不完整转换的原始归档
-        const outCompat = {
-            type: 'normal',
-            messages: [{ role: 'system', content: '[TRANS-AM CHAT EVENT ARCHIVE]\nAUTHORITATIVE HISTORICAL CONTINUITY\n\n陆离在钟楼低声念出口令，沈星站在远处张望。' }]
-        };
-        const rCompat = await backfill.filterConvertedArchive(outCompat, context, graphInstance, { requireKnowledge: true });
-        assert.equal(rCompat.removed, 0, 'R3-#10: 含被拒授权的不完整转换归档在兼容模式下不得被静默移除');
-        assert.equal(outCompat.messages.length, 1);
     }
 
     // R3-#6 & R3-#12: 补丁控制台跨聊天队列（不跨聊执行 + 切回源聊自动补跑）与同步按钮禁用/异步错误反馈
@@ -3605,7 +3328,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
         assert.ok(scenePrompt.includes('青铜怀表'), '群像提示词应保留幸存记忆');
     }
 
-    // 10.2 端到端沙箱：transam:summary-invalidated 触发后，epistemicGraphInterceptor 实际注入给模型的提示词不再包含「沈星拿到玉佩」
+    // 10.2 端到端沙箱：markTransamBatchInvalidated 标记来源失效后，epistemicGraphInterceptor 实际注入给模型的提示词不再包含「沈星拿到玉佩」
     {
         let source = runtimeSource();
         source = source.replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/\bexport\s+(?=(?:async\s+)?function|const|let|class)/g, '');
@@ -3622,8 +3345,7 @@ host[slot]={dispose,switchTier:switchTierImmediately};
                 activeSpeaker: '沈星',
                 recentWindowSize: 16,
                 topK: 8,
-                maskAbsentHistory: true,
-                transamWindowOwner: 'auto'
+                maskAbsentHistory: true
             }
         };
         const context = {
@@ -3731,18 +3453,15 @@ host[slot]={dispose,switchTier:switchTierImmediately};
             epistemicGrants: [{ npcId: '沈星', factId: 'f_watch_e2e', sourceType: 'ACTOR' }]
         }, { skipEmbedding: true });
 
-        // 删除楼 2 并派发三红失效事件
+        // 删除楼 2 并标记对应旧归档批次来源失效
         context.chat.splice(2, 1);
         await handlers.get('message_deleted')();
-        for (const fn of bridgeListeners.get('transam:summary-invalidated') || []) {
-            await fn({ chatId: 'jade-invalidated-e2e', batch: 'b_jade_e2e', restoredFloors: [1, 2], _taBridgeInstanceId: 'e2e', _taBridgeEvtId: 1 });
-        }
-        await new Promise(r => setTimeout(r, 20));
+        graphInstance.markTransamBatchInvalidated('b_jade_e2e', [1, 2]);
 
         // 下一轮生成拦截器：实际发给模型的 epistemic_graph_rag 提示词中绝不可再出现「沈星拿到玉佩」
         await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
         const injectedPrompt = prompts.get('epistemic_graph_rag') || '';
-        assert.ok(!injectedPrompt.includes('沈星拿到玉佩') && !injectedPrompt.includes('玉佩'), '端到端拦截器：三红批次失效后，「沈星拿到玉佩」必须从下一轮发给模型的提示词中彻底消失');
+        assert.ok(!injectedPrompt.includes('沈星拿到玉佩') && !injectedPrompt.includes('玉佩'), '端到端拦截器：来源失效后，「沈星拿到玉佩」必须从下一轮发给模型的提示词中彻底消失');
         assert.ok(injectedPrompt.includes('青铜怀表已经修好'), '端到端拦截器：未失效的幸存记忆仍应正常注入');
 
         // 知情矩阵仍保留记录并标明 sourceDeleted=true 供作者核查

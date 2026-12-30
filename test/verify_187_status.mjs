@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-    assessFloorsRealtimeCoverage, effectiveRealtimeFloors, filterConvertedArchive, floorStamp,
-    inspectTransamArchive, planTransamGapSources, updateCoverage,
+    assessFloorsRealtimeCoverage, effectiveRealtimeFloors, floorStamp, updateCoverage,
 } from '../backfill.js';
 import { exportGraphJson, importGraphJson } from '../graph_io.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
@@ -25,7 +24,7 @@ const claim = content => ({
 });
 
 async function fixture(chat, answer = () => quiet) {
-    const { ctx, graph, wandActions: actions, idxSandbox: host, listeners } = await bootHarness({ chat });
+    const { ctx, graph, wandActions: actions, idxSandbox: host } = await bootHarness({ chat });
     ctx.saveMetadata = async () => {};
     const settings = host.extension_settings['st-epistemic-graph-rag'];
     Object.assign(settings, { realtimeBuildMode: 'inline', autoHideCoveredFloors: false, summaryApi: { mode: 'tavern' } });
@@ -50,10 +49,6 @@ async function fixture(chat, answer = () => quiet) {
         }
     }
     const floors = chat.map((_, i) => i);
-    const emit = () => {
-        listeners.get('transam:big-summary-batch')({ detail: { chatId: ctx.chatId, batch: 'b1', floors } });
-        return actions.getState().inspector.transam.pendingSync;
-    };
     function archive() {
         const source = chat.map((row, floor) => {
             row.is_system = true;
@@ -65,7 +60,7 @@ async function fixture(chat, answer = () => quiet) {
         ctx.loadWorldInfo = async () => book;
         return book;
     }
-    return { ctx, graph, actions, settings, sent, archive, emit, floors };
+    return { ctx, graph, actions, settings, sent, archive, floors };
 }
 
 function states(result, completed, noFacts, partial, unbuilt) {
@@ -75,52 +70,39 @@ function states(result, completed, noFacts, partial, unbuilt) {
     assert.deepEqual([...result.unbuiltFloors], unbuilt);
 }
 
-test('四种状态在智能补缺、三红检查、批次提示和实际请求中一致，用户输入不单列', async () => {
+test('四种状态在智能补缺和实时覆盖评估中一致，用户输入不单列', async () => {
     const start = '沈星抵达渡口。';
     const chat = [
         assistant(start, claim(start)), user(), assistant('风声依旧。', p29),
         assistant('月色未变。', { facts: [], grants: [] }), assistant('暮色沉沉。'), assistant('云影未散。', quiet),
     ];
-    const { ctx, graph, actions, sent, archive, emit, floors } = await fixture(chat);
-    const book = archive();
+    const { graph, actions, sent, archive, floors } = await fixture(chat);
+    archive();
     const preview = await actions.previewBackfill();
     states(preview, [0], [2, 5], [3], [4]);
     assert.deepEqual([...preview.plannedFloors], [3, 4]);
     assert.deepEqual([...preview.userFloors], [1]);
-    for (const check of [assessFloorsRealtimeCoverage(floors, chat, graph),
-        inspectTransamArchive(ctx, bookName, book, graph), emit()]) {
-        states(check, [0], [2, 5], [3], [4]);
-        assert.deepEqual([...check.gapFloors], [3, 4]);
-    }
+    const check = assessFloorsRealtimeCoverage(floors, chat, graph);
+    states(check, [0], [2, 5], [3], [4]);
+    assert.deepEqual([...check.gapFloors], [3, 4]);
     assert.equal(sent.length, 0);
-    await actions.syncTransam();
+    await actions.start('gap');
     assert.deepEqual(sent.splice(0), ['旁白：月色未变。', '旁白：暮色沉沉。']);
-    assert.equal(emit(), null, '本批次没有黄、红楼层后应解除提醒');
-    const report = await actions.syncTransam();
-    assert.equal(report.syncOutcome, 'no_new_facts');
-    assert.equal(report.noFactsUnits, 1);
-    assert.equal(report.converted, 0);
-    assert.equal(report.pending, 0);
-    assert.deepEqual([...report.gapFloors], []);
+    states(await actions.previewBackfill(), [0], [2, 3, 4, 5], [], []);
+    await actions.start('gap');
     assert.deepEqual(sent, []);
     assert.deepEqual([...graph.coveredFloors.keys()], [0]);
     assert.equal(graph.facts.size, 1);
-    const message = '[TRANS-AM CHAT EVENT ARCHIVE]\nSUMMARY\n\n' + recap;
-    const data = { type: 'normal', messages: [{ role: 'system', content: message }] };
-    const filtered = await filterConvertedArchive(data, ctx, graph);
-    assert.equal(filtered.removed, 0);
-    assert.equal(data.messages[0].content, message, '无新增不充当归档交接证据');
 });
 
-test('三红自动提醒排除用户输入及正文筛选未命中楼，手动检查仍能看到跳过原因', async () => {
-    const { settings, archive, emit, actions, sent } = await fixture([user(), assistant('不参与建图。')]);
+test('智能补缺排除用户输入及正文筛选未命中楼，仍能看到跳过原因', async () => {
+    const { settings, archive, actions, sent } = await fixture([user(), assistant('不参与建图。')]);
     settings.includeTags = 'story';
     archive();
-    assert.equal(emit(), null);
     const preview = await actions.previewBackfill();
     states(preview, [], [], [], []);
     assert.deepEqual([...preview.emptyFloors], [1]);
-    await actions.syncTransam();
+    await actions.start('gap');
     assert.deepEqual(sent, []);
     assert.match(actions.getState().skipSummary, /未命中正文包含规则（#1）/);
 });
@@ -175,13 +157,13 @@ test('历史无新增回执随存档保留，选取不同原文、切换分支�
     assert.deepEqual([...(await actions.previewBackfill()).plannedFloors], [0]);
 });
 
-test('仅对大总结返回的无新增不替代可读原文的核验', async () => {
+test('仅对世界书摘要返回的无新增不替代可读原文的核验', async () => {
     const { actions, sent, archive } = await fixture([assistant('河面平静。')]);
     archive();
     await actions.start('book');
     assert.deepEqual(sent.splice(0), [recap]);
     assert.deepEqual([...(await actions.previewBackfill()).plannedFloors], [0]);
-    await actions.syncTransam();
+    await actions.start('gap');
     assert.deepEqual(sent, ['旁白：河面平静。']);
 });
 
@@ -189,14 +171,13 @@ test('混合归档只有一楼缺少原文时，整段摘要的引用不能让�
     const fact = '沈星收好船票。';
     const chat = [assistant('河面平静。', p29), assistant(fact, claim(fact)),
         assistant('<ta_record>【历史摘要】河边有动静。</ta_record>')];
-    const { ctx, graph, actions, archive } = await fixture(chat);
-    const book = archive();
+    const { actions, archive } = await fixture(chat);
+    archive();
     const plan = await actions.previewBackfill();
     states(plan, [1], [0], [], [2]);
     assert.equal(plan.archiveUnits, 1);
     assert.deepEqual([...plan.plannedFloors], [2]);
     assert.deepEqual([...plan.coveredFloors], [0, 1]);
-    assert.deepEqual(inspectTransamArchive(ctx, bookName, book, graph).gapFloors, [2]);
 });
 
 test('补抽返回无新增不能覆盖此前部分成功的事实和知情边', async () => {
@@ -215,48 +196,40 @@ test('补抽返回无新增不能覆盖此前部分成功的事实和知情边',
     assert.equal(graph.coveredFloors.size, 0);
 });
 
-test('长正文只确认部分分片时仍为提取不完整，智能补缺和三红仅补剩余分片', async () => {
+test('长正文只确认部分分片时仍为提取不完整，智能补缺仅补剩余分片', async () => {
     const chat = [assistant('夜'.repeat(6000) + '河面平静。')];
     let retry = false;
-    const { ctx, graph, actions, sent, archive } = await fixture(chat, text =>
+    const { graph, actions, sent } = await fixture(chat, text =>
         text.includes('河面平静') && !retry ? { facts: [], grants: [] } : quiet);
     await actions.start('gap');
     assert.equal(sent.length, 2);
     const tail = sent[1];
     assert.match(tail, /河面平静/);
     states(await actions.previewBackfill(), [], [], [0], []);
-    const book = archive();
-    states(inspectTransamArchive(ctx, bookName, book, graph), [], [], [0], []);
-    assert.deepEqual(planTransamGapSources(ctx, bookName, book, graph).map(s => s.text), [tail]);
     retry = true;
     sent.length = 0;
-    await actions.syncTransam();
+    await actions.start('gap');
     assert.deepEqual(sent.splice(0), [tail]);
     states(await actions.previewBackfill(), [], [0], [], []);
     await actions.start('gap');
-    await actions.syncTransam();
     assert.deepEqual(sent, []);
     assert.equal(graph.coveredFloors.size, 0);
 });
 
-test('长楼混合有效和无新增分片时任务完成，保留原文和归档，删楼平移后不重发', async () => {
+test('长楼混合有效和无新增分片时任务完成，保留原文，删楼平移后不重发', async () => {
     const fact = '沈星提起行囊。';
     const chat = [user(), assistant('雨'.repeat(6000) + fact)];
-    const { graph, actions, sent, archive } = await fixture(chat, text =>
+    const { graph, actions, sent } = await fixture(chat, text =>
         text.includes(fact) ? { ...claim(fact), participants: ['沈星'] } : quiet);
     await actions.start('gap');
     assert.equal(sent.splice(0).length, 2);
     states(await actions.previewBackfill(), [1], [], [], []);
     chat.shift();
-    graph.shiftFloorsAfterDelete(0);
+    await actions.start('gap');
     const batch = assessFloorsRealtimeCoverage([0], chat, graph);
     states(batch, [0], [], [], []);
     assert.equal(batch.reviewed, true);
     assert.equal(batch.covered, false);
-    archive();
-    const report = await actions.syncTransam();
-    assert.equal(report.converted, 0);
-    assert.deepEqual([...report.gapFloors], []);
     assert.equal(graph.coveredFloors.size, 0);
     assert.deepEqual([...graph.facts.values()].map(f => [f.messageId, f.content]), [[0, fact]]);
     assert.deepEqual(sent, []);

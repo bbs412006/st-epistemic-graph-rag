@@ -19,7 +19,7 @@ let mountedPanel = null;
 
 const MENU_ID = 'eg-memory-wand-entry';
 const ROOT_ID = 'eg-memory-panel';
-const VALID_TABS = new Set(['overview', 'memories', 'matrix', 'data', 'logs', 'backfill', 'settings']);
+const VALID_TABS = new Set(['overview', 'memories', 'chronicles', 'matrix', 'logs', 'backfill', 'settings']);
 const UI_THEMES = [
     { id: 'auto', name: '自动适配', swatch: 'linear-gradient(135deg,#e07c9c 50%,#7c9cff 50%)', desc: '三红联调自动玫红，独立自动星蓝' },
     { id: 'transam', name: '三红炽玫', swatch: '#e07c9c', desc: 'TRANS-AM 玫瑰绯红' },
@@ -191,7 +191,7 @@ function promptGroupFoldHtml(group, state, { card = false } = {}) {
         return `<details class="egm-settings-card egm-fold-card egm-prompt-fold" data-fold="promptGroup_${group}" data-prompt-group="${group}">
           <summary class="egm-fold-summary">
             <span class="egm-section-title">${egIcon('edit')}${escapeHtml(meta.title)}</span>
-            <span class="egm-ta-pill ${badgeClass}" data-prompt-group-badge="${group}">${badgeText}</span>
+            <span class="egm-ta-pill ${badgeClass}" data-prompt-group-badge="${group}" ${single ? `data-prompt-status="${escapeHtml(entries[0].key)}"` : ''}>${badgeText}</span>
           </summary>
           <div class="egm-fold-body">${content}</div>
         </details>`;
@@ -267,6 +267,11 @@ let dataPageIdx = 0;
 let dataDbInventory = null;
 let dataDbLoading = false;
 let dataRenderedChatId = '';
+let chronicleSearchQuery = '';
+let chronicleFilter = 'all';
+let chronicleSort = 'asc';
+let chroniclePageIdx = 0;
+let chronicleRenderedChatId = '';
 const chronicleExpandedFloors = new Set();
 let chronicleEditingFloor = null;
 
@@ -392,185 +397,7 @@ function releasePanel() {
     liveBarMeasureRaf = 0;
 }
 
-function buildArchivePolicyDiagram(kind) {
-    const svgHead = '<svg class="egm-policy-svg" viewBox="0 0 360 88" role="img" aria-hidden="true" focusable="false">';
-    const leftHaro =
-        '<rect x="6" y="61" width="102" height="21" rx="5" class="egm-svg-box-accent"/>' +
-        '<text x="57" y="75" text-anchor="middle" class="egm-svg-label-accent">哈罗知情图谱</text>';
-    if (kind === 'coexist') {
-        return svgHead +
-            // Left top: TransAm summary with 2 public lines + 1 secret line
-            '<rect x="6" y="6" width="102" height="50" rx="6" class="egm-svg-box"/>' +
-            '<text x="57" y="18" text-anchor="middle" class="egm-svg-title">三红大总结</text>' +
-            '<rect x="13" y="23" width="88" height="8" rx="3" class="egm-svg-bar-ok"/>' +
-            '<text x="57" y="29.5" text-anchor="middle" class="egm-svg-tiny">宏观脉络 / 背景</text>' +
-            '<rect x="13" y="33" width="88" height="8" rx="3" class="egm-svg-bar-danger"/>' +
-            '<text x="57" y="39.5" text-anchor="middle" class="egm-svg-tiny-danger">🔒 角色未知秘密</text>' +
-            '<rect x="13" y="43" width="88" height="8" rx="3" class="egm-svg-bar-ok"/>' +
-            '<text x="57" y="49.5" text-anchor="middle" class="egm-svg-tiny">无视角世界大事</text>' +
-            leftHaro +
-            // Connectors
-            '<path d="M108 31 H133 M225 31 H246" class="egm-svg-arrow"/>' +
-            '<path d="M242 28 L247 31 L242 34" class="egm-svg-head"/>' +
-            '<path d="M108 71 H246" class="egm-svg-arrow-accent"/>' +
-            '<path d="M242 68 L247 71 L242 74" class="egm-svg-head-accent"/>' +
-            // Middle gate: Plan C one-time analysisApi split + local 0ms safety net
-            '<rect x="135" y="8" width="90" height="46" rx="7" class="egm-svg-gate-ok"/>' +
-            '<text x="180" y="21" text-anchor="middle" class="egm-svg-gate-title">分析API一次拆分</text>' +
-            '<text x="180" y="33" text-anchor="middle" class="egm-svg-sub">归档缓存 · 出站0ms</text>' +
-            '<rect x="143" y="39" width="74" height="10" rx="3" class="egm-svg-bar-ok"/>' +
-            '<text x="180" y="46.5" text-anchor="middle" class="egm-svg-tiny">剥离秘密 + 本地兜底</text>' +
-            // Right output: Sent to model
-            '<rect x="249" y="6" width="105" height="76" rx="6" class="egm-svg-out"/>' +
-            '<text x="301" y="18" text-anchor="middle" class="egm-svg-title">发给模型</text>' +
-            '<rect x="256" y="23" width="91" height="12" rx="3" class="egm-svg-bar-ok"/>' +
-            '<text x="301" y="31.5" text-anchor="middle" class="egm-svg-tiny">纯净宏观底稿（无黑洞）</text>' +
-            '<rect x="256" y="38" width="91" height="12" rx="3" class="egm-svg-bar-warn"/>' +
-            '<text x="301" y="46.5" text-anchor="middle" class="egm-svg-tiny-warn">已知私密按视角拼回</text>' +
-            '<rect x="256" y="54" width="91" height="22" rx="4" class="egm-svg-box-accent"/>' +
-            '<text x="301" y="68" text-anchor="middle" class="egm-svg-label-accent">角色记忆 · 关系</text>' +
-            '</svg>';
-    }
-    if (kind === 'compatible') {
-        return svgHead +
-            '<rect x="6" y="6" width="102" height="50" rx="6" class="egm-svg-box"/>' +
-            '<text x="57" y="18" text-anchor="middle" class="egm-svg-title">三红大总结</text>' +
-            '<rect x="13" y="23" width="88" height="13" rx="3" class="egm-svg-bar-ok"/>' +
-            '<text x="57" y="32" text-anchor="middle" class="egm-svg-tiny">✓ 哈罗已建图段</text>' +
-            '<rect x="13" y="39" width="88" height="12" rx="3" class="egm-svg-bar-warn"/>' +
-            '<text x="57" y="47.5" text-anchor="middle" class="egm-svg-tiny-warn">△ 未建图缺口段</text>' +
-            leftHaro +
-            '<path d="M108 31 H133 M225 45 H246" class="egm-svg-arrow"/>' +
-            '<path d="M242 42 L247 45 L242 48" class="egm-svg-head"/>' +
-            '<path d="M108 71 H246" class="egm-svg-arrow-accent"/>' +
-            '<path d="M242 68 L247 71 L242 74" class="egm-svg-head-accent"/>' +
-            '<rect x="135" y="8" width="90" height="46" rx="7" class="egm-svg-gate"/>' +
-            '<text x="180" y="22" text-anchor="middle" class="egm-svg-gate-title">✂ 智能交接</text>' +
-            '<text x="180" y="34" text-anchor="middle" class="egm-svg-sub">✕ 已覆盖自动裁掉</text>' +
-            '<text x="180" y="47" text-anchor="middle" class="egm-svg-tiny-warn">仅放行缺口补漏</text>' +
-            '<rect x="249" y="6" width="105" height="76" rx="6" class="egm-svg-out"/>' +
-            '<text x="301" y="18" text-anchor="middle" class="egm-svg-title">发给模型</text>' +
-            '<rect x="256" y="23" width="91" height="13" rx="3" class="egm-svg-bar-ghost"/>' +
-            '<text x="301" y="32" text-anchor="middle" class="egm-svg-sub">已覆盖段已省去</text>' +
-            '<rect x="256" y="39" width="91" height="13" rx="3" class="egm-svg-bar-warn"/>' +
-            '<text x="301" y="48" text-anchor="middle" class="egm-svg-tiny-warn">仅留缺口段兜底</text>' +
-            '<rect x="256" y="56" width="91" height="20" rx="4" class="egm-svg-box-accent"/>' +
-            '<text x="301" y="69" text-anchor="middle" class="egm-svg-label-accent">哈罗精准召回</text>' +
-            '</svg>';
-    }
-    if (kind === 'annotated') {
-        return svgHead +
-            '<rect x="6" y="6" width="102" height="50" rx="6" class="egm-svg-box"/>' +
-            '<text x="57" y="18" text-anchor="middle" class="egm-svg-title">三红大总结</text>' +
-            '<rect x="13" y="23" width="88" height="13" rx="3" class="egm-svg-bar-ok"/>' +
-            '<text x="57" y="32" text-anchor="middle" class="egm-svg-tiny">✓ 哈罗已建图段</text>' +
-            '<rect x="13" y="39" width="88" height="12" rx="3" class="egm-svg-bar-warn"/>' +
-            '<text x="57" y="47.5" text-anchor="middle" class="egm-svg-tiny-warn">△ 未建图缺口段</text>' +
-            leftHaro +
-            '<path d="M108 31 H133 M225 41 H246" class="egm-svg-arrow"/>' +
-            '<path d="M242 38 L247 41 L242 44" class="egm-svg-head"/>' +
-            '<path d="M108 71 H246" class="egm-svg-arrow-accent"/>' +
-            '<path d="M242 68 L247 71 L242 74" class="egm-svg-head-accent"/>' +
-            '<rect x="135" y="8" width="90" height="46" rx="7" class="egm-svg-gate-warn"/>' +
-            '<text x="180" y="22" text-anchor="middle" class="egm-svg-gate-title">✂ 交接 + 🏷 加注</text>' +
-            '<text x="180" y="34" text-anchor="middle" class="egm-svg-sub">裁掉已覆盖内容</text>' +
-            '<text x="180" y="47" text-anchor="middle" class="egm-svg-tiny-warn">缺口贴防串戏签</text>' +
-            '<rect x="249" y="6" width="105" height="76" rx="6" class="egm-svg-out"/>' +
-            '<text x="301" y="18" text-anchor="middle" class="egm-svg-title">发给模型</text>' +
-            '<rect x="256" y="23" width="91" height="13" rx="3" class="egm-svg-bar-warn"/>' +
-            '<text x="301" y="32" text-anchor="middle" class="egm-svg-tiny-warn">⚠ 仅作者视角提醒</text>' +
-            '<rect x="256" y="39" width="91" height="13" rx="3" class="egm-svg-bar-warn"/>' +
-            '<text x="301" y="48" text-anchor="middle" class="egm-svg-tiny-warn">缺口原摘要</text>' +
-            '<rect x="256" y="56" width="91" height="20" rx="4" class="egm-svg-box-accent"/>' +
-            '<text x="301" y="69" text-anchor="middle" class="egm-svg-label-accent">哈罗精准召回</text>' +
-            '</svg>';
-    }
-    return svgHead +
-        '<rect x="6" y="6" width="102" height="50" rx="6" class="egm-svg-box"/>' +
-        '<text x="57" y="18" text-anchor="middle" class="egm-svg-title">三红大总结</text>' +
-        '<rect x="13" y="24" width="88" height="7" rx="3" class="egm-svg-bar-ghost"/>' +
-        '<rect x="13" y="34" width="88" height="7" rx="3" class="egm-svg-bar-ghost"/>' +
-        '<rect x="13" y="44" width="88" height="7" rx="3" class="egm-svg-bar-ghost"/>' +
-        leftHaro +
-        '<path d="M108 31 H133" class="egm-svg-arrow"/>' +
-        '<path d="M108 71 H246" class="egm-svg-arrow-accent"/>' +
-        '<path d="M242 68 L247 71 L242 74" class="egm-svg-head-accent"/>' +
-        '<rect x="135" y="8" width="90" height="46" rx="7" class="egm-svg-gate-danger"/>' +
-        '<text x="180" y="24" text-anchor="middle" class="egm-svg-tiny-danger">🛡 严格隔离墙</text>' +
-        '<text x="180" y="37" text-anchor="middle" class="egm-svg-sub">全局摘要整段隐藏</text>' +
-        '<text x="180" y="49" text-anchor="middle" class="egm-svg-tiny-danger">✕ 绝不送入模型</text>' +
-        '<rect x="249" y="6" width="105" height="76" rx="6" class="egm-svg-out"/>' +
-        '<text x="301" y="18" text-anchor="middle" class="egm-svg-title">发给模型</text>' +
-        '<rect x="256" y="23" width="91" height="20" rx="3" class="egm-svg-bar-ghost"/>' +
-        '<text x="301" y="36" text-anchor="middle" class="egm-svg-sub">三红大总结已隐藏</text>' +
-        '<rect x="256" y="47" width="91" height="29" rx="4" class="egm-svg-box-accent"/>' +
-        '<text x="301" y="60" text-anchor="middle" class="egm-svg-label-accent">100% 哈罗视角</text>' +
-        '<text x="301" y="71" text-anchor="middle" class="egm-svg-sub">仅角色亲历与已知</text>' +
-        '</svg>';
-}
-
-function buildArchivePolicyGuideHtml(panel) {
-    const current = panel?.querySelector?.('[data-config-field="transamArchivePolicy"]')?.value || 'compatible';
-    const items = [
-        {
-            id: 'coexist',
-            title: '协同共存',
-            tag: '不丢宏观 · 分析API精细去密',
-            tone: 'ok',
-            desc: '保留三红大总结里的世界观、背景与无视角大事；三红归档时由「记忆分析接口」后台一次性拆成纯净宏观底稿与受控私密子句并永久缓存，出站 0ms 按当前角色/群像知情拼装且不留黑洞占位符（本地规则做双保险；未配副接口或关闭精细开关时自动走纯本地 0-API 句级遮蔽）。',
-            metrics: ['宏观背景 ★★★★★', '防剧透 ★★★★★', '出站延迟 0ms', '补缺打扰 极低'],
-            fit: '长篇群像、世界观复杂、希望三红管大纲 + 哈罗管私密与角色认知。'
-        },
-        {
-            id: 'compatible',
-            title: '智能交接',
-            tag: '默认 · 最省 Token',
-            tone: 'accent',
-            desc: '哈罗实时或回填已完整覆盖的楼层，出站自动从三红大总结中裁除，避免同一段剧情重复占上下文；只有尚未覆盖的缺口段保留三红原摘要兜底。',
-            metrics: ['宏观背景 ★★★☆☆', '防剧透 ★★★★☆', '省 Token ★★★★★', '补缺提醒 按缺口'],
-            fit: '重视上下文长度与费用，希望旧剧情主要由哈罗视角精准召回。'
-        },
-        {
-            id: 'annotated',
-            title: '智能交接并加注',
-            tag: '缺口防串戏',
-            tone: 'warn',
-            desc: '与「智能交接」同样裁除已覆盖段落，但在保留的未建图缺口处自动附带「仅作作者背景参考，未证实前角色不知情」的边界提示。',
-            metrics: ['宏观背景 ★★★☆☆', '防剧透 ★★★★☆', '省 Token ★★★★☆', '补缺提醒 按缺口'],
-            fit: '暂时不想补齐旧缺口，又担心未建图段落让角色提前串戏。'
-        },
-        {
-            id: 'strict',
-            title: '严格隔离',
-            tag: '极致防剧透',
-            tone: 'danger',
-            desc: '出站一律屏蔽全部三红大总结正文，模型仅看到近期原文与哈罗按角色知情边界召回的记忆，彻底切断任何全局摘要泄漏途径。',
-            metrics: ['宏观背景 ★☆☆☆☆', '防剧透 ★★★★★', '省 Token ★★★★★', '依赖建图 高'],
-            fit: '强推理、谍战、狼人杀、身份隐藏等零容忍剧透的剧本。'
-        }
-    ];
-    return `<div class="egm-policy-guide">
-      <div class="egm-policy-lead"><strong>核心分工：</strong>三红大总结负责「宏观骨架与世界背景」，哈罗图谱负责「角色私密、关系与知情边界」。</div>
-      ${items.map(item => `
-        <article class="egm-policy-card is-${item.tone}${current === item.id ? ' is-current' : ''}" data-policy-card="${item.id}">
-          <header class="egm-policy-head">
-            <span class="egm-policy-title">${escapeHtml(item.title)}</span>
-            <span class="egm-policy-badges">
-              ${current === item.id ? '<span class="egm-policy-now">当前使用</span>' : ''}
-              <span class="egm-policy-tag">${escapeHtml(item.tag)}</span>
-            </span>
-          </header>
-          <div class="egm-policy-diagram">${buildArchivePolicyDiagram(item.id)}</div>
-          <p class="egm-policy-desc">${escapeHtml(item.desc)}</p>
-          <div class="egm-policy-metrics">${item.metrics.map(m => `<span>${escapeHtml(m)}</span>`).join('')}</div>
-          <div class="egm-policy-fit"><b>适合：</b>${escapeHtml(item.fit)}</div>
-        </article>`).join('')}
-    </div>`;
-}
-
-const HELP_RICH_RENDERERS = {
-    transamArchivePolicy: buildArchivePolicyGuideHtml
-};
+const HELP_RICH_RENDERERS = {};
 
 function helpDotHtml(text, label = '', extraAttrs = '') {
     const tip = String(text || '').trim();
@@ -683,9 +510,21 @@ function syncApiAdvancedSummary(section) {
     if (badge.textContent !== text) badge.textContent = text;
 }
 
+function openEmbeddedDataExplorer(panel, { scroll = true } = {}) {
+    if (!panel) return;
+    const fold = panel.querySelector('[data-fold="dataExplorer"]');
+    if (fold && !fold.open) fold.open = true;
+    renderDataTab({ loadInventory: !dataDbInventory });
+    if (scroll && fold) {
+        try { fold.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch { /* ignore */ }
+    }
+}
+
 function switchTab(tab, { skipRender = false } = {}) {
-    if (activeTab === 'matrix' && tab !== 'matrix') closeMatrixDetail({ keepEditor: true });
-    activeTab = VALID_TABS.has(tab) ? tab : 'memories';
+    const wantsDataExplorer = tab === 'data';
+    const resolvedTab = wantsDataExplorer ? 'settings' : (VALID_TABS.has(tab) ? tab : 'memories');
+    if (activeTab === 'matrix' && resolvedTab !== 'matrix') closeMatrixDetail({ keepEditor: true });
+    activeTab = resolvedTab;
     const panel = root();
     if (!panel) return;
     closeHelpPopover(panel);
@@ -711,9 +550,17 @@ function switchTab(tab, { skipRender = false } = {}) {
     });
     if (!skipRender) {
         if (activeTab === 'memories') renderWorkbench(actions?.getState?.());
+        if (activeTab === 'chronicles') renderChroniclesTab();
         if (activeTab === 'matrix') renderMatrixTab();
-        if (activeTab === 'data') renderDataTab({ loadInventory: !dataDbInventory });
         if (activeTab === 'logs') renderLogsTab();
+        if (wantsDataExplorer) {
+            openEmbeddedDataExplorer(panel, { scroll: true });
+        } else if (activeTab === 'settings' && panel.querySelector('[data-fold="dataExplorer"]')?.open) {
+            renderDataTab({ loadInventory: !dataDbInventory });
+        }
+    } else if (wantsDataExplorer) {
+        const fold = panel.querySelector('[data-fold="dataExplorer"]');
+        if (fold) fold.open = true;
     }
 }
 
@@ -1939,8 +1786,8 @@ function overviewTabHtml() {
           <h3 class="egm-subhead">${egIcon('compass')}当前会话</h3>
           <div class="egm-settings-card egm-ov-session">
             <div class="egm-ov-row">
-              <span>三红联动</span>
-              <span data-state="overviewLink"></span>
+              <span>每楼原生纪要</span>
+              <button class="menu_button egm-btn-sm" type="button" data-action="gotoChronicles">${egIcon('book')}查看纪要</button>
             </div>
             <div class="egm-ov-row">
               <span>角色知情边界</span>
@@ -1958,36 +1805,14 @@ function overviewTabHtml() {
           </div>
         </section>
       </div>
-      <h3 class="egm-subhead">${egIcon('chain')}三红联动与诊断</h3>
-      <section class="egm-settings-card egm-ov-diagnostics" data-ov-section="transam">
-        <div class="egm-ta-pills" data-state="overviewTaPills"></div>
-        <div class="egm-ta-progress-wrap" data-state="overviewTaProgressWrap" hidden>
-          <div class="egm-ta-progress-bar" data-state="overviewTaProgressBar"></div>
-          <div class="egm-ta-progress-meta" data-state="overviewTaProgressMeta"></div>
-          <div class="egm-floor-statuses" data-state="overviewTaProgressFloors"></div>
-        </div>
-        <div class="egm-hint-text" data-state="overviewTaNote" hidden></div>
-        <div class="egm-ta-alert" data-state="transamConflictAlert" hidden></div>
+      <h3 class="egm-subhead">${egIcon('seal')}纪要概览与记忆体检</h3>
+      <section class="egm-settings-card egm-ov-diagnostics" data-ov-section="health">
+        <div class="egm-ta-pills" data-state="overviewHealthPills"></div>
         <div class="egm-actions">
-          <button class="menu_button egm-btn-sm" type="button" data-action="inspectTransam">刷新联动诊断</button>
-          <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="syncTransam">同步三红大总结</button>
-          <button class="menu_button egm-btn-sm" type="button" data-action="acceptTransamGaps" hidden>忽略当前缺口</button>
-          <button class="menu_button egm-btn-sm egm-btn-warn" type="button" data-action="releaseBlockingFloors" hidden>一键释放阻塞楼层</button>
+          <button class="menu_button egm-btn-sm" type="button" data-action="gotoChronicles">${egIcon('book')}查看每楼纪要</button>
+          <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="backfillMissingChronicles" data-state="overviewBackfillChronicles" hidden>${egIcon('play')}补齐缺失纪要</button>
           <button class="menu_button egm-btn-sm" type="button" data-action="auditMemory">快速记忆体检</button>
         </div>
-        <div class="egm-ta-result-box" data-state="overviewTaLastResult" hidden></div>
-        <details class="egm-ta-backdrops" data-state="overviewTaBackdrops" hidden>
-          <summary class="egm-ta-backdrops-summary" data-state="overviewTaBackdropsTitle">精细宏观底稿明细</summary>
-          <div class="egm-ta-backdrops-toolbar">
-            <span class="egm-hint-text" data-state="overviewTaBackdropsHint">已缓存在当前聊天本地图谱中，出站 0ms 自动按视角拼装。</span>
-            <button class="menu_button egm-btn-sm" type="button" data-action="forceRefreshBackdrops" hidden>全部重新生成</button>
-          </div>
-          <div class="egm-ta-backdrops-list" data-state="overviewTaBackdropsList"></div>
-        </details>
-        <details class="egm-ta-raw-details" data-state="transamRawWrap" hidden>
-          <summary>开发者原始诊断 JSON</summary>
-          <pre data-state="transamReport" hidden style="white-space:pre-wrap;max-height:260px;overflow:auto;"></pre>
-        </details>
       </section>
       <section class="egm-settings-card egm-ov-audit-card" data-state="overviewAuditCard" data-ov-section="audit" hidden>
         <div class="egm-ta-head">
@@ -2001,7 +1826,7 @@ function overviewTabHtml() {
         </details>
       </section>
       <section class="egm-settings-card">
-        <h3 class="egm-section-title">待处理联动提醒</h3>
+        <h3 class="egm-section-title">待处理提醒</h3>
         <div data-state="overviewTodos" class="egm-ov-todos"></div>
       </section>
     </section>`;
@@ -2028,25 +1853,53 @@ function matrixTabHtml() {
     return `<section class="egm-tabpanel" data-tabpanel="matrix" role="tabpanel" hidden>${matrixWorkspaceHtml()}</section>`;
 }
 
-function dataTabHtml() {
-    return `<section class="egm-tabpanel egm-data-panel" data-tabpanel="data" role="tabpanel" hidden>
+function chroniclesTabHtml(state = {}) {
+    return `<section class="egm-tabpanel egm-chronicles-panel" data-tabpanel="chronicles" role="tabpanel" hidden>
+      <section class="egm-settings-card egm-chron-toolbar-card">
+        <div class="egm-chron-top">
+          <div class="egm-chron-title-wrap">
+            <h3 class="egm-section-title" style="margin:0;">${egIcon('book')}每楼原生纪要</h3>
+            ${helpDotHtml('每楼沉淀带公开/私密分段的详尽剧情纪要，远期对话按需精准召回且绝不隐藏原聊天楼层。私密段仅对标明知情的角色可见；人工编辑后自动锁定，不被后台覆盖。', '每楼原生纪要')}
+          </div>
+          <div class="egm-chron-summary" data-state="chroniclesSummary"></div>
+        </div>
+        <div class="egm-chron-controls">
+          <label class="egm-lookup egm-chron-search-wrap">
+            ${egIcon('search')}
+            <input class="text_pole egm-search-input" type="search" data-chronicles="search" aria-label="搜索每楼纪要" placeholder="搜 #楼号、H编号、概览、人物、地点或正文…" value="">
+          </label>
+          <div class="egm-actions egm-chron-actions">
+            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="backfillMissingChronicles" data-state="chroniclesBackfillBtn">${egIcon('play')}补齐缺失纪要</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="exportChroniclesWorldbook" data-state="chroniclesExportBtn" title="仅导出公开纪要段（自动剔除私密段与秘密词条），绝不修改当前图谱">${egIcon('book')}导出纯净版</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleSort" data-state="chroniclesSortBtn" title="切换按楼层顺序或倒序排列">时间正序</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="gotoChronicleSettings" title="前往设置调整保留原文楼数、远期召回上限与写入模式">${egIcon('adjust')}设置</button>
+          </div>
+        </div>
+        <div class="egm-chron-filters" data-state="chroniclesFilters" role="group" aria-label="纪要筛选"></div>
+      </section>
+      ${promptGroupFoldHtml('chronicle', state, { card: true })}
+      <div class="egm-chron-body" data-state="chroniclesList"></div>
+    </section>`;
+}
+
+function embeddedDataExplorerHtml() {
+    return `<div class="egm-data-panel egm-data-embedded" data-state="dataExplorerWrap">
       <div class="egm-data-carriers" data-state="dataCarriers"></div>
-      <section class="egm-settings-card egm-data-toolbar-card">
+      <div class="egm-data-toolbar-box">
         <div class="egm-data-toolbar">
           <label class="egm-lookup egm-data-search-wrap">
             ${egIcon('search')}
-            <input class="text_pole egm-search-input" type="search" data-data="search" aria-label="搜索全部落地数据" placeholder="搜角色、事实、f编号、H编号、#楼层、纪要、约定、底稿…" value="">
+            <input class="text_pole egm-search-input" type="search" data-data="search" aria-label="搜索全部落地数据" placeholder="搜角色、事实、f编号、#楼层、约定…" value="">
           </label>
           <div class="egm-actions egm-data-actions">
             <button class="menu_button egm-btn-sm" type="button" data-action="refreshDataView">${egIcon('history')}刷新</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="copyDataSummary">${egIcon('copy')}复制摘要</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="exportCompact">导出备份</button>
           </div>
         </div>
         <div class="egm-data-cats" data-state="dataCats" role="group" aria-label="落地数据分类"></div>
-      </section>
+      </div>
       <div class="egm-data-body" data-state="dataBody"></div>
-    </section>`;
+    </div>`;
 }
 
 function matrixWorkspaceHtml() {
@@ -2150,86 +2003,6 @@ function currentFloorLabel(state) {
     return state.hasChat && Number.isInteger(n) && n >= 0 ? '第 ' + n + ' 楼' : '';
 }
 
-// Check bridge presence, history ownership and recent text protection separately.
-function historyControls(ta = {}, s = {}) {
-    const linked = Boolean(ta.coordinated);
-    const paused = s.enabled === false;
-    const historical = !ta.live && ta.detected && s.transamWindowOwner !== 'haro';
-    const owner = linked ? (ta.patched ? '三红管理' : '等待确认') : (paused ? '哈啰已暂停' : '哈啰管理');
-    const n = ta.historyFloors;
-    let title, detail, warn = false;
-    if (linked) {
-        if (!ta.patched || !Number.isInteger(n) || typeof ta.modules?.historyWindow !== 'boolean') {
-            title = '未能读取三红的历史设置';
-            detail = '检测到三红，哈啰已暂停裁剪和自动隐藏。请检查联动预设和内置脚本。';
-            warn = true;
-        } else if (!ta.modules.historyWindow || n === 0) {
-            title = !ta.modules.historyWindow ? '三红的本轮存档已关闭' : '全文楼数为 0，三红不压缩旧楼';
-            detail = '近期正文保护未启用。要让写作模型看到近期完整剧情，请开启本轮存档，并将全文楼数设为正数。';
-            warn = true;
-        } else if (!ta.scriptReady || (ta.hasRows && !paused && !ta.recentNarrative)) {
-            title = '近期正文保护尚未生效';
-            detail = '未取得有效的近期楼层范围。请确认三红历史脚本已启用，并使用联动版预设。哈啰仍暂停旧楼裁剪。';
-            warn = true;
-        } else {
-            title = '全文保留设为 ' + n + ' 楼';
-            const count = ta.historyStepped ? '旧楼每 5 楼一批处理，实际可多留 0–4 楼。' : '';
-            const fold = ta.historyFold == null ? '' : ta.historyFold ? '聊天界面折叠有摘要的旧楼。' : '聊天界面不折叠旧楼。';
-            detail = '玩家输入和回复各算一楼。' + count + fold;
-        }
-    } else if (paused) {
-        title = '历史处理已暂停';
-        detail = '启用哈啰后恢复已保存的设置。';
-    } else {
-        title = '保留近期正文';
-        detail = historical ? '仅发现三红旧记录。哈啰负责本轮请求，暂不新增隐藏标记。'
-            : '哈啰在发给模型前裁剪已入库的旧楼。' + (s.steppedWindow ? '每 6 楼一批处理。' : '');
-        if (ta.live && (!ta.historyUi || !ta.scriptReady || !n)) {
-            warn = true;
-            detail += '当前为手动接管。请核对三红存档开关和联动脚本，确认近期正文保护。';
-        }
-    }
-    const protectedText = !paused && ta.recentNarrative && (!linked || !warn);
-    const scope = paused ? '哈啰已暂停，记忆过滤未启用。'
-        : protectedText ? (linked ? '三红管理正文窗口，哈啰已暂停裁剪和自动隐藏。' : '') + '近期正文供写作模型接续。哈啰单独标明各角色的知情范围。'
-            : (linked && !ta.hasRows && !warn) ? '打开聊天后核对近期正文范围。'
-            : '角色知情过滤可能影响近期正文。隐私和群像共同知情规则仍生效。';
-    return { owner, title, detail, scope, warn, linked, protectedText,
-        local: !linked && !paused,
-        ghosts: !linked && !paused && !historical,
-        canOpen: linked && ta.canOpenHistory,
-        canSelectOwner: !paused && ta.live && ((ta.historyUi && ta.scriptReady && n > 0) || s.transamWindowOwner === 'haro') };
-}
-
-function syncHistoryControls(panel, ta, s) {
-    const ui = historyControls(ta || {}, s);
-    const find = key => panel.querySelector(`[data-state="${key}"]`);
-    const put = (key, text) => { const node = find(key); if (node) node.textContent = text; };
-    const toggle = (key, on) => {
-        const block = find(key);
-        if (!block) return;
-        block.hidden = !on;
-        block.querySelectorAll('input, select, button').forEach(el => { el.disabled = !on; });
-    };
-    put('historyOwner', ui.owner);
-    put('historyTitle', ui.title);
-    put('historyDetail', ui.detail);
-    put('historyScope', ui.scope);
-    const card = find('historyControls');
-    if (card) card.dataset.warning = String(ui.warn);
-    toggle('localWindow', ui.local);
-    // Local history already has an editable window row. Managed windows
-    // show the effective count in the history title instead.
-    const title = find('historyTitle');
-    if (title) title.hidden = ui.local && !ui.warn;
-    toggle('autoHideRow', ui.ghosts);
-    toggle('windowCoordHint', ui.linked);
-    toggle('historyOwnerOptions', ui.canSelectOwner);
-    const go = panel.querySelector('[data-action="openTransamHistory"]');
-    if (go) { go.hidden = !ui.canOpen; go.disabled = !ui.canOpen; }
-    put('historyFilterTitle', ui.protectedText ? '旧记录与摘要的知情过滤' : '历史记录的知情过滤');
-}
-
 // Steppers keep editable numeric inputs so pasted values and the keyboard
 // use exactly the same bounds and save path as the increment buttons.
 function configStepper(key, name, value, min, max, step = 1, locked = false) {
@@ -2303,12 +2076,9 @@ function settingsTabHtml(state = {}) {
     const speakerMode = s.speakerMode || 'follow';
     const activeSpeaker = String(s.activeSpeaker || '');
     const isolationMode = s.isolationMode || 'strict';
-    const recentWindowSize = Number(s.recentWindowSize) || 16;
     const topK = Number(s.topK) || 8;
     const maxPromptChars = Number(s.maxPromptChars) || 3200;
     const maskAbsentHistory = s.maskAbsentHistory !== false;
-    const hideUnresolvedLedger = Boolean(s.hideUnresolvedLedger);
-    const autoHideCoveredFloors = s.autoHideCoveredFloors !== false;
     const showHaroFab = s.showHaroFab !== false;
     const mergeAbsentPlaceholders = s.mergeAbsentPlaceholders !== false;
     const autoHideFabWithTransam = s.autoHideFabWithTransam !== false;
@@ -2474,7 +2244,10 @@ function settingsTabHtml(state = {}) {
           <span>缺纪要自动静默补齐${helpDotHtml('当合体输出遗漏/截断纪要块，或内联建图完成后，自动用已配置的副接口后台静默补齐该楼纪要，不重复建图。', '缺纪要自动静默补齐')}</span>
           <input type="checkbox" data-config-field="ncAutoRetryMissing" ${ncAutoRetryMissing ? 'checked' : ''}>
         </label>
-        ${promptGroupFoldHtml('chronicle', state)}
+        <button class="egm-pref-row egm-pref-link" type="button" data-action="gotoChronicles">
+          <span>查看每楼纪要、批量补齐与编辑提示词</span>
+          <span>去「纪要」页 ${egIcon('forward')}</span>
+        </button>
       </section>
 
       ${settingsHeading('模型接口设置', 'adjust', helpDotHtml('酒馆主模型负责正文和内联建图；下方 4 项按需展开配置、各自独立保存，点击「测试连接」会真实发起一次检测请求。', '模型接口设置'))}
@@ -2487,90 +2260,35 @@ function settingsTabHtml(state = {}) {
         </div>
       </div>
 
-      ${settingsHeading('历史与角色知情', 'seal', '<span class="egm-ta-pill is-accent" data-state="historyOwner"></span>')}
+      ${settingsHeading('历史与角色知情', 'seal', helpDotHtml('这些规则仅在发送给模型前过滤角色未获知的历史内容，绝不隐藏聊天界面原楼层。原文窗口长度由上方「每楼原生纪要 → 保留最近原文楼数」控制。', '历史与角色知情'))}
       <section class="egm-settings-card egm-pref-list egm-history-card" data-state="historyControls">
-        <div class="egm-pref-row" data-state="localWindow" hidden>
-          <span>最近正文楼数</span>
-          ${configStepper('recentWindowSize', '最近正文楼数', recentWindowSize, 2, 64, 1, true)}
-        </div>
-        <div aria-live="polite" class="egm-history-summary">
-          <strong data-state="historyTitle"></strong>
-          <div data-state="historyDetail"></div>
-        </div>
-        <div class="egm-history-routing" data-state="windowCoordHint" hidden>
-          <span>三红 → 前端与模块 → 本轮存档</span>
-          <button type="button" class="menu_button egm-btn-primary" data-action="openTransamHistory" hidden>去三红调整</button>
-        </div>
-        <div data-state="autoHideRow" hidden>
-          <label class="egm-pref-row">
-            <span>自动隐藏已入库的旧楼${helpDotHtml('自动为已完整入库的旧楼打上小幽灵隐藏标记，关闭后保留原有隐藏标记。', '自动隐藏已入库的旧楼')}</span>
-            <input type="checkbox" data-config-field="autoHideCoveredFloors" ${autoHideCoveredFloors ? 'checked' : ''} disabled>
-          </label>
-        </div>
-        <details class="egm-pref-fold">
-          <summary data-state="historyFilterTitle">历史记录的知情过滤</summary>
-          <div class="egm-history-filters">
-            <div class="egm-history-scope" data-state="historyScope"></div>
-            <label class="egm-field">
-              <span>单角色视角的过滤方式${helpDotHtml('这些规则只改变发送给模型的内容，不隐藏聊天界面楼层。关闭缺席过滤后，私密事实仍受保护，群像仍按共同知情范围处理。', '历史知情过滤')}</span>
-              <select class="text_pole" data-config-field="isolationMode">
-                <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格过滤（推荐）</option>
-                <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先</option>
-              </select>
-            </label>
-            <label class="egm-pref-row">
-              <span>过滤该角色不在场的记录</span>
-              <input type="checkbox" data-config-field="maskAbsentHistory" ${maskAbsentHistory ? 'checked' : ''}>
-            </label>
-            <label class="egm-pref-row">
-              <span>合并连续的缺席提示</span>
-              <input type="checkbox" data-config-field="mergeAbsentPlaceholders" ${mergeAbsentPlaceholders ? 'checked' : ''}>
-            </label>
-          </div>
-        </details>
-        <label class="egm-field" data-state="historyOwnerOptions" hidden>
-          <span>更换历史管理方</span>
-          <select class="text_pole" data-config-field="transamWindowOwner" disabled>
-            <option value="auto" ${s.transamWindowOwner !== 'haro' ? 'selected' : ''}>自动跟随三红（推荐）</option>
-            <option value="haro" ${s.transamWindowOwner === 'haro' ? 'selected' : ''}>手动交给哈啰</option>
+        <label class="egm-field">
+          <span>单角色视角的过滤方式${helpDotHtml('严格过滤：按知情边严格过滤未获知记录；缓存优先：尽量减少对近期窗口内历史文本的改动以复用提示词缓存。', '历史知情过滤')}</span>
+          <select class="text_pole" data-config-field="isolationMode">
+            <option value="strict" ${isolationMode === 'strict' ? 'selected' : ''}>严格过滤（推荐）</option>
+            <option value="cache_friendly" ${isolationMode === 'cache_friendly' ? 'selected' : ''}>缓存优先</option>
           </select>
+        </label>
+        <label class="egm-pref-row">
+          <span>过滤该角色不在场的记录</span>
+          <input type="checkbox" data-config-field="maskAbsentHistory" ${maskAbsentHistory ? 'checked' : ''}>
+        </label>
+        <label class="egm-pref-row">
+          <span>合并连续的缺席提示</span>
+          <input type="checkbox" data-config-field="mergeAbsentPlaceholders" ${mergeAbsentPlaceholders ? 'checked' : ''}>
         </label>
       </section>
 
-      ${settingsHeading('三红与分析插件', 'chain', `<span class="egm-ta-tier-pill" data-state="transamTierBadge" hidden></span>${helpDotHtml('近期正文供写作接续，旧摘要与记忆按角色知情筛选；三红联动状态、归档进度与同步已统一归口至「总览」页。', '三红与分析插件说明')}`)}
+      ${settingsHeading('外置分析插件', 'chain', `<span class="egm-ta-tier-pill" data-state="transamTierBadge" hidden></span>${helpDotHtml('与三红写作预设的标签清洗、故事历法、内联建图与骰池均在后台静默兼容；此处仅控制 RUBY 等外置分析插件读取哈罗数据的权限范围。', '外置分析插件说明')}`)}
       <section class="egm-settings-card egm-ta-card egm-pref-list">
-        <button class="egm-pref-row egm-pref-link" type="button" data-action="gotoOverview" data-focus="transam">
-          <span>三红联动状态、归档进度与同步</span>
-          <span>去总览查看 ${egIcon('forward')}</span>
-        </button>
-        <div class="egm-settings-grid">
-          <label class="egm-field">
-            <span>RUBY 等分析插件的读取权限${helpDotHtml('全局权限。选择角色或导演视角时，分析插件可能会把对应资料发给其配置的模型，请仅授权可信插件。', '分析插件读取权限')}</span>
-            <select class="text_pole" data-config-field="analysisAccess">
-              <option value="off" ${s.analysisAccess === 'off' ? 'selected' : ''}>禁止读取</option>
-              <option value="public" ${(s.analysisAccess || 'public') === 'public' ? 'selected' : ''}>仅共同记忆（默认）</option>
-              <option value="npc" ${s.analysisAccess === 'npc' ? 'selected' : ''}>共同记忆和当前发言角色的认知</option>
-              <option value="director" ${s.analysisAccess === 'director' ? 'selected' : ''}>共同记忆和全知导演（含秘密）</option>
-            </select>
-          </label>
-          <label class="egm-field">
-            <span>总结注入策略${helpDotHtml('协同共存：保留三红大总结宏观脉络，支持记忆分析接口一次性后台精细去密缓存 + 出站 0ms 本地双保险；智能交接：自动滤除哈罗已覆盖的归档内容，仅用归档补缺；智能交接并加注：在缺口处附作者视角提醒；严格隔离：隐藏全局归档正文，仅用哈罗召回。', '总结注入策略（四方案图解）', 'data-help-rich="transamArchivePolicy"')}</span>
-            <select class="text_pole" data-config-field="transamArchivePolicy">
-              <option value="coexist" ${s.transamArchivePolicy === 'coexist' ? 'selected' : ''} data-icon="stack" data-description="保留三红大总结宏观脉络与背景；归档时由记忆分析接口一次精细去密并缓存，出站 0ms 拼装且本地兜底，已建图楼层不反复提醒补缺。">协同共存（保留大总结 + 防剧透脱敏）</option>
-              <option value="compatible" ${(!s.transamArchivePolicy || s.transamArchivePolicy === 'compatible') ? 'selected' : ''} data-icon="chain" data-description="实时建图或回填已覆盖的内容自动滤除，只用归档补缺。">智能交接（默认）</option>
-              <option value="annotated" ${s.transamArchivePolicy === 'annotated' ? 'selected' : ''} data-icon="edit" data-description="自动滤除已覆盖的内容，并在缺口处加注作者视角提醒。">智能交接并加注</option>
-              <option value="strict" ${s.transamArchivePolicy === 'strict' ? 'selected' : ''} data-icon="seal" data-description="一律隐藏全局归档正文，只使用哈罗召回。">严格隔离</option>
-            </select>
-          </label>
-        </div>
-        <label class="egm-pref-row" data-state="coexistRefineOption" ${s.transamArchivePolicy === 'coexist' ? '' : 'hidden'}>
-          <span>协同共存 · 记忆分析接口精细去密底稿${helpDotHtml('调用「记忆分析接口」（未单配时自动复用建图接口），在三红生成或更新大总结时后台一次性拆分为「纯净宏观底稿 + 受控私密子句」并缓存，出站 0ms 零延迟拼装且不留黑洞占位符，并由本地规则做第二道安全兜底；未配置副接口或关闭此项时自动回退纯本地 0-API 句级遮蔽。', '记忆分析接口精细去密底稿')}</span>
-          <input type="checkbox" data-config-field="coexistApiRefine" ${s.coexistApiRefine !== false ? 'checked' : ''}>
-        </label>
-        <small data-state="followupOwner" hidden></small>
-        <label class="egm-pref-row" data-state="legacyLedgerOption">
-          <span>隐藏旧版三红未决事项${helpDotHtml('仅用于尚未接入联动协议的旧版三红历史归档。', '隐藏旧版三红未决事项')}</span>
-          <input type="checkbox" data-config-field="hideUnresolvedLedger" ${hideUnresolvedLedger ? 'checked' : ''}>
+        <label class="egm-field">
+          <span>RUBY 等分析插件的读取权限${helpDotHtml('全局权限。选择角色或导演视角时，分析插件可能会把对应资料发给其配置的模型，请仅授权可信插件。', '分析插件读取权限')}</span>
+          <select class="text_pole" data-config-field="analysisAccess">
+            <option value="off" ${s.analysisAccess === 'off' ? 'selected' : ''}>禁止读取</option>
+            <option value="public" ${(s.analysisAccess || 'public') === 'public' ? 'selected' : ''}>仅共同记忆（默认）</option>
+            <option value="npc" ${s.analysisAccess === 'npc' ? 'selected' : ''}>共同记忆和当前发言角色的认知</option>
+            <option value="director" ${s.analysisAccess === 'director' ? 'selected' : ''}>共同记忆和全知导演（含秘密）</option>
+          </select>
         </label>
       </section>
 
@@ -2601,7 +2319,7 @@ function settingsTabHtml(state = {}) {
         </div>
       </section>
 
-      ${settingsHeading('数据备份与重置', 'history', helpDotHtml('换设备或清理浏览器数据前，请先确认后端同步成功并导出 JSON 备份。快速记忆体检已统一归口至「总览」页。', '数据备份与重置'))}
+      ${settingsHeading('落盘数据与备份', 'history', helpDotHtml('在此检视本聊全部落盘数据（密钥严格脱敏）、核对酒馆后端同步状态并导出/导入 JSON 备份。快速记忆体检位于「总览」页。', '落盘数据与备份'))}
       <section class="egm-settings-card egm-backup-card">
         <div class="egm-hint-text" data-state="backendSync">
           酒馆后端同步状态：${escapeHtml(formatBackendSyncText(state.inspector))}
@@ -2609,17 +2327,25 @@ function settingsTabHtml(state = {}) {
         <details class="egm-pair-history" data-state="recoveryPairs" hidden></details>
         <div class="egm-backup-bar">
           <div class="egm-actions">
-            <button class="menu_button egm-btn-sm" type="button" data-action="gotoData">查看全部落地数据 →</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="gotoOverview" data-focus="audit">去总览记忆体检 →</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="exportUpgradeCopy" hidden>导出升级前副本</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="exportCompact">导出备份</button>
             <button class="menu_button egm-btn-sm" type="button" data-action="importFile">导入备份</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="unhidePluginFloors" title="只恢复哈罗隐藏的楼层" ${!state.hasChat || pluginHiddenCount === 0 ? 'disabled' : ''}>恢复隐藏楼层</button>
+            <button class="menu_button egm-btn-sm" type="button" data-action="unhidePluginFloors" title="只恢复旧版哈罗隐藏的楼层" ${!state.hasChat || pluginHiddenCount === 0 ? 'hidden' : ''}>恢复旧隐藏楼层 (${pluginHiddenCount})</button>
             <input type="file" accept=".json" data-wb="importFileInput" hidden>
           </div>
           <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="clearChat">清空本聊记忆</button>
         </div>
       </section>
+      <details class="egm-settings-card egm-fold-card egm-data-settings-fold" data-fold="dataExplorer">
+        <summary class="egm-fold-summary">
+          <span class="egm-section-title">${egIcon('grid')}落盘数据全景</span>
+          <span class="egm-fold-sub">只读检视角色、事实、知情权、约定、自学习、楼层分支与四端存储占用（已脱敏）</span>
+        </summary>
+        <div class="egm-fold-body">
+          ${embeddedDataExplorerHtml()}
+        </div>
+      </details>
     </section>`;
 }
 
@@ -2748,7 +2474,7 @@ function panelHtml(state = {}) {
     const inspector = state.inspector || {};
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
-    const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
+    const chronicleCount = Number(inspector.chronicles?.total) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const timelineLabel = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${escapeHtml(inspector.timeAnchor.currentLabel)}` : '';
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
@@ -2781,7 +2507,7 @@ function panelHtml(state = {}) {
               <span data-state="chat" title="${escapeHtml(chatLabel)}">${escapeHtml(chatLabel)}</span>
               <span class="egm-dot" aria-hidden="true">·</span>
               <span data-state="headerFloor">${currentFloorLabel(state)}</span>
-              <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · 历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineLabel}</span>
+              <span class="egm-count-pill" data-state="counts">${npcCount} 位角色 · ${factCount} 条记忆 · ${chronicleCount} 楼纪要${pluginHiddenCount > 0 ? ` · 旧小幽灵 ${pluginHiddenCount} 楼` : ''}${timelineLabel}</span>
             </div>
           </div>
         </div>
@@ -2803,8 +2529,8 @@ function panelHtml(state = {}) {
       <nav class="egm-tabs" role="tablist" aria-label="记忆中心分栏">
         <button class="egm-tab" type="button" role="tab" data-tab="overview" aria-selected="false">总览<span class="egm-tab-badge" data-tab-dot="overview" hidden></span></button>
         <button class="egm-tab" type="button" role="tab" data-tab="memories" aria-selected="true">记忆<span class="egm-tab-badge" data-tab-dot="memories" hidden></span></button>
+        <button class="egm-tab" type="button" role="tab" data-tab="chronicles" aria-selected="false">纪要<span class="egm-tab-badge is-warn" data-tab-dot="chronicles" hidden></span></button>
         <button class="egm-tab" type="button" role="tab" data-tab="matrix" aria-selected="false">矩阵</button>
-        <button class="egm-tab" type="button" role="tab" data-tab="data" aria-selected="false">数据</button>
         <button class="egm-tab" type="button" role="tab" data-tab="logs" aria-selected="false">日志<span class="egm-tab-badge is-info" data-tab-dot="logs" hidden></span></button>
         <button class="egm-tab" type="button" role="tab" data-tab="backfill" aria-selected="false">回填</button>
         <button class="egm-tab" type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
@@ -2814,8 +2540,8 @@ function panelHtml(state = {}) {
         <div class="egm-bridge-banner" data-state="bridgeBanner" hidden></div>
         ${overviewTabHtml()}
         ${memoriesTabHtml(state)}
+        ${chroniclesTabHtml(state)}
         ${matrixTabHtml()}
-        ${dataTabHtml()}
         ${logsTabHtml(state)}
         ${backfillTabHtml(state)}
         ${settingsTabHtml(state)}
@@ -4513,21 +4239,16 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const speakerMode = panel.querySelector('[data-config-field="speakerMode"]')?.value || 'follow';
     const activeSpeaker = String(panel.querySelector('[data-config-field="activeSpeaker"]')?.value || '').trim();
     const isolationMode = panel.querySelector('[data-config-field="isolationMode"]')?.value || 'strict';
-    const recentWindowInput = panel.querySelector('[data-config-field="recentWindowSize"]');
     const topKInput = panel.querySelector('[data-config-field="topK"]');
     const maxPromptCharsInput = panel.querySelector('[data-config-field="maxPromptChars"]');
-    const recentWindowSize = Math.min(64, Math.max(2, Math.round(Number(recentWindowInput?.value) || 16)));
     const topK = Math.min(24, Math.max(1, Math.round(Number(topKInput?.value) || 8)));
     const maxPromptChars = Math.min(32000, Math.max(400, Math.round(Number(maxPromptCharsInput?.value) || 3200)));
-    if (recentWindowInput) recentWindowInput.value = String(recentWindowSize);
     if (topKInput) topKInput.value = String(topK);
     if (maxPromptCharsInput) maxPromptCharsInput.value = String(maxPromptChars);
     const activeSpeakerField = panel.querySelector('[data-config="activeSpeaker"]');
     if (activeSpeakerField) activeSpeakerField.hidden = speakerMode !== 'manual';
     const maskAbsentHistory = Boolean(panel.querySelector('[data-config-field="maskAbsentHistory"]')?.checked);
     const mergeAbsentPlaceholders = Boolean(panel.querySelector('[data-config-field="mergeAbsentPlaceholders"]')?.checked);
-    const hideUnresolvedLedger = Boolean(panel.querySelector('[data-config-field="hideUnresolvedLedger"]')?.checked);
-    const autoHideCoveredFloors = Boolean(panel.querySelector('[data-config-field="autoHideCoveredFloors"]')?.checked);
     const showHaroFab = Boolean(panel.querySelector('[data-config-field="showHaroFab"]')?.checked);
     const autoHideFabWithTransam = Boolean(panel.querySelector('[data-config-field="autoHideFabWithTransam"]')?.checked);
     const skipRefusedSources = Boolean(panel.querySelector('[data-config-field="skipRefusedSources"]')?.checked);
@@ -4540,19 +4261,11 @@ async function saveSettingsFromPanel(sourceEl = null) {
         speakerMode,
         activeSpeaker,
         isolationMode,
-        recentWindowSize,
         topK,
         maxPromptChars,
         maskAbsentHistory,
         mergeAbsentPlaceholders,
-        hideUnresolvedLedger,
-        transamWindowOwner: panel.querySelector('[data-config-field="transamWindowOwner"]')?.value || 'auto',
         analysisAccess: panel.querySelector('[data-config-field="analysisAccess"]')?.value || 'public',
-        transamArchivePolicy: panel.querySelector('[data-config-field="transamArchivePolicy"]')?.value || 'compatible',
-        ...(panel.querySelector('[data-config-field="coexistApiRefine"]')
-            ? { coexistApiRefine: Boolean(panel.querySelector('[data-config-field="coexistApiRefine"]').checked) }
-            : {}),
-        autoHideCoveredFloors,
         showHaroFab,
         autoHideFabWithTransam,
         skipRefusedSources,
@@ -4671,11 +4384,6 @@ async function saveSettingsFromPanel(sourceEl = null) {
         delayInput.value = String(patch.commitmentCooldown);
     }
 
-    // Do not save a hidden, stale fallback when the user edits another field.
-    for (const key of ['transamWindowOwner', 'recentWindowSize', 'autoHideCoveredFloors']) {
-        const el = panel.querySelector(`[data-config-field="${key}"]`);
-        if (sourceEl ? sourceEl.dataset?.configField !== key : !(el && !el.disabled)) delete patch[key];
-    }
     await actions.saveConfig(patch);
     setNotice(sourceEl ? '✓ 已自动保存' : '已保存常用设置', 'ok');
 }
@@ -4689,8 +4397,8 @@ function backfillPreviewKey(state) {
     const i = state.inspector || {};
     return JSON.stringify([
         i.chatId, state.chatName, state.backfillRevision, i.coveredFloorCount, i.eventCount,
-        i.pluginHiddenCount, i.totalHiddenCount, i.transam?.book, state.mode,
-        s.includeTags, s.excludeTags, s.includeRegex, s.excludeRegex, s.skipRefusedSources, s.transamArchivePolicy
+        i.pluginHiddenCount, i.totalHiddenCount, state.mode,
+        s.includeTags, s.excludeTags, s.includeRegex, s.excludeRegex, s.skipRefusedSources
     ]);
 }
 
@@ -5158,19 +4866,6 @@ async function handleSystemAndBackupAction({ action, button, panel, memoryState,
     if (action === 'savePreferences') {
         await saveSettingsFromPanel();
         refreshMemoryPanel();
-        return ACTION_HANDLED;
-    }
-    if (action === 'openTransamHistory') {
-        if (isApiDirty()) {
-            setNotice('请先保存接口设置，再前往三红。', 'warn');
-            return ACTION_HANDLED;
-        }
-        const opened = await actions.openTransamHistory?.();
-        if (opened) popup?.complete(0);
-        else {
-            refreshMemoryPanel();
-            setNotice('未能打开三红。请在三红控制台的「前端与模块」中找到「本轮存档」。', 'warn');
-        }
         return ACTION_HANDLED;
     }
     if (action === 'toggleQuickTheme' || action === 'closeQuickTheme') {
@@ -6392,188 +6087,13 @@ async function handleLogsAndJudgeAction({ action, button, panel }) {
 }
 
 async function handleTransamAndAuditAction({ action, button }) {
-    if (action === 'inspectTransam' || action === 'syncTransam') {
-        const curState = actions.getState?.() || {};
-        const curSettings = curState.settings || {};
-        const curRep = curState.inspector?.transam?.report;
-        const isCoexistBefore = curSettings.transamArchivePolicy === 'coexist';
-        const curCoexistReady = Boolean(isCoexistBefore && curRep && Number(curRep.units) > 0 && transamCoexistReady(curRep));
-        const curPendingBackdrops = isCoexistBefore && curSettings.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(curSettings)
-            ? (Number(curRep?.coexistBackdrops?.pending) || 0)
-            : 0;
-        const isBackdropOnly = Boolean(curCoexistReady && curPendingBackdrops > 0);
-        if (action === 'syncTransam') {
-            if (isBackdropOnly ? analysisApiDirty() : graphApiDirty()) {
-                setNotice(isBackdropOnly ? '请先保存记忆分析所用的接口设置' : '请先保存自定义接口设置再运行', 'warn');
-                return ACTION_HANDLED;
-            }
-            const confirmTitle = isBackdropOnly ? `生成 ${curPendingBackdrops} 条精细宏观底稿？` : '同步三红归档？';
-            const confirmBody = isBackdropOnly
-                ? '使用记忆分析副 API 对待处理的三红大总结做一次性“公开宏观底稿 / 受控私密子句”拆分，并缓存进当前聊天图谱。后续出站 0ms 复用，不会重复回填旧楼层。'
-                : '检查三红归档，补齐提取不完整或未建图的回复。已完整处理或无新增事实的回复将自动跳过。';
-            const confirmBtn = isBackdropOnly ? '开始生成' : '开始同步';
-            if (!await confirmChange(confirmTitle, confirmBody, confirmBtn, { danger: false })) return ACTION_HANDLED;
-        }
-        const report = await (action === 'inspectTransam' ? actions.inspectTransam() : actions.syncTransam());
-        const curPanel = root();
-        curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
-            el.hidden = false;
-            el.textContent = JSON.stringify(report, null, 2);
-        });
-        curPanel?.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
-            el.hidden = false;
-        });
-        const afterState = actions.getState?.() || curState;
-        const afterSettings = afterState.settings || curSettings;
-        const afterCoexist = afterSettings.transamArchivePolicy === 'coexist';
-        const afterCoexistReady = Boolean(afterCoexist && report && Number(report.units) > 0 && transamCoexistReady(report));
-        const bdRes = report?.coexistBackdropResult || null;
-        if (report?.syncOutcome === 'input_only' || (action === 'inspectTransam' && !report?.units && report?.inputOnlyUnits && !report?.stale)) {
-            setNotice('归档仅含用户输入，无需单独回填', 'muted');
-        } else if (report?.syncOutcome === 'backdrop_failed') {
-            const errMsg = bdRes?.lastError || '请检查记忆分析接口配置或模型返回格式';
-            setNotice(`精细宏观底稿生成失败：${errMsg}（当前继续使用本地 0-API 规则安全兜底）`, 'warn', 0);
-        } else if (action === 'syncTransam' && afterCoexist && bdRes?.processed > 0) {
-            const failNote = bdRes.failed > 0
-                ? `；另有 ${bdRes.failed} 条失败（${bdRes.lastError || '请检查记忆分析接口'}）`
-                : '（已缓存进图谱，出站 0ms 复用）';
-            setNotice(`✓ 已生成 ${bdRes.processed} 条精细宏观底稿${failNote}`, bdRes.failed > 0 ? 'warn' : 'ok', bdRes.failed > 0 ? 0 : undefined);
-        } else if (report?.syncOutcome === 'no_new_facts' || (action === 'inspectTransam' && report?.noFactsUnits && transamFullyCovered(report))) {
-            setNotice(`✓ ${transamArchiveSummary(report)}${transamRetainedSummary(report)}，无需重复提取`, 'ok');
-        } else if (action === 'inspectTransam') {
-            if (report?.noBook) {
-                setNotice('✓ 基础联动诊断完成（当前聊天尚未绑定三红总结书）', 'ok');
-            } else if (!Number(report?.units)) {
-                setNotice('✓ 联动诊断完成：当前总结书中尚无有效归档单元（0 条）', 'muted');
-            } else if (afterCoexistReady) {
-                const pend = afterSettings.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(afterSettings)
-                    ? (Number(report?.coexistBackdrops?.pending) || 0)
-                    : 0;
-                setNotice(pend > 0
-                    ? `✓ 协同共存就绪（保留 ${report.units} 单元）· 另有 ${pend} 条宏观底稿可生成`
-                    : `✓ 协同共存就绪（保留 ${report.units} 单元，出站自动防剧透）`, 'ok');
-            } else if (afterCoexist) {
-                const unbuilt = transamUnbuiltActionable(report);
-                const detail = [];
-                if (report.stale > 0) detail.push(`过期 ${report.stale} 条`);
-                if (unbuilt.length > 0) detail.push(`未建图 ${unbuilt.length} 楼`);
-                setNotice(`协同共存待补：${detail.join(' · ') || transamOutstanding(report)}`, 'warn');
-            } else if (!transamFullyCovered(report)) {
-                setNotice(`${transamArchiveSummary(report)} · ${transamOutstanding(report)}${transamGapBreakdown(report)}`, 'warn');
-            } else {
-                setNotice(`✓ 联动诊断完成：归档已全覆盖（${report.converted || 0}/${report.units}）`, 'ok');
-            }
-        } else if (afterCoexistReady && report?.syncOutcome === 'already_covered') {
-            setNotice('✓ 协同共存已就绪，无需重复处理', 'ok');
-        } else if (!afterCoexistReady && report?.gapFloors?.length && !['busy', 'aborted'].includes(report.syncOutcome)) {
-            const gaps = afterCoexist ? transamUnbuiltActionable(report) : report.gapFloors;
-            if (gaps.length) {
-                setNotice(`仍有 ${gaps.length} 条回复待补（#${gaps.slice(0,6).join('、#')}${gaps.length > 6 ? '…' : ''}）${afterCoexist ? '' : transamGapBreakdown(report)}`, 'warn');
-            } else {
-                setNotice('✓ 协同共存已就绪', 'ok');
-            }
-        } else if (report?.syncOutcome === 'already_covered') {
-            setNotice('✓ 实时图谱已全覆盖，无需重复抽取', 'ok');
-        } else if (report?.syncOutcome === 'synced') {
-            setNotice(report.noFactsUnits
-                ? `✓ 三红缺口已补齐${transamRetainedSummary(report)}`
-                : '✓ 三红缺口已补齐并完成交接', 'ok');
-        } else if (report?.syncOutcome === 'unverified') {
-            setNotice(report.units ? '归档尚未全部核验，请检查待补或过期的来源' : '总结书暂无可核验的归档，未完成交接', 'warn');
-        } else if (report?.syncOutcome === 'busy') {
-            setNotice('三红大总结正在运行，本次未同步', 'warn');
-        } else if (report?.syncOutcome === 'aborted') {
-            setNotice('三红大总结同步已停止', 'warn');
-        } else {
-            setNotice('三红大总结未执行同步', 'warn');
-        }
-        refreshMemoryPanel();
-        if (action === 'syncTransam' && afterCoexist && (bdRes?.processed > 0 || bdRes?.failed > 0)) {
-            const bdWrap = root()?.querySelector('[data-state="overviewTaBackdrops"]');
-            if (bdWrap && !bdWrap.hidden) bdWrap.open = true;
-        }
-        return ACTION_HANDLED;
-    }
-    if (action === 'forceRefreshBackdrops') {
-        if (analysisApiDirty()) {
-            setNotice('请先保存记忆分析所用的接口设置', 'warn');
-            return ACTION_HANDLED;
-        }
-        if (!await confirmChange(
-            '全部重新生成精细宏观底稿？',
-            '将使用当前记忆分析接口重新拆分本聊天的所有三红归档宏观底稿并覆盖旧缓存。',
-            '开始重新生成',
-            { danger: false }
-        )) return ACTION_HANDLED;
-        const res = await actions.refreshCoexistBackdrops?.({ force: true });
-        const bdRes = res?.coexistBackdropResult || {};
-        if (bdRes.processed > 0) {
-            const failNote = bdRes.failed > 0 ? `；另有 ${bdRes.failed} 条失败（${bdRes.lastError || '请检查记忆分析接口'}）` : '';
-            setNotice(`✓ 已重新生成 ${bdRes.processed} 条精细宏观底稿${failNote}`, bdRes.failed > 0 ? 'warn' : 'ok', bdRes.failed > 0 ? 0 : undefined);
-        } else if (bdRes.failed > 0 || bdRes.ok === false) {
-            setNotice(`精细宏观底稿重新生成失败：${bdRes.lastError || '请检查记忆分析接口配置'}`, 'warn', 0);
-        } else {
-            setNotice('当前没有需要重新拆分的归档条目', 'muted');
-        }
-        refreshMemoryPanel();
-        const bdWrap = root()?.querySelector('[data-state="overviewTaBackdrops"]');
-        if (bdWrap && !bdWrap.hidden) bdWrap.open = true;
-        return ACTION_HANDLED;
-    }
-    if (action === 'dismissLastTransamResult') {
-        actions.dismissLastTransamResult?.();
-        return ACTION_HANDLED;
-    }
-    if (action === 'acceptTransamGaps') {
-        const rep = actions.getState?.()?.inspector?.transam?.report;
-        const filteredSet = new Set(Array.isArray(rep?.filteredFloors) ? rep.filteredFloors : []);
-        const gaps = (Array.isArray(rep?.gapFloors) ? rep.gapFloors : []).filter(fl => !filteredSet.has(fl));
-        const targetDesc = gaps.length
-            ? `这 ${gaps.length} 个缺口楼层（#${gaps.slice(0, 6).join('、#')}${gaps.length > 6 ? '…' : ''}）`
-            : '当前残留的部分覆盖三红归档';
-        if (!await confirmChange(
-            '确认保留现有记忆并清除缺口提醒？',
-            `将直接按当前已提取的记忆收口${targetDesc}并消除提醒与红点。不会调用任何 API、不会向未核实角色补授记忆，也不会自动隐藏原文；若之后编辑或重摇楼层，仍会重新检测。`,
-            '确认忽略缺口',
-            { danger: false }
-        )) return ACTION_HANDLED;
-        const res = await actions.acceptTransamGaps?.();
-        const curPanel = root();
-        curPanel?.querySelectorAll('[data-state="transamReport"]').forEach(el => {
-            el.hidden = false;
-            el.textContent = JSON.stringify(res, null, 2);
-        });
-        setNotice(
-            res?.acceptedFloors?.length || res?.acceptedUnits
-                ? `✓ 已保留现有记忆并清除 ${res.acceptedFloors?.length || 0} 个旧缺口楼层提醒（零 API 消耗）`
-                : '✓ 当前已无需要忽略的残留缺口',
-            'ok'
-        );
-        refreshMemoryPanel();
-        return ACTION_HANDLED;
-    }
-    if (action === 'releaseBlockingFloors') {
-        if (!await confirmChange('释放隐藏楼层？', '释放由哈罗隐藏但阻塞三红大总结的楼层？不会影响已被三红归档隐藏的楼层。', '释放楼层', {danger:false})) return ACTION_HANDLED;
-        const res = await actions.releaseBlockingHaroHiddenFloors?.();
-        setNotice(res?.message || '✓ 已释放阻塞楼层', 'ok');
-        refreshMemoryPanel();
-        return ACTION_HANDLED;
-    }
-    if (action === 'dismissPendingSync') {
-        actions.dismissPendingSync?.();
-        return ACTION_HANDLED;
-    }
-    if (action === 'dismissInvalidated') {
-        actions.dismissInvalidatedBatches?.();
-        return ACTION_HANDLED;
-    }
     if (action === 'gotoOverview') {
         switchTab('overview');
         const focus = button.dataset.focus || '';
         const curPanel = root();
         const targetEl = focus === 'audit'
-            ? (curPanel?.querySelector('[data-tabpanel="overview"] [data-action="auditMemory"]') || curPanel?.querySelector('[data-ov-section="transam"]'))
-            : curPanel?.querySelector('[data-ov-section="transam"]');
+            ? (curPanel?.querySelector('[data-tabpanel="overview"] [data-action="auditMemory"]') || curPanel?.querySelector('[data-ov-section="health"]'))
+            : curPanel?.querySelector('[data-ov-section="health"]');
         try {
             targetEl?.scrollIntoView?.({ block: 'nearest' });
             if (focus === 'audit') targetEl?.focus?.({ preventScroll: true });
@@ -6984,9 +6504,106 @@ async function handleDataExplorerAction({ action, button }) {
         switchTab('data');
         return ACTION_HANDLED;
     }
+    if (action === 'gotoChronicles') {
+        const nextFilter = button.dataset.chronicleFilter || '';
+        if (nextFilter) {
+            chronicleFilter = nextFilter;
+            chroniclePageIdx = 0;
+        }
+        switchTab('chronicles');
+        return ACTION_HANDLED;
+    }
+    if (action === 'gotoChronicleSettings') {
+        switchTab('settings');
+        const card = root()?.querySelector('[data-state="nativeChronicleCard"]');
+        try { card?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }); } catch { /* ignore */ }
+        return ACTION_HANDLED;
+    }
+    if (action === 'setChronicleFilter') {
+        chronicleFilter = button.dataset.chronicleFilter || 'all';
+        chroniclePageIdx = 0;
+        renderChroniclesTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleChronicleSort') {
+        chronicleSort = chronicleSort === 'desc' ? 'asc' : 'desc';
+        chroniclePageIdx = 0;
+        renderChroniclesTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'chroniclePage') {
+        const delta = Number(button.dataset.pageDelta) || 0;
+        chroniclePageIdx = Math.max(0, chroniclePageIdx + delta);
+        renderChroniclesTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleChronicleExpand') {
+        const floor = Number(button.dataset.floor);
+        if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
+        if (chronicleExpandedFloors.has(floor)) chronicleExpandedFloors.delete(floor);
+        else chronicleExpandedFloors.add(floor);
+        renderChroniclesTab();
+        return ACTION_HANDLED;
+    }
+    if (action === 'addChronicleEditSeg') {
+        const editor = button.closest('[data-chronicle-editor]');
+        const list = editor?.querySelector('.egm-chronicle-edit-segs');
+        if (!list) return ACTION_HANDLED;
+        const vis = button.dataset.segVis === 'private' ? 'private' : 'public';
+        const idx = list.querySelectorAll('[data-chronicle-seg-idx]').length;
+        const wrap = document.createElement('div');
+        wrap.innerHTML = renderChronicleEditSegmentHtml({
+            id: `seg_${idx + 1}`,
+            visibility: vis,
+            participants: [],
+            factIds: [],
+            text: ''
+        }, idx);
+        const node = wrap.firstElementChild;
+        if (node) {
+            list.appendChild(node);
+            node.querySelector('[data-chronicle-edit="text"]')?.focus?.();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'removeChronicleEditSeg') {
+        const segEl = button.closest('[data-chronicle-seg-idx]');
+        const list = segEl?.parentElement;
+        if (segEl && list) {
+            if (list.querySelectorAll('[data-chronicle-seg-idx]').length <= 1) {
+                setNotice('至少保留一个纪要分段', 'warn');
+                return ACTION_HANDLED;
+            }
+            segEl.remove();
+        }
+        return ACTION_HANDLED;
+    }
+    if (action === 'toggleChronicleSegVis') {
+        const segEl = button.closest('[data-chronicle-seg-idx]');
+        if (!segEl) return ACTION_HANDLED;
+        const nextVis = segEl.dataset.chronicleSegVis === 'private' ? 'public' : 'private';
+        const isPriv = nextVis === 'private';
+        segEl.dataset.chronicleSegVis = nextVis;
+        segEl.classList.toggle('is-private', isPriv);
+        segEl.classList.toggle('is-public', !isPriv);
+        const badge = segEl.querySelector('[data-chronicle-seg-badge]');
+        if (badge) {
+            badge.className = `egm-ta-pill ${isPriv ? 'is-secret' : 'is-ok'}`;
+            badge.innerHTML = isPriv ? `${egIcon('lock')}私密段` : '公开纪要';
+        }
+        const toggleBtn = segEl.querySelector('[data-action="toggleChronicleSegVis"]');
+        if (toggleBtn) toggleBtn.textContent = isPriv ? '改为公开' : '改为私密';
+        const partInput = segEl.querySelector('[data-chronicle-edit="participants"]');
+        if (partInput) partInput.hidden = !isPriv;
+        return ACTION_HANDLED;
+    }
     if (action === 'setDataSection') {
         const next = button.dataset.dataSection || 'all';
-        dataSection = next;
+        if (next === 'chronicles') {
+            switchTab('chronicles');
+            return ACTION_HANDLED;
+        }
+        dataSection = next === 'backdrops' ? 'all' : next;
         dataPageIdx = 0;
         renderDataTab();
         return ACTION_HANDLED;
@@ -7030,7 +6647,7 @@ async function handleDataExplorerAction({ action, button }) {
         if (!Number.isInteger(floor) || floor < 0) return ACTION_HANDLED;
         chronicleEditingFloor = chronicleEditingFloor === floor ? null : floor;
         chronicleExpandedFloors.add(floor);
-        await renderDataTab();
+        renderChroniclesTab();
         return ACTION_HANDLED;
     }
     if (action === 'saveFloorChronicle') {
@@ -7073,7 +6690,8 @@ async function handleDataExplorerAction({ action, button }) {
             chronicleEditingFloor = null;
             chronicleExpandedFloors.add(floor);
             setNotice(`✓ 已保存 #${floor} 楼纪要（已标记人工编辑）`, 'ok');
-            await renderDataTab();
+            renderChroniclesTab();
+            refreshMemoryPanel('overview');
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
@@ -7094,7 +6712,8 @@ async function handleDataExplorerAction({ action, button }) {
             chronicleExpandedFloors.delete(floor);
             if (chronicleEditingFloor === floor) chronicleEditingFloor = null;
             setNotice(ok ? `✓ 已删除 #${floor} 楼纪要` : `未找到 #${floor} 楼纪要`, ok ? 'ok' : 'warn');
-            await renderDataTab();
+            renderChroniclesTab();
+            refreshMemoryPanel('overview');
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
@@ -7111,14 +6730,15 @@ async function handleDataExplorerAction({ action, button }) {
         }
         button.disabled = true;
         const prevText = button.textContent;
-        button.textContent = '重跑中…';
+        button.textContent = '生成中…';
         try {
             const res = await actions.regenerateFloorChronicle(floor);
             if (chronicleEditingFloor === floor) chronicleEditingFloor = null;
             chronicleExpandedFloors.add(floor);
             const ok = Boolean(res && res.ok !== false && !res.error);
-            setNotice(res?.message || res?.error || (ok ? `✓ 已重跑 #${floor} 楼纪要` : `#${floor} 楼纪要未更新`), ok ? 'ok' : 'warn');
-            await renderDataTab();
+            setNotice(res?.message || res?.error || (ok ? `✓ 已生成 #${floor} 楼纪要` : `#${floor} 楼纪要未更新`), ok ? 'ok' : 'warn');
+            renderChroniclesTab();
+            refreshMemoryPanel('overview');
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
@@ -7153,7 +6773,8 @@ async function handleDataExplorerAction({ action, button }) {
                         ? `补齐未完成：失败 ${failed} 楼${firstErr ? `（${firstErr}）` : ''}`
                         : '当前没有待补齐的缺失纪要'));
             setNotice(msg, (blocked || failed > 0) ? 'warn' : 'ok');
-            await renderDataTab();
+            renderChroniclesTab();
+            refreshMemoryPanel('overview');
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
@@ -7231,7 +6852,7 @@ const PANEL_ACTION_GROUPS = [
     ['system', handleSystemAndBackupAction, [
         'toggleHelpTip', 'closeHelpTip',
         'storySource', 'extensionUpdate', 'reviewSnapshots', 'compareSnapshots', 'exportSnapshot',
-        'restoreSnapshot', 'stepConfig', 'savePreferences', 'openTransamHistory', 'toggleQuickTheme',
+        'restoreSnapshot', 'stepConfig', 'savePreferences', 'toggleQuickTheme',
         'closeQuickTheme', 'setUiTheme', 'toggleBackground', 'checkRegex', 'repairRegex',
         'exportUpgradeCopy', 'exportCompact', 'importFile', 'unhidePluginFloors', 'clearChat'
     ]],
@@ -7256,7 +6877,10 @@ const PANEL_ACTION_GROUPS = [
         'saveMatrixBelief'
     ]],
     ['dataExplorer', handleDataExplorerAction, [
-        'gotoData', 'setDataSection', 'setDataFactFilter', 'dataPage', 'refreshDataView',
+        'gotoData', 'gotoChronicles', 'gotoChronicleSettings',
+        'setChronicleFilter', 'toggleChronicleSort', 'chroniclePage', 'toggleChronicleExpand',
+        'addChronicleEditSeg', 'removeChronicleEditSeg', 'toggleChronicleSegVis',
+        'setDataSection', 'setDataFactFilter', 'dataPage', 'refreshDataView',
         'dataOpenNpc', 'copyDataSummary',
         'backfillMissingChronicles', 'exportChroniclesWorldbook',
         'toggleChronicleEdit', 'saveFloorChronicle', 'regenerateFloorChronicle', 'deleteFloorChronicle'
@@ -7271,9 +6895,7 @@ const PANEL_ACTION_GROUPS = [
         'clearLogs', 'exportRatedLogs', 'exportAllLogs'
     ]],
     ['transamAudit', handleTransamAndAuditAction, [
-        'gotoOverview', 'inspectTransam', 'syncTransam', 'forceRefreshBackdrops', 'dismissLastTransamResult',
-        'acceptTransamGaps', 'releaseBlockingFloors',
-        'dismissPendingSync', 'dismissInvalidated', 'auditMemory', 'closeOverviewAudit',
+        'gotoOverview', 'auditMemory', 'closeOverviewAudit',
         'resolveAuditDup', 'resolveAuditConflict', 'chainAuditEvolution', 'chainAllAuditEvolutions'
     ]],
     ['apiBackfill', handleApiAndBackfillAction, [
@@ -7641,6 +7263,12 @@ function bindPanel() {
             renderLogsTab();
             return;
         }
+        if (target.matches('[data-chronicles="search"]')) {
+            chroniclePageIdx = 0;
+            chronicleSearchQuery = target.value || '';
+            renderChroniclesTab();
+            return;
+        }
         if (target.matches('[data-data="search"]')) {
             dataPageIdx = 0;
             dataSearchQuery = target.value || '';
@@ -7679,261 +7307,22 @@ function bindPanel() {
         if (resNode) resNode.textContent = '';
     });
 
+    const dataExplorerFold = panel.querySelector('[data-fold="dataExplorer"]');
+    if (dataExplorerFold) {
+        dataExplorerFold.addEventListener('toggle', () => {
+            if (dataExplorerFold.open && root() === panel) {
+                renderDataTab({ loadInventory: !dataDbInventory });
+            }
+        });
+    }
+
     panel.querySelectorAll('.egm-api').forEach(section => updateApiVisibility(section));
     switchTab(activeTab, { skipRender: true });
-}
-
-// An explicit no-facts result finishes verification without converting an archive into evidence.
-function transamVerifiedCount(report) {
-    return (Number(report.converted) || 0) + (Number(report.noFactsUnits) || 0);
-}
-
-function transamArchiveSummary(report) {
-    return report.noFactsUnits
-        ? `归档已核验 ${transamVerifiedCount(report)}/${report.units}`
-        : `归档交接：${report.converted || 0}/${report.units}`;
-}
-
-function transamRetainedSummary(report) {
-    return report.noFactsUnits ? ` · 已交接 ${report.converted || 0} 条 · 含无新增，保留 ${report.noFactsUnits} 条` : '';
-}
-
-function transamGapBreakdown(report) {
-    if (!report.gapFloors?.length) return '';
-    const parts = [];
-    if (report.partialFloors?.length) parts.push(`提取不完整 ${report.partialFloors.length} 楼`);
-    if (report.unbuiltFloors?.length) parts.push(`未建图 ${report.unbuiltFloors.length} 楼`);
-    if (report.filteredFloors?.length) parts.push(`规则跳过 ${report.filteredFloors.length} 楼`);
-    return parts.length ? ' · ' + parts.join(' · ') : '';
-}
-
-// A summary may be fully converted while individual source floors still need evidence.
-function transamFullyCovered(report) {
-    return Boolean(report?.units > 0 && transamVerifiedCount(report) === report.units &&
-        report.pending === 0 && report.stale === 0 && !report.partial && !report.gapFloors?.length);
-}
-
-function transamUnbuiltActionable(report) {
-    const filteredSet = new Set(Array.isArray(report?.filteredFloors) ? report.filteredFloors : []);
-    return (Array.isArray(report?.unbuiltFloors) ? report.unbuiltFloors : []).filter(fl => !filteredSet.has(fl));
-}
-
-function transamCoexistReady(report) {
-    return Boolean(report && report.stale === 0 && transamUnbuiltActionable(report).length === 0);
-}
-
-function hasUsableCoexistAnalysisApi(settings) {
-    const analysis = settings?.analysisApi;
-    const cfg = analysis?.mode && analysis.mode !== 'inherit'
-        ? analysis
-        : (settings?.summaryApi || { mode: 'tavern' });
-    if (!cfg || cfg.mode === 'tavern') return false;
-    if (cfg.mode === 'profile') return Boolean(String(cfg.profileId || '').trim());
-    if (cfg.mode === 'openai-compatible') return Boolean(String(cfg.baseUrl || '').trim() && String(cfg.model || '').trim());
-    return false;
-}
-
-function transamOutstanding(report) {
-    const parts = [];
-    if (report.pending > 0) parts.push(`${report.pending} 个待补三红归档单元`);
-    if (report.partial > 0) parts.push(`部分覆盖 ${report.partial} 条`);
-    if (report.stale > 0) parts.push(`过期 ${report.stale} 条`);
-    if (report.gapFloors?.length) parts.push(`原文缺口 ${report.gapFloors.length} 楼`);
-    return parts.join(' · ') || '仍需核验';
-}
-
-function renderTransamProgress(panel, name, report) {
-    const find = suffix => panel.querySelector(`[data-state="${name}${suffix}"]`);
-    const wrap = find('Wrap');
-    if (!wrap) return;
-    wrap.hidden = !Number(report?.units);
-    if (wrap.hidden) return;
-    const bar = find('Bar'), meta = find('Meta');
-    const percent = Math.round((transamVerifiedCount(report) / report.units) * 100);
-    if (bar) bar.innerHTML = `<span class="egm-ta-prog-fill" style="width:${percent}%"></span>`;
-    if (meta) {
-        const gaps = report.gapFloors || [];
-        const missing = gaps.length ? ` · 原文缺口 ${gaps.length} 楼（#${gaps.slice(0, 6).join('、#')}${gaps.length > 6 ? '…' : ''}）` : '';
-        const summaryBacked = report.summaryBackedFloors?.length ? ` · 大总结兜底 ${report.summaryBackedFloors.length} 楼` : '';
-        meta.textContent = `${transamArchiveSummary(report)} (${percent}%)${transamRetainedSummary(report)} · 实时接管 ${report.realtimeCovered || 0} · 回填 ${report.backfillConverted || 0}${summaryBacked}${missing}`;
-    }
-    const floors = find('Floors');
-    if (floors) floors.innerHTML = hasReplyFloorStatuses(report)
-        ? replyFloorStatuses.map(([key, label, tone]) => floorStatusHtml(label, report[key].length, tone)).join('') +
-            (report.summaryBackedFloors?.length ? floorStatusHtml('大总结兜底', report.summaryBackedFloors.length, 'muted') : '') +
-            (report.profileOnlyFloors?.length ? floorStatusHtml('档案事实已核对',report.profileOnlyFloors.length,'muted') : '') +
-            (report.worldOnlyFloors?.length ? floorStatusHtml('仅公共状态', report.worldOnlyFloors.length, 'muted') : '') : '';
-}
-
-function renderTransamPillsHtml(ta, settings = null) {
-    if (!ta) return '<span class="egm-ta-pill">未打开聊天</span>';
-    const pills = [];
-    const historical = ta.live === false && ta.detected;
-    pills.push(`<span class="egm-ta-pill ${ta.detected && !historical ? 'is-ok' : ''}">核心：${historical ? '仅历史记录' : ta.detected ? (ta.patched ? '已联调 v1' : '已检测') : '未检测'}</span>`);
-    if (ta.activeTier) {
-        const style = ta.tierColor ? ` style="border-color:${escapeHtml(ta.tierColor)};color:${escapeHtml(ta.tierColor)};"` : '';
-        pills.push(`<span class="egm-ta-pill is-accent"${style}>档位：${escapeHtml(ta.activeTier)}${ta.presetVersion ? ` (${escapeHtml(ta.presetVersion)})` : ''}</span>`);
-    }
-    const kernel = ta.kernel;
-    if (kernel?.detected) {
-        const modes = {
-            standalone: '三红独立运行',
-            coexist_disabled: '三红接管，外置已关闭',
-            coexist_story_only: '三红管正文，外置管插件',
-            yield: '已让权给外置脚本',
-            bypass_warn: '旧版外置脚本冲突',
-            legacy: '旧版内核'
-        };
-        const mode = Object.hasOwn(modes, kernel.mode) ? modes[kernel.mode] : '接管状态未知';
-        const external = kernel.externalVersion ? ` (${escapeHtml(kernel.externalVersion)})` : '';
-        pills.push(`<span class="egm-ta-pill">内核：${escapeHtml(kernel.version || '版本未知')}</span>`);
-        pills.push(`<span class="egm-ta-pill ${kernel.mode === 'bypass_warn' ? 'is-warn' : 'is-info'}">通信：${mode}${external}</span>`);
-        const route = kernel.active ? '内核识别记忆请求'
-            : kernel.enabled === false ? '内核已关闭' : '内核未接管记忆请求';
-        pills.push(`<span class="egm-ta-pill ${kernel.active ? 'is-ok' : ''}">${route}</span>`);
-    } else if (ta.patched && kernel) {
-        pills.push('<span class="egm-ta-pill is-warn">通信内核未加载</span>');
-    }
-    pills.push(`<span class="egm-ta-pill ${ta.book ? 'is-ok' : ''}">总结书：${escapeHtml(ta.book || '未绑定')}</span>`);
-    const isCoexist = settings?.transamArchivePolicy === 'coexist';
-    const coexistHasSubApi = hasUsableCoexistAnalysisApi(settings);
-    if (isCoexist) {
-        pills.push('<span class="egm-ta-pill is-info">策略：协同共存</span>');
-        if (settings?.coexistApiRefine === false) {
-            pills.push('<span class="egm-ta-pill">底稿：纯本地 0-API 脱敏</span>');
-        } else if (!coexistHasSubApi) {
-            pills.push('<span class="egm-ta-pill">底稿：本地脱敏（配分析副API可开启精细去密）</span>');
-        } else if (ta.coexistRunning) {
-            pills.push('<span class="egm-ta-pill is-info">精细宏观底稿：生成中…</span>');
-        } else if (ta.report?.coexistBackdrops?.total > 0) {
-            const bd = ta.report.coexistBackdrops;
-            pills.push(`<span class="egm-ta-pill ${bd.pending === 0 ? 'is-ok' : (ta.coexistLastError ? 'is-warn' : 'is-info')}">精细宏观底稿：${bd.ready}/${bd.total}${bd.pending > 0 ? (ta.coexistLastError ? '（上次失败，可重试）' : '（后台/同步可补）') : ''}</span>`);
-        }
-        if (ta.coexistLastError) {
-            pills.push(`<span class="egm-ta-pill is-warn" title="${escapeHtml(ta.coexistLastError)}">底稿异常：${escapeHtml(ta.coexistLastError.slice(0, 36))}${ta.coexistLastError.length > 36 ? '…' : ''}</span>`);
-        }
-    }
-    if (ta.report && Number(ta.report.units) > 0) {
-        const rep = ta.report;
-        if (isCoexist) {
-            const unbuilt = transamUnbuiltActionable(rep);
-            const clean = transamCoexistReady(rep);
-            const detail = [];
-            if (rep.stale > 0) detail.push(`过期 ${rep.stale} 条`);
-            if (unbuilt.length > 0) detail.push(`未建图 ${unbuilt.length} 楼`);
-            pills.push(`<span class="egm-ta-pill ${clean ? 'is-ok' : 'is-warn'}">${clean ? `协同就绪 · 保留 ${rep.units} 单元并防剧透` : `协同待补 · ${escapeHtml(detail.join(' · '))}`}</span>`);
-        } else {
-            const clean = transamFullyCovered(rep);
-            pills.push(`<span class="egm-ta-pill ${clean ? 'is-ok' : 'is-warn'}">${escapeHtml(transamArchiveSummary(rep))}${clean ? '' : ' · ' + escapeHtml(transamOutstanding(rep))}</span>`);
-        }
-    }
-    if (settings?.enabled === false) {
-        pills.push('<span class="egm-ta-pill">建图：已暂停</span>');
-    } else if (settings?.realtimeBuildMode === 'background' && (settings?.summaryApi?.mode || 'tavern') === 'tavern') {
-        pills.push('<span class="egm-ta-pill is-warn">未配置副接口，当前使用主模型内联建图</span>');
-    } else if (ta.modules?.haroMemory && settings?.realtimeBuildMode === 'background') {
-        pills.push('<span class="egm-ta-pill is-warn">后台建图已开启，固定规则仍在注入</span>');
-    } else if (ta.modules?.haroMemory) {
-        pills.push(`<span class="egm-ta-pill is-ok">规则拆分：已启用</span>`);
-    } else if (settings?.realtimeBuildMode === 'background') {
-        pills.push(`<span class="egm-ta-pill is-info">建图：纯后台副API静默</span>`);
-    } else if (ta.patched && ta.modules?.haroMemory === false) {
-        pills.push('<span class="egm-ta-pill">固定规则已关闭，使用完整动态规则</span>');
-    }
-    if (ta.modules?.cotBrief) pills.push(`<span class="egm-ta-pill is-info">预写：思维链</span>`);
-    if (ta.mvuMode === 'external') pills.push(`<span class="egm-ta-pill is-info">MVU：外部二次更新</span>`);
-    else if (ta.mvuMode === 'managed') pills.push(`<span class="egm-ta-pill is-info">MVU：内置托管</span>`);
-    if (ta.busy) pills.push(`<span class="egm-ta-pill is-warn">三红大总结运行中</span>`);
-    return pills.join('');
 }
 
 function formatShortClock(ts) {
     if (!Number.isFinite(Number(ts)) || Number(ts) <= 0) return '';
     try { return new Date(Number(ts)).toTimeString().slice(0, 8); } catch { return ''; }
-}
-
-function renderTransamLastResultHtml(result) {
-    if (!result || typeof result !== 'object') return '';
-    const isWarn = ['backdrop_failed', 'partial_failed', 'unverified', 'busy', 'aborted'].includes(result.outcome) || Number(result.failed) > 0;
-    const isOk = !isWarn && ['synced', 'already_covered', 'no_new_facts'].includes(result.outcome);
-    const badge = isWarn ? '存在未完成项' : isOk ? '已完成' : '状态记录';
-    const badgeCls = isWarn ? 'is-warn' : isOk ? 'is-ok' : 'is-info';
-    const clock = formatShortClock(result.at);
-    const metaParts = [result.model ? `模型：${result.model}` : '', clock].filter(Boolean);
-    const rows = Array.isArray(result.items) ? result.items : [];
-    const itemsHtml = rows.length
-        ? `<ul class="egm-ta-result-items">${rows.slice(0, 20).map(item => {
-            const batchTag = Array.isArray(item.batches) && item.batches.length ? ` · 批次 ${item.batches[0]}` : '';
-            if (item.status === 'failed') {
-                return `<li class="egm-ta-result-item is-warn"><span class="egm-ta-pill is-warn">失败</span><strong>${escapeHtml(item.label || '归档单元')}${escapeHtml(batchTag)}</strong><span>${escapeHtml(item.error || '未知错误')}</span></li>`;
-            }
-            const desc = item.status === 'clean'
-                ? '原文即纯净宏观（无需删改）'
-                : `已拆出纯净宏观底稿（剥离 ${Number(item.gatedCount) || 0} 条受控私密子句）`;
-            return `<li class="egm-ta-result-item"><span class="egm-ta-pill is-ok">${item.status === 'clean' ? '纯净' : '已脱敏'}</span><strong>${escapeHtml(item.label || '归档单元')}${escapeHtml(batchTag)}</strong><span>${escapeHtml(desc)}</span></li>`;
-        }).join('')}</ul>`
-        : '';
-    const errLine = result.lastError && !rows.some(it => it.status === 'failed')
-        ? `<p class="egm-ta-result-summary">原因：${escapeHtml(result.lastError)}</p>`
-        : '';
-    return `<div class="egm-ta-result-head">
-        <span class="egm-ta-result-title"><span class="egm-ta-pill ${badgeCls}">${badge}</span>${escapeHtml(result.title || '最近同步结果')}</span>
-        <span class="egm-ta-result-meta">${metaParts.length ? `<span>${escapeHtml(metaParts.join(' · '))}</span>` : ''}<button class="menu_button egm-btn-sm" type="button" data-action="dismissLastTransamResult" aria-label="收起本次结果">收起</button></span>
-      </div>
-      <p class="egm-ta-result-summary">${escapeHtml(result.summary || '')}</p>
-      ${errLine}
-      ${itemsHtml}`;
-}
-
-function renderCoexistBackdropItemsHtml(items, settings = null) {
-    if (!Array.isArray(items) || !items.length) return '';
-    const canApi = settings?.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(settings);
-    return items.map((item, idx) => {
-        const statusMeta = ({
-            ready: ['✓ 精细去密', 'is-ok'],
-            clean: ['✓ 原文纯净', 'is-ok'],
-            stale: ['↻ 事实已变待刷新', 'is-warn'],
-            pending: [canApi ? '⏳ 待生成' : '本地 0-API 兜底', canApi ? 'is-info' : '']
-        })[item.status] || ['未知', ''];
-        const batchTag = Array.isArray(item.batches) && item.batches.length ? ` · 批次 ${item.batches.join(', ')}` : '';
-        const metaParts = [item.model ? `模型：${item.model}` : '', formatShortClock(item.updatedAt)].filter(Boolean);
-        const isGenerated = item.status === 'ready' || item.status === 'clean' || item.status === 'stale';
-        const backdropSection = isGenerated
-            ? `<div class="egm-ta-bd-sec">
-                <div class="egm-ta-bd-label">纯净宏观底稿（未知角色可见）</div>
-                ${item.publicBackdrop
-                    ? `<div class="egm-ta-bd-text">${escapeHtml(item.publicBackdrop)}</div>`
-                    : '<div class="egm-ta-bd-empty">整段均为私密内容，对未知角色留空（不留黑洞占位符）</div>'}
-              </div>`
-            : `<div class="egm-ta-bd-sec"><div class="egm-ta-bd-empty">${canApi ? '尚未生成精细底稿（点击上方「生成精细宏观底稿」即可拆分；生成前出站由本地规则自动遮蔽）' : '当前使用本地 0-API 句级遮蔽；配置独立副 API 后可开启精细拆分。'}</div></div>`;
-        const gated = Array.isArray(item.gatedDetails) ? item.gatedDetails : [];
-        const gatedSection = gated.length
-            ? `<div class="egm-ta-bd-sec">
-                <div class="egm-ta-bd-label">剥离的受控子句（仅知情人出站 0ms 拼回 · ${gated.length} 条）</div>
-                <ul class="egm-ta-bd-gated">${gated.map(d => {
-                    const fids = Array.isArray(d.factIds) && d.factIds.length
-                        ? d.factIds.map(id => `<span class="egm-ta-pill">${escapeHtml(id)}</span>`).join('')
-                        : '<span class="egm-ta-pill">仅旁白/未绑事实</span>';
-                    const kindPill = `<span class="egm-ta-pill ${d.secret !== false ? 'is-warn' : 'is-info'}">${d.secret !== false ? '秘密' : '局部'}</span>`;
-                    return `<li>${kindPill}${fids} <span>${escapeHtml(d.text || '')}</span></li>`;
-                }).join('')}</ul>
-              </div>`
-            : (isGenerated && item.status === 'clean'
-                ? '<div class="egm-ta-bd-sec"><div class="egm-ta-bd-empty">未含需遮蔽秘密或私下独白，保留原文宏观脉络。</div></div>'
-                : '');
-        const origSection = item.originalText
-            ? `<details class="egm-ta-bd-orig"><summary>查看三红原总结对照（${item.originalText.length} 字）</summary><div class="egm-ta-bd-text">${escapeHtml(item.originalText)}</div></details>`
-            : '';
-        return `<article class="egm-ta-bd-card" data-backdrop-idx="${idx}">
-          <div class="egm-ta-bd-head">
-            <span class="egm-ta-bd-title"><span class="egm-ta-pill ${statusMeta[1]}">${statusMeta[0]}</span><span>${escapeHtml(item.label || `条目 ${idx + 1}`)}${escapeHtml(batchTag)}</span></span>
-            ${metaParts.length ? `<span class="egm-ta-bd-meta">${escapeHtml(metaParts.join(' · '))}</span>` : ''}
-          </div>
-          ${backdropSection}
-          ${gatedSection}
-          ${origSection}
-        </article>`;
-    }).join('');
 }
 
 function syncLiveBar(panel, inspector) {
@@ -8005,73 +7394,33 @@ function syncLiveBar(panel, inspector) {
 function renderBridgeBanner(panel, inspector) {
     const banner = panel.querySelector('[data-state="bridgeBanner"]');
     if (!banner) return;
-    const ta = inspector?.transam || {};
     const rows = [];
-    const flow=inspector?.workflow;
+    const flow = inspector?.workflow;
     if (flow) {
-        const saved=({failed:'本地保存未确认',session:'仅本次会话',synced:'已同步',error:'后端同步异常',too_large:'备份超限',pending:'待同步'})[flow.saved] || (flow.revision?'已存本机':'');
-        const tasks=flow.tasks || [];
-        const active=tasks.find(t=>t.status==='running' && !['ingest','write'].includes(t.phase));
-        const names={profiles:'角色建档',graph:'建图',judge:'召回评分',vector:'向量补齐',chapter:'阶段结晶',repair:'人物补缺',backfill:'回填',reindex:'向量索引'};
-        const phase=names[active?.phase || flow.phase];
-        const waiting=tasks.filter(t=>t.status==='queued').length;
-        const status=[flow.paused?'自动后台已暂停':phase?phase+'中'+(active?.floor>=0?' #'+active.floor:''):'',waiting?'排队 '+waiting+' 项':flow.pending?'待处理 '+flow.pending+' 楼':'',saved].filter(Boolean);
+        const saved = ({ failed: '本地保存未确认', session: '仅本次会话', synced: '已同步', error: '后端同步异常', too_large: '备份超限', pending: '待同步' })[flow.saved] || (flow.revision ? '已存本机' : '');
+        const tasks = flow.tasks || [];
+        const active = tasks.find(t => t.status === 'running' && !['ingest', 'write'].includes(t.phase));
+        const names = { profiles: '角色建档', graph: '建图', chronicle: '每楼纪要', judge: '召回评分', vector: '向量补齐', chapter: '阶段结晶', repair: '人物补缺', backfill: '回填', reindex: '向量索引' };
+        const phase = names[active?.phase || flow.phase];
+        const waiting = tasks.filter(t => t.status === 'queued').length;
+        const status = [flow.paused ? '自动后台已暂停' : phase ? phase + '中' + (active?.floor >= 0 ? ' #' + active.floor : '') : '', waiting ? '排队 ' + waiting + ' 项' : flow.pending ? '待处理 ' + flow.pending + ' 楼' : '', saved].filter(Boolean);
         const warnState = Boolean(flow.paused || ['failed', 'error', 'too_large'].includes(flow.saved));
         const tone = warnState ? 'warn'
             : (phase || flow.pending || flow.saved === 'pending') ? 'busy'
             : (flow.saved === 'synced' || flow.revision) ? 'ok' : 'muted';
         const rowClass = warnState ? 'egm-banner-row is-flow is-warn' : 'egm-banner-row is-flow';
-        if (status.length) rows.push(`<div class="${rowClass}" data-flow-tone="${tone}"><span class="egm-banner-status"><i class="egm-banner-dot" aria-hidden="true"></i><span>${escapeHtml(status.join(' · '))}</span></span>`+
+        if (status.length) rows.push(`<div class="${rowClass}" data-flow-tone="${tone}"><span class="egm-banner-status"><i class="egm-banner-dot" aria-hidden="true"></i><span>${escapeHtml(status.join(' · '))}</span></span>` +
             `<button type="button" class="menu_button egm-btn-sm egm-banner-link" data-action="showFlow">查看流程${egIcon('right')}</button></div>`);
     }
     if (inspector?.silentFailures?.length) {
         const failed = inspector.silentFailures;
         const details = failed.slice(0, 4).map(f => {
-            const due=f.due>0?' · '+new Date(f.due).toTimeString().slice(0,8)+' 后重试':'';
-            return '第 '+f.floor+' 楼（'+f.reason+due+'）';
+            const due = f.due > 0 ? ' · ' + new Date(f.due).toTimeString().slice(0, 8) + ' 后重试' : '';
+            return '第 ' + f.floor + ' 楼（' + f.reason + due + '）';
         }).join('、');
         const count = failed.length > 1 ? `（共 ${failed.length} 条）` : '';
         rows.push(`<div class="egm-banner-row is-warn"><span>后台建图失败${count} · ${escapeHtml(details)}</span>
           <button class="menu_button egm-btn-sm" type="button" data-action="retrySilentFailures">重试失败楼层</button></div>`);
-    }
-    if (ta.pendingSync) {
-        const gapCount = Array.isArray(ta.pendingSync.gapFloors) ? ta.pendingSync.gapFloors.length : 0;
-        const msgText = gapCount > 0
-            ? `📦 三红归档中有 ${gapCount} 条回复待补（#${escapeHtml(ta.pendingSync.gapFloors.slice(0,6).join('、#'))}${gapCount > 6 ? '…' : ''}）${escapeHtml(transamGapBreakdown(ta.pendingSync))}`
-            : `📦 三红刚完成大总结归档（共 ${escapeHtml(String(ta.pendingSync.count || 0))} 条消息），是否检查并补齐哈罗记忆库？`;
-        rows.push(`<div class="egm-banner-row is-info">
-          <span>${msgText}</span>
-          <div class="egm-actions">
-            <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="syncTransam">${gapCount > 0 ? '一键补缺' : '检查并同步'}</button>
-            <button class="menu_button egm-btn-sm" type="button" data-action="dismissPendingSync">稍后</button>
-          </div>
-        </div>`);
-    }
-    if (ta.detected && Array.isArray(ta.blockingHiddenFloors) && ta.blockingHiddenFloors.length > 0) {
-        if (ta.patched) {
-            rows.push(`<div class="egm-banner-row is-info">
-          <span>ℹ️ 检测到 ${ta.blockingHiddenFloors.length} 个历史哈罗小幽灵楼层：补丁版三红大总结会自动纳入并接管隐藏归属，也可手动提前释放。</span>
-          <div class="egm-actions">
-            <button class="menu_button egm-btn-sm" type="button" data-action="releaseBlockingFloors">提前释放</button>
-          </div>
-        </div>`);
-        } else {
-            rows.push(`<div class="egm-banner-row is-warn">
-          <span>⚠️ 检测到 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼层，可能被原版三红大总结跳过，建议释放给三红统一归档。</span>
-          <div class="egm-actions">
-            <button class="menu_button egm-btn-sm egm-btn-warn" type="button" data-action="releaseBlockingFloors">一键释放</button>
-          </div>
-        </div>`);
-        }
-    }
-    if (Array.isArray(ta.invalidatedBatches) && ta.invalidatedBatches.length > 0) {
-        const latest = ta.invalidatedBatches[ta.invalidatedBatches.length - 1];
-        rows.push(`<div class="egm-banner-row is-warn">
-          <span>⚠️ 三红批次「${escapeHtml(latest.batch || '?')}」因来源变化失效，已恢复 ${Array.isArray(latest.restoredFloors) ? latest.restoredFloors.length : 0} 楼原文；哈罗对应记忆已保留并标为来源失效。</span>
-          <div class="egm-actions">
-            <button class="menu_button egm-btn-sm" type="button" data-action="dismissInvalidated">知道了</button>
-          </div>
-        </div>`);
     }
     banner.hidden = rows.length === 0;
     banner.innerHTML = rows.join('');
@@ -8080,6 +7429,7 @@ function renderBridgeBanner(panel, inspector) {
 function renderOverviewTab(panel, state) {
     const inspector = state.inspector || {};
     const ta = inspector.transam || {};
+    const nc = inspector.chronicles || {};
     const statsNode = panel.querySelector('[data-state="overviewStats"]');
     if (statsNode) {
         const chat = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
@@ -8103,109 +7453,68 @@ function renderOverviewTab(panel, state) {
     }
     const context = panel.querySelector('[data-state="overviewContext"]');
     if (context) {
-        context.innerHTML = [
+        const ctxRows = [
             ['当前发言角色', inspector.activeSpeaker || '群像 / 未锁定'],
             ['时钟', inspector.timeAnchor?.currentLabel || '未建立'],
-            ['历史裁剪标记', (Number(inspector.coveredFloorCount) || 0) + ' 楼'],
-            ['小幽灵隐藏', (Number(inspector.pluginHiddenCount) || 0) + ' 楼']
-        ].map(([key, value]) => `<div class="egm-ov-row"><span>${key}</span><span>${escapeHtml(value)}</span></div>`).join('');
-    }
-    const link = panel.querySelector('[data-state="overviewLink"]');
-    if (link) {
-        if (!ta.detected) link.innerHTML = '<span class="egm-ta-pill">未检测到</span>';
-        else if (ta.live === false) link.innerHTML = '<span class="egm-ta-pill">仅历史记录</span>';
-        else link.innerHTML = `<span class="egm-ta-pill is-ok">${egIcon('ok')}${ta.patched ? '已联调' : '已检测'}</span>`;
+            ['原生纪要窗口', nc.enabled !== false
+                ? `留近 ${nc.keepRecentRawFloors ?? 5} 楼原文 · 远期最多 ${nc.recallMaxCount ?? 6} 条`
+                : '已关闭（保留全量原文）']
+        ];
+        if ((Number(inspector.pluginHiddenCount) || 0) > 0) {
+            ctxRows.push(['旧小幽灵隐藏', `${Number(inspector.pluginHiddenCount)} 楼`]);
+        }
+        context.innerHTML = ctxRows
+            .map(([key, value]) => `<div class="egm-ov-row"><span>${key}</span><span>${escapeHtml(value)}</span></div>`)
+            .join('');
     }
     const autoCommitments = panel.querySelector('[data-state="overviewAutoCommitments"]');
     if (autoCommitments) autoCommitments.checked = state.settings?.autoCommitments !== false;
-    const taPillsNode = panel.querySelector('[data-state="overviewTaPills"]');
-    if (taPillsNode) taPillsNode.innerHTML = renderTransamPillsHtml(ta, state.settings);
-    renderTransamProgress(panel, 'overviewTaProgress', ta?.report);
-    const ovTaNote = panel.querySelector('[data-state="overviewTaNote"]');
-    if (ovTaNote) {
-        const showNoBookNote = Boolean(ta?.report?.noBook);
-        const showZeroUnitsNote = Boolean(ta?.report && !ta.report.noBook && !Number(ta.report.units));
-        ovTaNote.hidden = !(showNoBookNote || showZeroUnitsNote);
-        if (showNoBookNote) {
-            const blk = Array.isArray(ta.report.blockingHiddenFloors) ? ta.report.blockingHiddenFloors.length : 0;
-            ovTaNote.textContent = `${ta.report.note || '当前聊天尚未绑定三红总结书，基础联动状态已刷新。'}${blk ? `（检测到 ${blk} 个待处理小幽灵楼层）` : ''}`;
-        } else if (showZeroUnitsNote) {
-            ovTaNote.textContent = `总结书「${ta.report.book || '未命名'}」中尚无通过来源校验的有效归档单元（0 条）。`;
-        }
-    }
-    const lastResNode = panel.querySelector('[data-state="overviewTaLastResult"]');
-    if (lastResNode) {
-        const res = ta?.lastSyncResult;
-        lastResNode.hidden = !res;
-        if (res) {
-            const isWarn = ['backdrop_failed', 'partial_failed', 'unverified', 'busy', 'aborted'].includes(res.outcome) || Number(res.failed) > 0;
-            const isOk = !isWarn && ['synced', 'already_covered', 'no_new_facts'].includes(res.outcome);
-            lastResNode.className = `egm-ta-result-box${isWarn ? ' is-warn' : isOk ? ' is-ok' : ''}`;
-            const html = renderTransamLastResultHtml(res);
-            if (lastResNode.dataset.rendered !== html) {
-                lastResNode.innerHTML = html;
-                lastResNode.dataset.rendered = html;
-            }
+
+    const healthPills = panel.querySelector('[data-state="overviewHealthPills"]');
+    if (healthPills) {
+        const pills = [];
+        if (nc.enabled === false) {
+            pills.push('<span class="egm-ta-pill">每楼原生纪要：已关闭</span>');
         } else {
-            lastResNode.innerHTML = '';
-            delete lastResNode.dataset.rendered;
+            const total = Number(nc.total) || 0;
+            const totalChars = Number(nc.totalChars) || 0;
+            const missing = Number(nc.missingCount) || 0;
+            pills.push(`<span class="egm-ta-pill is-info">${egIcon('book')}已沉淀 ${total} 楼${totalChars > 0 ? `（${totalChars.toLocaleString('zh-CN')} 字）` : ''}</span>`);
+            if (missing > 0) {
+                pills.push(`<span class="egm-ta-pill is-warn">待补 ${missing} 楼</span>`);
+            } else if (total > 0) {
+                pills.push(`<span class="egm-ta-pill is-ok">${egIcon('ok')}当前已全覆盖</span>`);
+            }
+            if ((Number(nc.privateFloorCount) || 0) > 0) {
+                pills.push(`<span class="egm-ta-pill is-secret">${egIcon('lock')}含私密段 ${nc.privateFloorCount} 楼</span>`);
+            }
+            if ((Number(nc.manualEditedCount) || 0) > 0) {
+                pills.push(`<span class="egm-ta-pill is-accent">人工锁定 ${nc.manualEditedCount} 楼</span>`);
+            }
+            pills.push(`<span class="egm-ta-pill">${nc.writeMode === 'relay' ? '建图后接力' : '合体单次'}</span>`);
         }
+        if (ta.detected && ta.live !== false) {
+            pills.push(`<span class="egm-ta-pill is-ok">${egIcon('chain')}三红写作预设兼容中${ta.activeTier ? ` · ${escapeHtml(ta.activeTier)}` : ''}</span>`);
+        }
+        healthPills.innerHTML = pills.join('');
     }
-    const bdWrap = panel.querySelector('[data-state="overviewTaBackdrops"]');
-    if (bdWrap) {
-        const isCoexist = state.settings?.transamArchivePolicy === 'coexist';
-        const bdItems = Array.isArray(ta?.report?.coexistBackdropItems) ? ta.report.coexistBackdropItems : [];
-        const cachedCount = Number(ta?.cachedBackdropCount) || 0;
-        const showBd = Boolean(isCoexist && (bdItems.length > 0 || cachedCount > 0));
-        bdWrap.hidden = !showBd;
-        if (showBd) {
-            const titleNode = bdWrap.querySelector('[data-state="overviewTaBackdropsTitle"]');
-            const hintNode = bdWrap.querySelector('[data-state="overviewTaBackdropsHint"]');
-            const listNode = bdWrap.querySelector('[data-state="overviewTaBackdropsList"]');
-            const regenBtn = bdWrap.querySelector('[data-action="forceRefreshBackdrops"]');
-            const bdStat = ta?.report?.coexistBackdrops;
-            if (titleNode) {
-                titleNode.textContent = bdItems.length > 0 && bdStat
-                    ? `查看精细宏观底稿明细（已就绪 ${bdStat.ready}/${bdStat.total}${bdStat.pending > 0 ? ` · 待生成 ${bdStat.pending}` : ''}）`
-                    : `查看精细宏观底稿明细（图谱已缓存 ${cachedCount} 条）`;
-            }
-            if (hintNode) {
-                hintNode.textContent = bdItems.length > 0
-                    ? '已缓存在当前聊天本地图谱中，出站 0ms 自动按视角拼装（可展开每条对照三红原文）。'
-                    : '点击上方「刷新联动诊断」后可展开查看每条底稿与三红原文对照。';
-            }
-            if (regenBtn) {
-                const canRegen = Boolean(
-                    bdItems.length > 0 &&
-                    state.settings?.coexistApiRefine !== false &&
-                    hasUsableCoexistAnalysisApi(state.settings) &&
-                    state.hasChat &&
-                    ta?.book
-                );
-                regenBtn.hidden = !canRegen;
-                regenBtn.disabled = Boolean(state.running || ta?.busy || ta?.coexistRunning || analysisApiDirty());
-            }
-            if (listNode) {
-                const html = bdItems.length > 0
-                    ? renderCoexistBackdropItemsHtml(bdItems, state.settings)
-                    : '<div class="egm-empty">点击上方「刷新联动诊断」加载每条宏观底稿与受控私密子句明细。</div>';
-                if (listNode.dataset.rendered !== html) {
-                    listNode.innerHTML = html;
-                    listNode.dataset.rendered = html;
-                }
-            }
-        }
+    const ovBackfillBtn = panel.querySelector('[data-state="overviewBackfillChronicles"]');
+    if (ovBackfillBtn) {
+        const missing = Number(nc.missingCount) || 0;
+        ovBackfillBtn.hidden = !(nc.enabled !== false && missing > 0);
+        ovBackfillBtn.disabled = !state.hasChat || Boolean(state.running) || Boolean(nc.running);
+        ovBackfillBtn.innerHTML = `${egIcon('play')}补齐缺失纪要${missing > 0 ? ` (${missing})` : ''}`;
     }
 
     const tokenNode = panel.querySelector('[data-state="tokenBreakdown"]');
     if (tokenNode) {
         const tb = inspector.tokenBreakdown;
         if (!tb) {
-            tokenNode.innerHTML = '<div class="egm-empty">尚未捕获本轮生成出站请求；发送一轮消息后将显示三红归档、哈罗记忆、建图规则与遮蔽节省的 Token 估算。</div>';
+            tokenNode.innerHTML = '<div class="egm-empty">尚未捕获本轮生成出站请求；发送一轮消息后将显示对话历史、每楼纪要、哈罗记忆、建图规则与遮蔽节省的 Token 估算。</div>';
         } else {
             const parts = [
                 ['hist', '对话历史', Number(tb.historyTokens) || 0],
-                ['ta', '三红归档', Number(tb.transamArchiveTokens) || 0],
+                ['ta', '每楼纪要', Number(tb.chronicleTokens) || 0],
                 ['mem', '哈罗记忆', Number(tb.haroMemoryTokens) || 0],
                 ['rule', '建图规则', Number(tb.haroBuildRulesTokens) || 0]
             ];
@@ -8230,46 +7539,27 @@ function renderOverviewTab(panel, state) {
     const todosNode = panel.querySelector('[data-state="overviewTodos"]');
     if (todosNode) {
         const todos = [];
-        const isCoexist = state.settings?.transamArchivePolicy === 'coexist';
-        if (ta.pendingSync) todos.push(`<li>${egIcon('stack')} 三红大总结新增 ${ta.pendingSync.count || 0} 楼，等待手动增量同步。</li>`);
-        if (isCoexist) {
-            const unbuilt = transamUnbuiltActionable(ta.report);
-            if (unbuilt.length > 0) {
-                const unbuiltText = `（#${escapeHtml(unbuilt.slice(0, 6).join(', #'))}${unbuilt.length > 6 ? '…' : ''}）`;
-                todos.push(`<li>${egIcon('book')} 协同共存：有 ${unbuilt.length} 楼尚未建图${unbuiltText}，可按需补齐以增强秘密防剧透。</li>`);
-            }
-            if (ta.coexistLastError) {
-                todos.push(`<li>${egIcon('warning')} 精细宏观底稿上次生成失败：${escapeHtml(ta.coexistLastError)}（当前继续使用本地 0-API 规则安全兜底）。</li>`);
-            }
-        } else {
-            if (ta.report && (ta.report.pending > 0 || (Array.isArray(ta.report.gapFloors) && ta.report.gapFloors.length > 0))) {
-                const gaps = Array.isArray(ta.report.gapFloors) ? ta.report.gapFloors : [];
-                const filtered = Array.isArray(ta.report.filteredFloors) ? ta.report.filteredFloors : [];
-                const filteredSet = new Set(filtered);
-                const actionable = gaps.filter(fl => !filteredSet.has(fl));
-                if (gaps.length > 0 && actionable.length === 0 && filtered.length > 0 && !ta.report.stale && !ta.report.partial) {
-                    const skipText = `（#${escapeHtml(filtered.slice(0, 6).join(', #'))}${filtered.length > 6 ? '…' : ''}）`;
-                    todos.push(`<li>${egIcon('book')} 有 ${filtered.length} 楼未命中正文筛选规则${skipText}，已按规则跳过；如需纳入记忆请检查正文提取规则。</li>`);
-                } else {
-                    const gapText = gaps.length
-                        ? `（#${escapeHtml(gaps.slice(0, 6).join(', #'))}${gaps.length > 6 ? '…' : ''}）`
-                        : '';
-                    todos.push(`<li>${egIcon('book')} ${escapeHtml(transamOutstanding(ta.report))}${gapText}，可同步三红大总结补缺。</li>`);
-                }
-            }
-            if (ta.report?.partial > 0) todos.push(`<li>${egIcon('grid')} 有 ${ta.report.partial} 个三红归档单元仅部分覆盖，建议同步补齐。</li>`);
+        if (inspector.silentFailures?.length) {
+            const fList = inspector.silentFailures.slice(0, 6).map(f => `#${f.floor}`).join('、');
+            todos.push(`<li>${egIcon('warning')} 有 ${inspector.silentFailures.length} 个楼层后台建图失败（${escapeHtml(fList)}${inspector.silentFailures.length > 6 ? '…' : ''}），可在顶部横幅或日志页重试。</li>`);
         }
-        if (ta.detected && !ta.patched && ta.blockingHiddenFloors?.length) todos.push(`<li>${egIcon('warning')} 有 ${ta.blockingHiddenFloors.length} 个哈罗小幽灵楼可能阻塞原版三红大总结，可在设置或横幅一键释放。</li>`);
-        if (ta.report?.stale > 0) todos.push(`<li>${egIcon('history')} 有 ${ta.report.stale} 条已转换三红总结已过期，建议同步更新。</li>`);
-        if (ta.report?.stalePersonalRepair > 0) todos.push(`<li>${egIcon('profile')} 有 ${ta.report.stalePersonalRepair} 条单人物总结补缺已过期，建议核对。</li>`);
-        const { structural, suspected } = auditIssueCounts(ta.report?.graphAudit);
-        if (structural > 0) todos.push(`<li>${egIcon('warning')} 图谱体检检测到 ${structural} 项结构异常，建议点击「快速记忆体检」核查。</li>`);
-        if (suspected > 0) todos.push(`<li>有 ${suspected} 项疑似重复，可在「快速记忆体检」中核对来源和知情人。</li>`);
-        if (ta.invalidatedBatches?.length) todos.push(`<li>${egIcon('trash')} 有 ${ta.invalidatedBatches.length} 个三红批次因来源变化失效，相关记忆已标为来源已删。</li>`);
-        if (Number(inspector.legacyVectorCount) > 0) todos.push(`<li>${egIcon('chain')} 有 ${inspector.legacyVectorCount} 条旧版未绑定向量等待认领。</li>`);
+        if (nc.enabled !== false && (Number(nc.missingCount) || 0) > 0) {
+            const miss = Array.isArray(nc.missingFloors) ? nc.missingFloors : [];
+            const missText = miss.length ? `（#${escapeHtml(miss.slice(0, 6).join(', #'))}${miss.length > 6 ? '…' : ''}）` : '';
+            todos.push(`<li>${egIcon('book')} 有 ${nc.missingCount} 个助手楼层尚未生成每楼纪要${missText}，可前往「纪要」页或直接点击上方按钮补齐。</li>`);
+        }
+        if (nc.lastError) {
+            todos.push(`<li>${egIcon('warning')} 每楼纪要上次后台补齐遇到错误：${escapeHtml(nc.lastError)}。</li>`);
+        }
+        if (Number(inspector.legacyVectorCount) > 0) {
+            todos.push(`<li>${egIcon('chain')} 有 ${inspector.legacyVectorCount} 条旧版未绑定向量等待认领。</li>`);
+        }
+        if (inspector.backendSyncStatus === 'too_large' || inspector.backendSyncStatus === 'error') {
+            todos.push(`<li>${egIcon('history')} 酒馆后端同步受限（已安全落盘到本机 IndexedDB），建议前往「设置 → 落盘数据与备份」导出备份。</li>`);
+        }
         todosNode.innerHTML = todos.length
             ? `<ul class="egm-todo-list">${todos.join('')}</ul>`
-            : '<div class="egm-empty">当前一切协调正常，没有待处理的联动异常。</div>';
+            : '<div class="egm-empty">当前一切运行正常，没有待处理提醒。</div>';
     }
 }
 
@@ -8312,7 +7602,7 @@ function formatPersistedDataTextSummary(snap) {
         `角色：活跃 ${snap.actors?.activeNpcCount || 0} · 归档 ${snap.actors?.archivedNpcCount || 0} · 主角身份 ${snap.actors?.personaCount || 0} · 排除 ${snap.actors?.excludedCount || 0}`,
         `事实与事件：有效事实 ${snap.factsAndEvents?.activeFacts || 0}（总 ${snap.factsAndEvents?.totalFacts || 0}，秘密 ${snap.factsAndEvents?.secretCount || 0}）· 事件 ${snap.factsAndEvents?.totalEvents || 0} · 实体 ${snap.factsAndEvents?.totalEntities || 0}`,
         `知情与认知：有效知情边 ${snap.epistemic?.activeEdgeCount || 0} · 遗忘/撤权 ${snap.epistemic?.forgottenEdgeCount || 0} · 二阶认知 ${snap.epistemic?.beliefCount || 0} · 越界纠错 ${snap.epistemic?.leakCorrectionCount || 0}`,
-        `约定与底稿：约定 ${snap.commitments?.total || 0}（进行中 ${snap.commitments?.activeCount || 0}）· 协同宏观底稿 ${snap.backdrops?.total || 0}`,
+        `约定与伏笔：共 ${snap.commitments?.total || 0} 条（进行中 ${snap.commitments?.activeCount || 0}）`,
         `每楼纪要：已沉淀 ${snap.chronicles?.totalChronicles || 0} 楼（共 ${snap.chronicles?.totalChars || 0} 字 · 人工编辑 ${snap.chronicles?.manualEditedCount || 0} · 待补 ${snap.chronicles?.missingAssistantFloors || 0} 楼）`,
         `自学习与召回：习得代称 ${snap.learning?.aliasCount || 0} · 评分反馈 ${snap.learning?.feedbackCount || 0} · 核实召回 ${snap.learning?.verifiedRecallCount || 0}`,
         `楼层与分支：覆盖 ${snap.floors?.coveredCount || 0} 楼 · 在场记录 ${snap.floors?.presenceFloorCount || 0} 楼 · 重摇分支 ${snap.floors?.swipeBranchCount || 0}`
@@ -8361,7 +7651,6 @@ function renderDataCarriersHtml(snap) {
         idle: ['待写入', '']
     };
     const [bkLabel, bkCls] = bkStatusMap[bk.status] || ['待写入', ''];
-    const idbOk = idb.mode !== 'session' && !idb.hasConflict;
     const idbLabel = idb.hasConflict ? '存在存档冲突' : (idb.mode === 'session' ? '仅本次会话' : 'IndexedDB 就绪');
     const idbCls = idb.hasConflict ? 'is-warn' : (idb.mode === 'session' ? 'is-warn' : 'is-ok');
 
@@ -8406,7 +7695,7 @@ function renderDataCarriersHtml(snap) {
           <span class="egm-data-carrier-name">${egIcon('adjust')}全局扩展设置</span>
           <span class="egm-ta-pill is-ok">接口 ${st.configuredApis || 0}/${st.totalApis || 4}</span>
         </div>
-        <div class="egm-data-carrier-val">${escapeHtml((st.policyLabel || '').split('（')[0] || '默认')}</div>
+        <div class="egm-data-carrier-val">${escapeHtml(st.chronicleLabel || '每楼纪要')}</div>
         <div class="egm-data-carrier-meta">
           <span>配置档 ${st.providerProfilesCount || 0}</span>
           <span>改写提示词 ${st.customPromptsCount || 0}</span>
@@ -8421,8 +7710,7 @@ function renderDataAllSection(snap, q) {
         ['facts', 'book', '事实与事件库', `${snap.factsAndEvents.activeFacts} 事实 · ${snap.factsAndEvents.totalEvents} 事件 · ${snap.factsAndEvents.totalEntities} 实体`, '所有落地事实、重要度层级、秘密标记、向量状态与实体索引'],
         ['epistemic', 'seal', '知情权与认知演变', `${snap.epistemic.activeEdgeCount} 知情边 · ${snap.epistemic.beliefCount} 二阶认知 · ${snap.epistemic.leakCorrectionCount} 纠错`, '谁通过何种途径在几楼获知、传闻失真与自动越界纠错台账'],
         ['commitments', 'pin', '约定与伏笔账本', `${snap.commitments.total} 条约定（${snap.commitments.activeCount} 进行中）`, '承诺内容、知情者、地点/时间/物品/前置事实触发条件'],
-        ['chronicles', 'book', '每楼原生纪要（4.0）', `${snap.chronicles?.totalChronicles || 0} 楼纪要 · ${snap.chronicles?.totalChars || 0} 字${snap.chronicles?.missingAssistantFloors ? ` · 待补 ${snap.chronicles.missingAssistantFloors} 楼` : ''}`, '逐楼详尽剧情纪要、公开/私密视角分段、在线编辑、单楼重跑与纯净世界书导出'],
-        ['backdrops', 'stack', '协同共存宏观底稿', `${snap.backdrops.total} 条缓存（${snap.backdrops.splitCount} 脱敏 / ${snap.backdrops.cleanCount} 纯净）`, '三红大总结拆分后的纯净宏观底稿与受控私密子句缓存'],
+        ['chronicles', 'book', '每楼原生纪要（前往独立栏）', `${snap.chronicles?.totalChronicles || 0} 楼纪要 · ${snap.chronicles?.totalChars || 0} 字${snap.chronicles?.missingAssistantFloors ? ` · 待补 ${snap.chronicles.missingAssistantFloors} 楼` : ''}`, '逐楼详尽剧情纪要、公开/私密视角分段、在线编辑、单楼重跑与纯净世界书导出'],
         ['learning', 'star', '自学习与召回沉淀', `${snap.learning.aliasCount} 代称 · ${snap.learning.feedbackCount} 反馈 · ${snap.learning.verifiedRecallCount} 核实`, 'AI 评分习得代称词典、分支绑定权重反馈与召回提及回执'],
         ['floors', 'clock', '楼层、时间轴与分支', `${snap.floors.coveredCount} 覆盖楼 · ${snap.floors.swipeBranchCount} 分支快照`, '剧情时间锚点、各楼在场角色表、重摇回退分支与冷却键']
     ];
@@ -8432,7 +7720,7 @@ function renderDataAllSection(snap, q) {
       </div>
       <div class="egm-data-bucket-grid">
         ${buckets.map(([id, ico, title, stat, desc]) => `
-          <button type="button" class="egm-data-bucket-card" data-action="setDataSection" data-data-section="${id}">
+          <button type="button" class="egm-data-bucket-card" data-action="${id === 'chronicles' ? 'gotoChronicles' : 'setDataSection'}"${id === 'chronicles' ? '' : ` data-data-section="${id}"`}>
             <div class="egm-data-bucket-top">
               <span class="egm-data-bucket-title">${egIcon(ico)}${escapeHtml(title)}</span>
               ${egIcon('right')}
@@ -8490,7 +7778,7 @@ function renderDataAllSection(snap, q) {
               <span>${row.npcCount} 角色</span>
               <span>${row.factCount} 事实</span>
               <span>${row.eventCount} 事件</span>
-              ${row.backdropCount ? `<span>${row.backdropCount} 底稿</span>` : ''}
+              ${row.chronicleCount ? `<span>${row.chronicleCount} 纪要</span>` : ''}
               ${row.commitmentCount ? `<span>${row.commitmentCount} 约定</span>` : ''}
               <span class="egm-data-muted">${escapeHtml(formatDataTimestamp(row.updatedAt))}</span>
             </div>
@@ -8503,11 +7791,10 @@ function renderDataAllSection(snap, q) {
     const settingsHtml = `<section class="egm-settings-card egm-data-section">
       <div class="egm-data-sec-head">
         <h4>${egIcon('adjust')}全局配置与接口落盘快照（已脱敏）</h4>
-        <span class="egm-hint-text">最近窗口 ${st.recentWindowSize || 16} 楼 · TopK ${st.topK || 8} · 注入上限 ${st.maxPromptChars || 3200} 字</span>
+        <span class="egm-hint-text">留近 ${st.nativeChronicle?.keepRecentRawFloors ?? 5} 楼原文 · TopK ${st.topK || 8} · 注入上限 ${st.maxPromptChars || 3200} 字</span>
       </div>
       <div class="egm-data-pill-row" style="margin-bottom:8px;">
         <span class="egm-ta-pill ${st.enabled ? 'is-ok' : 'is-warn'}">总开关：${st.enabled ? '已启用' : '已关闭'}</span>
-        <span class="egm-ta-pill is-info">归档策略：${escapeHtml(st.transamArchiveLabel || '')}</span>
         <span class="egm-ta-pill">建图模式：${escapeHtml(st.realtimeBuildLabel || '')}</span>
         <span class="egm-ta-pill">自动约定：${st.autoCommitments ? '开' : '关'}</span>
         <span class="egm-ta-pill">一致性守卫：${st.consistencyGuard ? '开' : '关'}</span>
@@ -8775,43 +8062,6 @@ function renderDataCommitmentsSection(snap, q) {
     }).join('')}</div>`;
 }
 
-function renderDataBackdropsSection(snap, q) {
-    const bd = snap.backdrops || {};
-    const items = (bd.items || []).filter(item => dataMatchQuery(q, item.sourceLabel, item.floorLabel, item.batch, item.publicBackdrop, item.model, item.gatedDetails.map(d => d.text)));
-    if (!items.length) {
-        return `<div class="egm-empty">当前图谱尚未缓存协同共存宏观底稿。切换到「协同共存」策略并生成底稿后，每条纯净底稿与剥离的私密子句都会落盘保存在此。</div>`;
-    }
-    return `<div class="egm-data-list">${items.map(item => `
-      <article class="egm-ta-bd-card">
-        <div class="egm-ta-bd-head">
-          <span class="egm-ta-bd-title">
-            <span class="egm-ta-pill is-ok">${item.clean ? '✓ 原文纯净' : '✓ 精细去密'}</span>
-            <span>${escapeHtml(item.sourceLabel)}${item.floorLabel ? ` · ${escapeHtml(item.floorLabel)}` : ''}</span>
-          </span>
-          <span class="egm-ta-bd-meta">${[item.model ? `模型：${item.model}` : '', formatDataTimestamp(item.updatedAt)].filter(Boolean).map(escapeHtml).join(' · ')}</span>
-        </div>
-        <div class="egm-ta-bd-sec">
-          <div class="egm-ta-bd-label">纯净宏观底稿（未知角色可见）</div>
-          ${item.publicBackdrop
-              ? `<div class="egm-ta-bd-text">${escapeHtml(item.publicBackdrop)}</div>`
-              : '<div class="egm-ta-bd-empty">整段均为私密内容，对未知角色留空</div>'}
-        </div>
-        ${item.gatedDetails.length ? `<div class="egm-ta-bd-sec">
-          <div class="egm-ta-bd-label">受控私密子句（仅知情人出站 0ms 拼回 · ${item.gatedDetails.length} 条）</div>
-          <ul class="egm-ta-bd-gated">${item.gatedDetails.map(d => `
-            <li>
-              <span class="egm-ta-pill ${d.secret ? 'is-warn' : 'is-info'}">${d.secret ? '秘密' : '局部'}</span>
-              ${d.factIds.length ? d.factIds.map(fid => `<span class="egm-ta-pill">${escapeHtml(fid)}</span>`).join('') : '<span class="egm-ta-pill">仅旁白</span>'}
-              <span>${escapeHtml(d.text)}</span>
-            </li>`).join('')}</ul>
-        </div>` : ''}
-        <details class="egm-ta-bd-orig">
-          <summary>缓存校验指纹</summary>
-          <div class="egm-data-kv-line">sourceStamp: <code>${escapeHtml(item.sourceStamp || '-')}</code> · factsDigest: <code>${escapeHtml(item.factsDigest || '-')}</code></div>
-        </details>
-      </article>`).join('')}</div>`;
-}
-
 function renderDataLearningSection(snap, q) {
     const ln = snap.learning || {};
     const aliases = (ln.aliases || []).filter(a => dataMatchQuery(q, a.npcName, a.term, a.canonical));
@@ -8910,72 +8160,206 @@ function chronicleSourceLabel(source) {
     return map[source] || source || '合体单次';
 }
 
-function syncExpandedChronicleDetailsFromDom(panel) {
-    if (!panel || dataSection !== 'chronicles') return;
-    const nodes = panel.querySelectorAll('[data-chronicle-details]');
-    if (!nodes.length) return;
-    for (const el of nodes) {
-        const fl = Number(el.dataset.chronicleDetails);
-        if (!Number.isInteger(fl) || fl < 0) continue;
-        if (el.open) chronicleExpandedFloors.add(fl);
-        else if (chronicleEditingFloor !== fl) chronicleExpandedFloors.delete(fl);
-    }
+function chroniclePagerHtml(total, pageSize) {
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    if (pages <= 1) return '';
+    const page = Math.min(chroniclePageIdx, pages - 1);
+    return `<div class="egm-data-pager egm-chron-pager">
+      <button class="menu_button egm-btn-sm" type="button" data-action="chroniclePage" data-page-delta="-1" ${page <= 0 ? 'disabled' : ''}>上一页</button>
+      <span>第 ${page + 1} / ${pages} 页（共 ${total} 楼）</span>
+      <button class="menu_button egm-btn-sm" type="button" data-action="chroniclePage" data-page-delta="1" ${page >= pages - 1 ? 'disabled' : ''}>下一页</button>
+    </div>`;
 }
 
-function renderDataChroniclesSection(snap, q) {
-    const ch = snap.chronicles || {};
-    const allItems = Array.isArray(ch.items) ? ch.items : [];
-    const missingCount = Number(ch.missingAssistantFloors) || 0;
-
-    const actionBar = `<section class="egm-settings-card egm-chronicle-toolbar">
-      <div class="egm-chronicle-toolbar-stats">
-        <span class="egm-ta-pill is-info">已沉淀 ${ch.totalChronicles || 0} 楼</span>
-        <span class="egm-ta-pill">共 ${ch.totalChars || 0} 字</span>
-        ${missingCount > 0
-            ? `<span class="egm-ta-pill is-warn">待补 ${missingCount} 楼</span>`
-            : (ch.totalChronicles > 0 ? '<span class="egm-ta-pill is-ok">当前已全覆盖</span>' : '')}
-        ${ch.manualEditedCount > 0 ? `<span class="egm-ta-pill is-accent">人工编辑 ${ch.manualEditedCount}</span>` : ''}
+function renderChronicleEditSegmentHtml(seg = {}, idx = 0) {
+    const isPriv = seg.visibility === 'private';
+    const segId = typeof seg.id === 'string' && seg.id.trim() ? seg.id.trim() : `seg_${idx + 1}`;
+    return `<div class="egm-chronicle-edit-seg ${isPriv ? 'is-private' : 'is-public'}" data-chronicle-seg-idx="${idx}" data-chronicle-seg-vis="${isPriv ? 'private' : 'public'}" data-chronicle-seg-id="${escapeHtml(segId)}">
+      <div class="egm-chronicle-seg-head">
+        <span class="egm-ta-pill ${isPriv ? 'is-secret' : 'is-ok'}" data-chronicle-seg-badge>${isPriv ? `${egIcon('lock')}私密段` : '公开纪要'}</span>
+        <div class="egm-actions">
+          <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleSegVis">${isPriv ? '改为公开' : '改为私密'}</button>
+          <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="removeChronicleEditSeg" title="删除此分段" aria-label="删除此分段">${egIcon('trash')}</button>
+        </div>
       </div>
-      <div class="egm-actions egm-chronicle-toolbar-actions">
-        <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="backfillMissingChronicles" ${!snap.hasChat ? 'disabled' : ''}>${egIcon('play')}补齐缺失纪要${missingCount > 0 ? ` (${missingCount})` : ''}</button>
-        <button class="menu_button egm-btn-sm" type="button" data-action="exportChroniclesWorldbook" ${!(ch.totalChronicles > 0) ? 'disabled' : ''} title="仅导出公开纪要段（自动剔除私密段与秘密词条），绝不修改当前图谱">${egIcon('book')}导出纯净版到世界书</button>
+      <div class="egm-chron-edit-seg-meta">
+        <input class="text_pole egm-chronicle-inline-input" type="text" data-chronicle-edit="participants" value="${escapeHtml((seg.participants || []).join(', '))}" placeholder="知情角色（逗号分隔）" aria-label="私密段知情者" ${isPriv ? '' : 'hidden'}>
+        <input class="text_pole egm-chronicle-inline-input" type="text" data-chronicle-edit="factIds" value="${escapeHtml((seg.factIds || []).join(', '))}" placeholder="关联事实（如 f12, f13）" aria-label="关联事实编号">
       </div>
-    </section>`;
+      <textarea class="text_pole egm-chronicle-textarea" rows="6" data-chronicle-edit="text" aria-label="${isPriv ? '私密段正文' : '公开纪要正文'}" placeholder="填写本段纪要正文…">${escapeHtml(seg.text || '')}</textarea>
+    </div>`;
+}
 
-    const items = allItems.filter(item => dataMatchQuery(
-        q,
-        item.codeIndex,
-        `#${item.floor}`,
-        String(item.floor),
-        item.overview,
-        item.storyTime,
-        item.location,
-        (item.segments || []).map(s => s.text),
-        (item.segments || []).flatMap(s => s.participants || []),
-        (item.segments || []).flatMap(s => s.factIds || [])
-    ));
+function renderChroniclesTab() {
+    const panel = root();
+    if (!panel) return;
+    const summaryNode = panel.querySelector('[data-state="chroniclesSummary"]');
+    const filtersNode = panel.querySelector('[data-state="chroniclesFilters"]');
+    const listNode = panel.querySelector('[data-state="chroniclesList"]');
+    if (!listNode) return;
 
-    if (!items.length) {
-        const emptyText = allItems.length
-            ? '暂无匹配的每楼纪要（可搜 H编号、#楼号、概览、地点、人物或正文关键词）。'
-            : (missingCount > 0
-                ? `当前聊天共有 ${missingCount} 个助手楼层尚未生成每楼纪要，可点击上方「补齐缺失纪要」一键补齐（直接锚定已有图谱，不重复建图）。`
-                : '当前聊天尚未生成每楼原生纪要。开启设置中的「每楼原生纪要（4.0）」后，后续建图会自动沉淀每楼详尽纪要。');
-        return actionBar + `<div class="egm-empty">${escapeHtml(emptyText)}</div>`;
+    const snap = actions?.getPersistedData?.(dataDbInventory);
+    const state = actions?.getState?.() || {};
+    const ncInspector = state.inspector?.chronicles || {};
+    if (!snap) {
+        if (summaryNode) summaryNode.innerHTML = '';
+        if (filtersNode) filtersNode.innerHTML = '';
+        listNode.innerHTML = '<div class="egm-empty">当前环境暂未提供纪要读取接口。</div>';
+        return;
     }
 
-    const PAGE = 20;
-    const page = Math.min(dataPageIdx, Math.max(0, Math.ceil(items.length / PAGE) - 1));
-    const slice = items.slice(page * PAGE, (page + 1) * PAGE);
+    if (chronicleRenderedChatId && chronicleRenderedChatId !== (snap.chatId || '')) {
+        chronicleSearchQuery = '';
+        chronicleFilter = 'all';
+        chroniclePageIdx = 0;
+        chronicleExpandedFloors.clear();
+        chronicleEditingFloor = null;
+        const searchInput = panel.querySelector('[data-chronicles="search"]');
+        if (searchInput) searchInput.value = '';
+    }
+    chronicleRenderedChatId = snap.chatId || '';
+
+    const ch = snap.chronicles || {};
+    const allItems = Array.isArray(ch.items) ? ch.items : [];
+    const missingFloors = Array.isArray(ch.missingFloors) ? ch.missingFloors : [];
+    const missingCount = Number(ch.missingAssistantFloors) || missingFloors.length;
+    const privateItemsCount = allItems.filter(item => item.privateCount > 0).length;
+    const manualCount = Number(ch.manualEditedCount) || allItems.filter(item => item.manualEdited).length;
+    const totalChars = Number(ch.totalChars) || 0;
+    const enabled = state.settings?.nativeChronicle?.enabled !== false;
+
+    if (summaryNode) {
+        const pills = [];
+        if (!enabled) {
+            pills.push('<span class="egm-ta-pill">已关闭</span>');
+        }
+        pills.push(`<span class="egm-ta-pill is-info">已沉淀 ${allItems.length} 楼</span>`);
+        pills.push(`<span class="egm-ta-pill">共 ${totalChars.toLocaleString('zh-CN')} 字</span>`);
+        if (privateItemsCount > 0) pills.push(`<span class="egm-ta-pill is-secret">${egIcon('lock')}含私密 ${privateItemsCount} 楼</span>`);
+        if (manualCount > 0) pills.push(`<span class="egm-ta-pill is-accent">人工锁定 ${manualCount}</span>`);
+        if (missingCount > 0) {
+            pills.push(`<span class="egm-ta-pill is-warn">待补 ${missingCount} 楼</span>`);
+        } else if (allItems.length > 0) {
+            pills.push(`<span class="egm-ta-pill is-ok">${egIcon('ok')}全覆盖</span>`);
+        }
+        summaryNode.innerHTML = pills.join('');
+    }
+
+    const backfillBtn = panel.querySelector('[data-state="chroniclesBackfillBtn"]');
+    if (backfillBtn) {
+        backfillBtn.disabled = !snap.hasChat || Boolean(state.running) || Boolean(ncInspector.running);
+        backfillBtn.innerHTML = `${egIcon('play')}补齐缺失纪要${missingCount > 0 ? ` (${missingCount})` : ''}`;
+    }
+    const exportBtn = panel.querySelector('[data-state="chroniclesExportBtn"]');
+    if (exportBtn) {
+        exportBtn.disabled = !(allItems.length > 0);
+    }
+    const sortBtn = panel.querySelector('[data-state="chroniclesSortBtn"]');
+    if (sortBtn) {
+        sortBtn.textContent = chronicleSort === 'desc' ? '最新在前' : '时间正序';
+    }
+
+    if (filtersNode) {
+        const defs = [
+            ['all', '全部', allItems.length, ''],
+            ['private', `${egIcon('lock')}含私密`, privateItemsCount, 'data-memory-kind="secret"'],
+            ['manual', '人工编辑', manualCount, ''],
+            ['missing', '缺失楼层', missingCount, missingCount > 0 ? 'data-memory-kind="promise"' : '']
+        ];
+        filtersNode.innerHTML = defs.map(([id, label, count, extraAttr]) => `
+          <button type="button" class="egm-pill-btn${chronicleFilter === id ? ' is-active' : ''}" data-action="setChronicleFilter" data-chronicle-filter="${id}" ${extraAttr}>
+            ${label}<span class="egm-filter-count">${count}</span>
+          </button>`).join('');
+    }
+
+    const q = chronicleSearchQuery;
+    const PAGE = 15;
+    const dir = chronicleSort === 'desc' ? -1 : 1;
+
+    if (chronicleFilter === 'missing') {
+        const filteredMissing = missingFloors
+            .filter(m => dataMatchQuery(q, m.codeIndex, `#${m.floor}`, String(m.floor), m.preview))
+            .slice()
+            .sort((a, b) => dir * (a.floor - b.floor));
+        if (!filteredMissing.length) {
+            listNode.innerHTML = `<div class="egm-empty">${missingFloors.length
+                ? '没有匹配的缺失楼层。'
+                : (allItems.length > 0
+                    ? '当前所有助手楼层均已沉淀每楼原生纪要，无需补齐。'
+                    : '当前聊天尚无可生成纪要的助手楼层。')}</div>`;
+            return;
+        }
+        const page = Math.min(chroniclePageIdx, Math.max(0, Math.ceil(filteredMissing.length / PAGE) - 1));
+        chroniclePageIdx = page;
+        const slice = filteredMissing.slice(page * PAGE, (page + 1) * PAGE);
+        const cards = slice.map(m => `
+          <article class="egm-chron-card is-missing" data-chronicle-missing-floor="${m.floor}">
+            <div class="egm-chron-head">
+              <div class="egm-chron-head-main">
+                <span class="egm-ta-pill is-warn">#${m.floor}</span>
+                <span class="egm-ta-pill is-accent egm-chron-code">${escapeHtml(m.codeIndex)}</span>
+                <span class="egm-data-muted">原文约 ${m.charCount} 字 · 待生成纪要</span>
+              </div>
+              <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="regenerateFloorChronicle" data-floor="${m.floor}">${egIcon('play')}生成本楼纪要</button>
+            </div>
+            <div class="egm-chron-missing-preview">${escapeHtml(m.preview || '（本楼正文等待提取）')}</div>
+          </article>`).join('');
+        listNode.innerHTML = `<div class="egm-chron-list">${cards}</div>` + chroniclePagerHtml(filteredMissing.length, PAGE);
+        return;
+    }
+
+    const filtered = allItems.filter(item => {
+        if (chronicleFilter === 'private' && !(item.privateCount > 0)) return false;
+        if (chronicleFilter === 'manual' && !item.manualEdited) return false;
+        return dataMatchQuery(
+            q,
+            item.codeIndex,
+            `#${item.floor}`,
+            String(item.floor),
+            item.overview,
+            item.storyTime,
+            item.location,
+            (item.segments || []).map(s => s.text),
+            (item.segments || []).flatMap(s => s.participants || []),
+            (item.segments || []).flatMap(s => s.factIds || [])
+        );
+    }).slice().sort((a, b) => dir * (a.floor - b.floor));
+
+    if (!filtered.length) {
+        if (allItems.length === 0 && missingCount > 0) {
+            listNode.innerHTML = `<div class="egm-empty-hero egm-chron-empty-hero">
+              <div class="egm-empty-icon" aria-hidden="true">${egIcon('book')}</div>
+              <p class="egm-empty-title">当前有 ${missingCount} 个助手楼层尚未沉淀每楼纪要</p>
+              <p class="egm-empty-desc">可直接一键补齐已有楼层的每楼原生纪要（自动复用已有图谱与知情边，不重复建图，也不隐藏原聊天楼层）。</p>
+              <div class="egm-actions">
+                <button class="menu_button egm-btn-primary" type="button" data-action="backfillMissingChronicles">${egIcon('play')}补齐缺失纪要 (${missingCount})</button>
+                <button class="menu_button" type="button" data-action="setChronicleFilter" data-chronicle-filter="missing">查看缺失楼层</button>
+              </div>
+            </div>`;
+            return;
+        }
+        const emptyMsg = allItems.length
+            ? '没有匹配的每楼纪要（可搜 H编号、#楼号、概览、人物、地点或正文关键词）。'
+            : (!enabled
+                ? '每楼原生纪要当前处于关闭状态，可前往设置开启。'
+                : '当前聊天尚未沉淀每楼原生纪要；新对话生成后会自动逐楼沉淀详尽纪要。');
+        listNode.innerHTML = `<div class="egm-empty">${escapeHtml(emptyMsg)}${!enabled ? `<div class="egm-actions" style="justify-content:center;margin-top:8px;"><button class="menu_button egm-btn-sm" type="button" data-action="gotoChronicleSettings">${egIcon('adjust')}前往开启</button></div>` : ''}</div>`;
+        return;
+    }
+
+    const page = Math.min(chroniclePageIdx, Math.max(0, Math.ceil(filtered.length / PAGE) - 1));
+    chroniclePageIdx = page;
+    const slice = filtered.slice(page * PAGE, (page + 1) * PAGE);
 
     const cardsHtml = slice.map(item => {
         const isEditing = chronicleEditingFloor === item.floor;
-        const isOpen = isEditing || chronicleExpandedFloors.has(item.floor);
+        const isLong = item.totalChars > 560;
+        const isExpanded = isEditing || !isLong || chronicleExpandedFloors.has(item.floor);
         const segs = Array.isArray(item.segments) && item.segments.length
             ? item.segments
             : [{ id: 'seg_1', visibility: 'public', participants: [], factIds: [], text: '' }];
 
-        const bodyContent = isEditing
+        const bodyHtml = isEditing
             ? `<div class="egm-chronicle-editor" data-chronicle-editor="${item.floor}">
                 <label class="egm-field">
                   <span>一句话概览（≤30字，勿剧透私密段）</span>
@@ -8992,75 +8376,68 @@ function renderDataChroniclesSection(snap, q) {
                   </label>
                 </div>
                 <div class="egm-chronicle-edit-segs">
-                  ${segs.map((seg, idx) => {
-                      const isPriv = seg.visibility === 'private';
-                      return `<div class="egm-chronicle-edit-seg ${isPriv ? 'is-private' : 'is-public'}" data-chronicle-seg-idx="${idx}" data-chronicle-seg-vis="${isPriv ? 'private' : 'public'}" data-chronicle-seg-id="${escapeHtml(seg.id || `seg_${idx + 1}`)}">
-                        <div class="egm-chronicle-seg-head">
-                          <span class="egm-ta-pill ${isPriv ? 'is-warn' : 'is-ok'}">${isPriv ? `${egIcon('lock')}私密段` : '公开纪要'}</span>
-                          ${isPriv ? `<input class="text_pole egm-chronicle-inline-input" type="text" data-chronicle-edit="participants" value="${escapeHtml((seg.participants || []).join(', '))}" placeholder="知情角色（逗号分隔）" aria-label="私密段知情者">` : ''}
-                          <input class="text_pole egm-chronicle-inline-input" type="text" data-chronicle-edit="factIds" value="${escapeHtml((seg.factIds || []).join(', '))}" placeholder="关联事实（如 f12, f13）" aria-label="关联事实编号">
-                        </div>
-                        <textarea class="text_pole egm-chronicle-textarea" rows="6" data-chronicle-edit="text" aria-label="${isPriv ? '私密段正文' : '公开纪要正文'}">${escapeHtml(seg.text || '')}</textarea>
-                      </div>`;
-                  }).join('')}
+                  ${segs.map((seg, idx) => renderChronicleEditSegmentHtml(seg, idx)).join('')}
                 </div>
-                <div class="egm-actions egm-chronicle-edit-actions">
-                  <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveFloorChronicle" data-floor="${item.floor}">${egIcon('ok')}保存</button>
-                  <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleEdit" data-floor="${item.floor}">取消</button>
+                <div class="egm-chron-edit-bar">
+                  <div class="egm-actions">
+                    <button class="menu_button egm-btn-sm" type="button" data-action="addChronicleEditSeg" data-seg-vis="public">${egIcon('plus')}公开段</button>
+                    <button class="menu_button egm-btn-sm" type="button" data-action="addChronicleEditSeg" data-seg-vis="private">${egIcon('lock')}私密段</button>
+                  </div>
+                  <div class="egm-actions egm-chronicle-edit-actions">
+                    <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleEdit" data-floor="${item.floor}">取消</button>
+                    <button class="menu_button egm-btn-sm egm-btn-primary" type="button" data-action="saveFloorChronicle" data-floor="${item.floor}">${egIcon('ok')}保存</button>
+                  </div>
                 </div>
               </div>`
-            : `<div class="egm-chronicle-segments">
+            : `<div class="egm-chron-segments${!isExpanded ? ' is-clamped' : ''}">
                 ${segs.map(seg => {
                     const isPriv = seg.visibility === 'private';
-                    const headerMeta = [];
-                    if (isPriv) {
-                        headerMeta.push(seg.participants?.length
-                            ? `知情: ${seg.participants.join(', ')}`
-                            : '知情: 未标注');
-                    }
-                    if (seg.factIds?.length) {
-                        headerMeta.push(`关联 ${seg.factIds.join(', ')}`);
-                    }
-                    return `<div class="egm-chronicle-seg ${isPriv ? 'is-private' : 'is-public'}">
-                      <div class="egm-chronicle-seg-head">
-                        <span class="egm-ta-pill ${isPriv ? 'is-warn' : 'is-ok'}">${isPriv ? `${egIcon('lock')}私密段` : '公开纪要'}</span>
-                        ${headerMeta.length ? `<span class="egm-chronicle-seg-meta">${escapeHtml(headerMeta.join(' · '))}</span>` : ''}
+                    const knowers = Array.isArray(seg.participants) ? seg.participants : [];
+                    const fids = Array.isArray(seg.factIds) ? seg.factIds : [];
+                    return `<div class="egm-chron-seg ${isPriv ? 'is-private' : 'is-public'}">
+                      <div class="egm-chron-seg-head">
+                        <span class="egm-ta-pill ${isPriv ? 'is-secret' : 'is-ok'}">${isPriv ? `${egIcon('lock')}私密段` : '公开纪要'}</span>
+                        ${isPriv
+                            ? (knowers.length
+                                ? `<span class="egm-chron-seg-knowers">知情：${knowers.map(p => `<span class="egm-ta-pill is-secret">${escapeHtml(p)}</span>`).join('')}</span>`
+                                : '<span class="egm-ta-pill is-warn">知情未标注</span>')
+                            : ''}
+                        ${fids.length ? `<span class="egm-chron-seg-facts">${fids.map(fid => `<span class="egm-ta-pill">${escapeHtml(fid)}</span>`).join('')}</span>` : ''}
                       </div>
-                      <div class="egm-chronicle-seg-text">${escapeHtml(seg.text || '')}</div>
+                      <div class="egm-chron-seg-text">${escapeHtml(seg.text || '')}</div>
                     </div>`;
                 }).join('')}
               </div>
-              <div class="egm-chronicle-foot">
+              <div class="egm-chron-foot">
                 <span class="egm-data-muted">来源：${escapeHtml(chronicleSourceLabel(item.source))} · ${escapeHtml(formatDataTimestamp(item.updatedAt))}</span>
                 <div class="egm-actions egm-chronicle-card-actions">
+                  ${isLong ? `<button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleExpand" data-floor="${item.floor}">${isExpanded ? '收起全文' : `展开全文 (${item.totalChars}字)`}</button>` : ''}
                   <button class="menu_button egm-btn-sm" type="button" data-action="toggleChronicleEdit" data-floor="${item.floor}">${egIcon('edit')}编辑</button>
                   <button class="menu_button egm-btn-sm" type="button" data-action="regenerateFloorChronicle" data-floor="${item.floor}">${egIcon('history')}重跑</button>
                   <button class="menu_button egm-btn-sm egm-btn-danger" type="button" data-action="deleteFloorChronicle" data-floor="${item.floor}">${egIcon('trash')}删除</button>
                 </div>
               </div>`;
 
-        return `<article class="egm-chronicle-card${isEditing ? ' is-editing' : ''}" data-chronicle-floor="${item.floor}">
-          <details class="egm-chronicle-details" data-chronicle-details="${item.floor}" ${isOpen ? 'open' : ''}>
-            <summary class="egm-chronicle-head">
-              <div class="egm-chronicle-head-main">
-                <span class="egm-ta-pill is-info">#${item.floor}</span>
-                <span class="egm-ta-pill is-accent egm-chronicle-code">${escapeHtml(item.codeIndex)}</span>
-                <strong class="egm-chronicle-overview">${escapeHtml(item.overview || '（无概览）')}</strong>
-              </div>
-              <div class="egm-chronicle-head-meta">
-                ${item.storyTime ? `<span class="egm-data-muted">${escapeHtml(item.storyTime)}</span>` : ''}
-                ${item.location ? `<span class="egm-data-muted">${escapeHtml(item.location)}</span>` : ''}
-                <span class="egm-ta-pill">${item.totalChars}字</span>
-                ${item.manualEdited ? '<span class="egm-ta-pill is-ok">已人工编辑</span>' : ''}
-                ${item.privateCount > 0 ? `<span class="egm-ta-pill is-warn">含私密段</span>` : ''}
-              </div>
-            </summary>
-            <div class="egm-chronicle-body">${bodyContent}</div>
-          </details>
+        return `<article class="egm-chron-card${isEditing ? ' is-editing' : ''}${item.privateCount > 0 ? ' has-private' : ''}" data-chronicle-floor="${item.floor}">
+          <header class="egm-chron-head">
+            <div class="egm-chron-head-main">
+              <span class="egm-ta-pill is-info">#${item.floor}</span>
+              <span class="egm-ta-pill is-accent egm-chron-code">${escapeHtml(item.codeIndex)}</span>
+              <h4 class="egm-chron-overview">${escapeHtml(item.overview || '（无概览）')}</h4>
+            </div>
+            <div class="egm-chron-head-meta">
+              ${item.storyTime ? `<span class="egm-chron-meta-item">${egIcon('clock')}${escapeHtml(item.storyTime)}</span>` : ''}
+              ${item.location ? `<span class="egm-chron-meta-item">${egIcon('map')}${escapeHtml(item.location)}</span>` : ''}
+              <span class="egm-ta-pill">${item.totalChars} 字</span>
+              ${item.manualEdited ? '<span class="egm-ta-pill is-accent">人工锁定</span>' : ''}
+              ${item.privateCount > 0 ? '<span class="egm-ta-pill is-secret">含私密</span>' : ''}
+            </div>
+          </header>
+          <div class="egm-chron-card-body">${bodyHtml}</div>
         </article>`;
     }).join('');
 
-    return actionBar + `<div class="egm-data-list egm-chronicle-list">${cardsHtml}</div>` + dataPagerHtml(items.length, PAGE);
+    listNode.innerHTML = `<div class="egm-chron-list">${cardsHtml}</div>` + chroniclePagerHtml(filtered.length, PAGE);
 }
 
 async function renderDataTab({ loadInventory = false } = {}) {
@@ -9084,12 +8461,11 @@ async function renderDataTab({ loadInventory = false } = {}) {
         dataSearchQuery = '';
         dataFactFilter = 'all';
         dataPageIdx = 0;
-        chronicleExpandedFloors.clear();
-        chronicleEditingFloor = null;
         const searchInput = panel.querySelector('[data-data="search"]');
         if (searchInput) searchInput.value = '';
-    } else {
-        syncExpandedChronicleDetailsFromDom(panel);
+    }
+    if (dataSection === 'backdrops' || dataSection === 'chronicles') {
+        dataSection = 'all';
     }
     dataRenderedChatId = snap.chatId || '';
 
@@ -9101,8 +8477,6 @@ async function renderDataTab({ loadInventory = false } = {}) {
         ['facts', '事实与事件', snap.factsAndEvents?.activeFacts || 0],
         ['epistemic', '知情与认知', snap.epistemic?.activeEdgeCount || 0],
         ['commitments', '约定与伏笔', snap.commitments?.total || 0],
-        ['chronicles', '每楼纪要', snap.chronicles?.totalChronicles || 0],
-        ['backdrops', '宏观底稿', snap.backdrops?.total || 0],
         ['learning', '自学习', (snap.learning?.aliasCount || 0) + (snap.learning?.feedbackCount || 0)],
         ['floors', '楼层与分支', snap.floors?.coveredCount || 0]
     ];
@@ -9118,8 +8492,6 @@ async function renderDataTab({ loadInventory = false } = {}) {
     else if (dataSection === 'facts') bodyHtml = renderDataFactsSection(snap, q);
     else if (dataSection === 'epistemic') bodyHtml = renderDataEpistemicSection(snap, q);
     else if (dataSection === 'commitments') bodyHtml = renderDataCommitmentsSection(snap, q);
-    else if (dataSection === 'chronicles') bodyHtml = renderDataChroniclesSection(snap, q);
-    else if (dataSection === 'backdrops') bodyHtml = renderDataBackdropsSection(snap, q);
     else if (dataSection === 'learning') bodyHtml = renderDataLearningSection(snap, q);
     else if (dataSection === 'floors') bodyHtml = renderDataFloorsSection(snap, q);
     bodyNode.innerHTML = bodyHtml;
@@ -9132,7 +8504,7 @@ async function renderDataTab({ loadInventory = false } = {}) {
         } finally {
             dataDbLoading = false;
         }
-        if (root() === panel && activeTab === 'data') {
+        if (root() === panel && activeTab === 'settings' && panel.querySelector('[data-fold="dataExplorer"]')?.open) {
             renderDataTab({ loadInventory: false });
         }
     }
@@ -10667,7 +10039,6 @@ function syncPanelConfigFields(panel, state, ta, s) {
     const activeSpeakerField = panel.querySelector('[data-config="activeSpeaker"]');
     if (activeSpeakerField) activeSpeakerField.hidden = speakerMode !== 'manual';
     syncField('isolationMode', s.isolationMode || 'strict');
-    syncField('recentWindowSize', Number(s.recentWindowSize) || 16);
     const limitRange = panel.querySelector('[data-state="topKRange"]');
     if (!limitRange || document.activeElement !== limitRange) {
         syncField('topK', Number(s.topK) || 8);
@@ -10676,17 +10047,17 @@ function syncPanelConfigFields(panel, state, ta, s) {
             limitRange.setAttribute('aria-valuetext', limitRange.value + ' 条');
         }
     }
-    syncField('vectorWaitMode',s.vectorWaitMode || 'auto');
+    syncField('vectorWaitMode', s.vectorWaitMode || 'auto');
     syncField('vectorTimeoutMs', msToSecondsInput(s.vectorTimeoutMs, 3000));
-    const waitInput=panel.querySelector('[data-config-field="vectorTimeoutMs"]');
-    if (waitInput) waitInput.disabled=s.vectorWaitMode==='fast';
-    const policyNote=panel.querySelector('[data-state="vectorPolicy"]');
-    if (policyNote) policyNote.textContent=vectorPolicyNote(s,state);
-    const regexNote=panel.querySelector('[data-state="regexHealth"]');
-    if (regexNote) regexNote.textContent=regexHealthText(state.displayRegex);
-    const repairButton=panel.querySelector('[data-action="repairRegex"]');
-    if (repairButton) repairButton.hidden=!(['missing','disabled','old'].includes(state.displayRegex?.state) ||
-        (state.displayRegex?.active && state.displayRegex?.state==='ok'));
+    const waitInput = panel.querySelector('[data-config-field="vectorTimeoutMs"]');
+    if (waitInput) waitInput.disabled = s.vectorWaitMode === 'fast';
+    const policyNote = panel.querySelector('[data-state="vectorPolicy"]');
+    if (policyNote) policyNote.textContent = vectorPolicyNote(s, state);
+    const regexNote = panel.querySelector('[data-state="regexHealth"]');
+    if (regexNote) regexNote.textContent = regexHealthText(state.displayRegex);
+    const repairButton = panel.querySelector('[data-action="repairRegex"]');
+    if (repairButton) repairButton.hidden = !(['missing', 'disabled', 'old'].includes(state.displayRegex?.state) ||
+        (state.displayRegex?.active && state.displayRegex?.state === 'ok'));
     syncField('maxPromptChars', Number(s.maxPromptChars) || 3200);
     const rawSyncBatch = Number(s.backfillBatchTokens);
     const syncBatchVal = Number.isFinite(rawSyncBatch) && rawSyncBatch > 0
@@ -10700,32 +10071,7 @@ function syncPanelConfigFields(panel, state, ta, s) {
     }
     syncField('maskAbsentHistory', s.maskAbsentHistory !== false, true);
     syncField('mergeAbsentPlaceholders', s.mergeAbsentPlaceholders !== false, true);
-    syncField('hideUnresolvedLedger', Boolean(s.hideUnresolvedLedger), true);
-    const linkedFollowups = s.enabled !== false && ta?.patched === true;
-    const legacyOption = panel.querySelector('[data-state="legacyLedgerOption"]');
-    if (legacyOption) legacyOption.hidden = linkedFollowups;
-    const owner = panel.querySelector('[data-state="followupOwner"]');
-    if (owner) {
-        owner.hidden = !linkedFollowups;
-        const notes = [];
-        if (!ta?.modules?.haroFollowups) notes.push('已隐藏旧未决提醒。请将 P31 之前的预设更新至 P33，停止旧未决事项整理。');
-        else {
-            notes.push('约定与伏笔由哈啰统一管理。');
-            notes.push(ta.modules.followupReview ? '三红大总结会同时查漏。' : '升级至 P33 可启用大总结查漏。');
-            if (s.autoCommitments === false) notes.push('自动跟进约定已关闭，约定不会自动记录和提醒。');
-            const check = ta.followupImport;
-            if (check) notes.push(`旧事项 ${check.total} 条，补入 ${check.applied} 条，已有或已结清 ${check.duplicates} 条，未确认 ${check.total - check.applied - check.duplicates} 条。原书保留。`);
-        }
-        owner.textContent = notes.join(' ');
-    }
-    syncField('transamWindowOwner', s.transamWindowOwner || 'auto');
     syncField('analysisAccess', s.analysisAccess || 'public');
-    syncField('transamArchivePolicy', s.transamArchivePolicy || 'compatible');
-    syncField('coexistApiRefine', s.coexistApiRefine !== false, true);
-    const coexistRefineRow = panel.querySelector('[data-state="coexistRefineOption"]');
-    if (coexistRefineRow) coexistRefineRow.hidden = s.transamArchivePolicy !== 'coexist';
-    const taPills = panel.querySelector('[data-state="transamPills"]');
-    if (taPills) taPills.innerHTML = renderTransamPillsHtml(ta, s);
     const taTierBadge = panel.querySelector('[data-state="transamTierBadge"]');
     if (taTierBadge) {
         taTierBadge.hidden = !ta?.activeTier;
@@ -10737,8 +10083,6 @@ function syncPanelConfigFields(panel, state, ta, s) {
             }
         }
     }
-    renderTransamProgress(panel, 'transamProgress', ta?.report);
-    syncHistoryControls(panel, ta, s);
     syncBackfillPreview(panel, state);
     panel.querySelectorAll('[data-state="importTransamSubApi"]').forEach(button => {
         const sec = button.closest('[data-api]');
@@ -10767,76 +10111,9 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('autoJudgeRecall', Boolean(s.autoJudgeRecall), true);
     syncField('autoJudgeMode', s.autoJudgeMode === 'smart' ? 'smart' : 'always');
     syncField('autoApplyJudgeFeedback', s.autoApplyJudgeFeedback !== false, true);
-    const taConflictAlert = panel.querySelector('[data-state="transamConflictAlert"]');
-    const blockingCount = Array.isArray(ta?.blockingHiddenFloors) ? ta.blockingHiddenFloors.length : 0;
-    if (taConflictAlert) {
-        taConflictAlert.hidden = !(ta?.detected && blockingCount > 0);
-        if (ta?.detected && blockingCount > 0) {
-            taConflictAlert.textContent = ta.patched
-                ? `ℹ️ 有 ${blockingCount} 个历史哈罗小幽灵楼层：当前已使用补丁版三红预设，大总结会自动纳入并接管隐藏归属，也可点下方按钮手动提前释放。`
-                : `⚠️ 有 ${blockingCount} 个由哈罗隐藏的小幽灵楼层，可能被原版三红大总结跳过，建议点击下方「一键释放阻塞楼层」。`;
-        }
-    }
-    const ovReleaseBtn = panel.querySelector('[data-tabpanel="overview"] [data-action="releaseBlockingFloors"]');
-    if (ovReleaseBtn) ovReleaseBtn.hidden = !(ta?.detected && blockingCount > 0);
-    panel.querySelectorAll('[data-action="releaseBlockingFloors"]').forEach(btn => {
-        btn.disabled = !state.hasChat || Boolean(state.running);
-    });
-    panel.querySelectorAll('[data-state="transamReport"]').forEach(el => {
-        el.hidden = !ta?.report;
-        el.textContent = ta?.report ? JSON.stringify(ta.report, null, 2) : '';
-    });
-    panel.querySelectorAll('[data-state="transamRawWrap"]').forEach(el => {
-        el.hidden = !ta?.report;
-    });
-    const rep = ta?.report;
-    const isCoexist = s.transamArchivePolicy === 'coexist';
-    const allCovered = transamFullyCovered(rep);
-    const coexistReady = Boolean(isCoexist && rep && Number(rep.units) > 0 && transamCoexistReady(rep));
-    const coexistPendingBackdrops = isCoexist && s.coexistApiRefine !== false && hasUsableCoexistAnalysisApi(s)
-        ? (Number(rep?.coexistBackdrops?.pending) || 0)
-        : 0;
-    const coexistBackdropOnly = Boolean(coexistReady && coexistPendingBackdrops > 0);
-    const syncDisabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy) || Boolean(ta?.coexistRunning) || (coexistBackdropOnly ? analysisApiDirty() : graphApiDirty());
-    const repGaps = Array.isArray(rep?.gapFloors) ? rep.gapFloors : [];
-    const repFilteredSet = new Set(Array.isArray(rep?.filteredFloors) ? rep.filteredFloors : []);
-    const repActionableGaps = repGaps.filter(fl => !repFilteredSet.has(fl));
-    const repUnbuiltActionable = transamUnbuiltActionable(rep);
-    const syncLabel = ta?.coexistRunning
-        ? '精细宏观底稿生成中…'
-        : (coexistReady
-            ? (coexistPendingBackdrops > 0
-                ? `生成 ${coexistPendingBackdrops} 条精细宏观底稿`
-                : '✓ 协同共存就绪（保留大总结）')
-            : (isCoexist && repUnbuiltActionable.length > 0
-                ? `补齐 ${repUnbuiltActionable.length} 个未建图楼层`
-                : (allCovered
-                    ? (rep.noFactsUnits ? '✓ 已核验，无需同步' : '✓ 实时图谱已全覆盖（无需同步）')
-                    : (repActionableGaps.length > 0
-                        ? `补齐 ${repActionableGaps.length} 个缺口楼层`
-                        : (repFilteredSet.size > 0 && !rep?.stale && !rep?.partial
-                            ? `规则跳过 ${repFilteredSet.size} 楼（核对筛选）`
-                            : '补齐缺口 / 同步三红')))));
-    panel.querySelectorAll('[data-action="syncTransam"]').forEach(btn => {
-        btn.disabled = syncDisabled;
-        if (!btn.closest('.egm-bridge-banner')) {
-            btn.textContent = syncLabel;
-        }
-    });
-    const showAcceptGaps = isCoexist
-        ? Boolean(rep && !coexistReady && repUnbuiltActionable.length > 0)
-        : Boolean(rep && !allCovered && (repActionableGaps.length > 0 || rep.partial > 0 || rep.pending > 0));
-    panel.querySelectorAll('[data-action="acceptTransamGaps"]').forEach(btn => {
-        btn.hidden = !showAcceptGaps;
-        btn.disabled = !state.hasChat || !ta?.book || Boolean(state.running) || Boolean(ta?.busy);
-    });
-    panel.querySelectorAll('[data-action="inspectTransam"]').forEach(btn => {
-        btn.disabled = !state.hasChat || Boolean(state.running);
-    });
     panel.querySelectorAll('[data-action="auditMemory"]').forEach(btn => {
         btn.disabled = !state.hasChat;
     });
-    syncField('autoHideCoveredFloors', s.autoHideCoveredFloors !== false, true);
     syncField('showHaroFab', s.showHaroFab !== false, true);
     syncField('autoHideFabWithTransam', s.autoHideFabWithTransam !== false, true);
     syncField('skipRefusedSources', Boolean(s.skipRefusedSources), true);
@@ -10862,10 +10139,10 @@ function syncPanelConfigFields(panel, state, ta, s) {
 function syncPanelApiCards(panel, state) {
     for (const kind of apiKinds) {
         const status = panel.querySelector(`[data-api="${kind}"] [data-state="keyStatus"]`);
-        if(status) status.textContent = state.keyStatus?.[kind] || '';
+        if (status) status.textContent = state.keyStatus?.[kind] || '';
         const legacy = panel.querySelector(`[data-api="${kind}"] [data-state="legacyVault"]`);
-        if (legacy) legacy.hidden = !state[kind+'Api']?.vault;
-        const apiCfg = state[kind+'Api'];
+        if (legacy) legacy.hidden = !state[kind + 'Api']?.vault;
+        const apiCfg = state[kind + 'Api'];
         const section = panel.querySelector(`[data-api="${kind}"]`);
         const defaultMode = kind === 'vector' ? 'disabled' : (kind === 'analysis' ? 'inherit' : (kind === 'rerank' ? 'rerank-api' : 'tavern'));
         const mode = apiCfg?.mode || defaultMode;
@@ -10911,7 +10188,7 @@ function syncPanelApiCards(panel, state) {
             const profileEl = section.querySelector('[data-field="profileId"]');
             const profileVal = String(apiCfg?.profileId || '');
             if (profileEl && document.activeElement !== profileEl && profileEl.value !== profileVal) profileEl.value = profileVal;
-            for (const key of ['customSystemPrefix','maxOutputTokens','thinkingLevel','twinTailMode']) {
+            for (const key of ['customSystemPrefix', 'maxOutputTokens', 'thinkingLevel', 'twinTailMode']) {
                 const input = section.querySelector(`[data-field="${key}"]`);
                 const value = String(apiCfg?.[key] ?? (key === 'thinkingLevel' ? 'default' : key === 'twinTailMode' ? 'auto' : ''));
                 if (input && document.activeElement !== input && input.value !== value) input.value = value;
@@ -10930,14 +10207,18 @@ function syncPanelApiCards(panel, state) {
 
 function syncPanelBackfillControls(panel, state, inspector, coveredFloorCount, pluginHiddenCount) {
     const unhideBtn = panel.querySelector('[data-action="unhidePluginFloors"]');
-    if (unhideBtn) unhideBtn.disabled = !state.hasChat || pluginHiddenCount === 0;
+    if (unhideBtn) {
+        const showUnhide = Boolean(state.hasChat && pluginHiddenCount > 0);
+        unhideBtn.hidden = !showUnhide;
+        unhideBtn.disabled = !showUnhide;
+        unhideBtn.textContent = pluginHiddenCount > 0 ? `恢复旧隐藏楼层 (${pluginHiddenCount})` : '恢复旧隐藏楼层';
+    }
 
     const progressNode = panel.querySelector('[data-state="progress"]');
     if (progressNode) progressNode.textContent = state.progress || (state.running ? '正在提取…' : '可开始提取');
     const track = panel.querySelector('[data-state="progressTrack"]');
     if (track) {
         track.classList.toggle('is-running', Boolean(state.running));
-        // These are history trimming markers. Only a gap preview can count missing floors.
         const total = Number(inspector.roleFloor) + 1;
         const share = total > 0 ? Math.min(100, coveredFloorCount * 100 / total) : 0;
         track.style?.setProperty?.('--egm-coverage', share + '%');
@@ -10999,12 +10280,13 @@ export function refreshMemoryPanel(slice = 'all') {
 
 function refreshPanel(panel, state, slice = 'all') {
     const inspector = state.inspector || {};
-    renderSnapshotReview(panel,state);
-    const upgradeCopyBtn=panel.querySelector('[data-action="exportUpgradeCopy"]');
-    if (upgradeCopyBtn) upgradeCopyBtn.hidden=!inspector.upgradeCopy;
+    renderSnapshotReview(panel, state);
+    const upgradeCopyBtn = panel.querySelector('[data-action="exportUpgradeCopy"]');
+    if (upgradeCopyBtn) upgradeCopyBtn.hidden = !inspector.upgradeCopy;
 
     const factCount = Number(inspector.factCount ?? state.factCount) || 0;
     const npcCount = Array.isArray(inspector.npcs) ? inspector.npcs.length : 0;
+    const chronicleCount = Number(inspector.chronicles?.total) || 0;
     const coveredFloorCount = Number(inspector.coveredFloorCount) || 0;
     const pluginHiddenCount = Number(inspector.pluginHiddenCount) || 0;
     const chatLabel = inspector.chatId || state.chatName || (state.hasChat ? '当前聊天' : '未打开聊天');
@@ -11053,7 +10335,7 @@ function refreshPanel(panel, state, slice = 'all') {
     if (activeThemePill) activeThemePill.textContent = themeLabelById(uiTheme);
     panel.querySelectorAll('[data-action="setUiTheme"]').forEach(btn => {
         btn.classList.toggle('is-active', btn.dataset.uiTheme === uiTheme);
-        btn.setAttribute('aria-pressed',String(btn.dataset.uiTheme === uiTheme));
+        btn.setAttribute('aria-pressed', String(btn.dataset.uiTheme === uiTheme));
     });
     const headerTaBadge = panel.querySelector('[data-state="headerTaBadge"]');
     if (headerTaBadge) {
@@ -11080,7 +10362,11 @@ function refreshPanel(panel, state, slice = 'all') {
         logsRenderedChatId = '';
         logPage = 0;
     }
-    const changedDataChat = Boolean(changedChat || (dataRenderedChatId && dataRenderedChatId !== (inspector.chatId || '')));
+    const changedDataChat = Boolean(
+        changedChat ||
+        (dataRenderedChatId && dataRenderedChatId !== (inspector.chatId || '')) ||
+        (chronicleRenderedChatId && chronicleRenderedChatId !== (inspector.chatId || ''))
+    );
     if (changedDataChat) {
         dataDbInventory = null;
         dataSection = 'all';
@@ -11088,10 +10374,16 @@ function refreshPanel(panel, state, slice = 'all') {
         dataFactFilter = 'all';
         dataPageIdx = 0;
         dataRenderedChatId = '';
+        chronicleSearchQuery = '';
+        chronicleFilter = 'all';
+        chroniclePageIdx = 0;
+        chronicleRenderedChatId = '';
         chronicleExpandedFloors.clear();
         chronicleEditingFloor = null;
         const dataSearch = panel.querySelector('[data-data="search"]');
         if (dataSearch) dataSearch.value = '';
+        const chronSearch = panel.querySelector('[data-chronicles="search"]');
+        if (chronSearch) chronSearch.value = '';
         const dataCarriers = panel.querySelector('[data-state="dataCarriers"]');
         const dataBody = panel.querySelector('[data-state="dataBody"]');
         if (dataCarriers) dataCarriers.innerHTML = '';
@@ -11101,11 +10393,18 @@ function refreshPanel(panel, state, slice = 'all') {
     const logs = activeTab === 'logs' ? actions.getLogs?.() : null;
     const logSummarySnap = logs?.summary || actions.getLogSummary?.() || actions.getLogs?.()?.summary || {};
     const ovDot = panel.querySelector('[data-tab-dot="overview"]');
-    const isCoexist = state.settings?.transamArchivePolicy === 'coexist';
-    const repHasUrgentGap = isCoexist
-        ? Boolean((ta?.report?.stale > 0) || transamUnbuiltActionable(ta?.report).length > 0)
-        : Boolean((ta?.report?.stale > 0) || (ta?.report?.pending > 0) || (ta?.report?.partial > 0) || ta?.report?.gapFloors?.length);
-    if (ovDot) ovDot.hidden = !(ta?.pendingSync || (ta?.detected && !ta?.patched && ta?.blockingHiddenFloors?.length) || repHasUrgentGap || (ta?.report?.graphAudit?.totals?.issues > 0));
+    if (ovDot) {
+        ovDot.hidden = !(
+            (inspector.silentFailures?.length || 0) > 0 ||
+            inspector.backendSyncStatus === 'too_large' ||
+            inspector.backendSyncStatus === 'error'
+        );
+    }
+    const chronDot = panel.querySelector('[data-tab-dot="chronicles"]');
+    if (chronDot) {
+        const ncInfo = inspector.chronicles || {};
+        chronDot.hidden = !(ncInfo.enabled !== false && (Number(ncInfo.missingCount) || 0) > 0);
+    }
     const logsDot = panel.querySelector('[data-tab-dot="logs"]');
     if (logsDot) logsDot.hidden = !((logSummarySnap.unratedRecallCount || 0) > 0 || (inspector.workflow?.liveActivities?.length || 0) > 0);
     const memDot = panel.querySelector('[data-tab-dot="memories"]');
@@ -11128,9 +10427,11 @@ function refreshPanel(panel, state, slice = 'all') {
     if (floorNode) floorNode.textContent = currentFloorLabel(state);
     const countsNode = panel.querySelector('[data-state="counts"]');
     const timelineSuffix = inspector.timeAnchor?.currentLabel ? ` · 时间轴：${inspector.timeAnchor.currentLabel}` : '';
-    if (countsNode) countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · 历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼${timelineSuffix}`;
+    if (countsNode) {
+        countsNode.textContent = `${npcCount} 位角色 · ${factCount} 条记忆 · ${chronicleCount} 楼纪要${pluginHiddenCount > 0 ? ` · 旧小幽灵 ${pluginHiddenCount} 楼` : ''}${timelineSuffix}`;
+    }
     const coverageNode = panel.querySelector('[data-state="coverageCounts"]');
-    if (coverageNode) coverageNode.textContent = `历史裁剪标记 ${coveredFloorCount} 楼 · 小幽灵隐藏 ${pluginHiddenCount} 楼`;
+    if (coverageNode) coverageNode.textContent = `历史裁剪标记 ${coveredFloorCount} 楼 · 旧小幽灵隐藏 ${pluginHiddenCount} 楼`;
     const backendSyncNode = panel.querySelector('[data-state="backendSync"]');
     if (backendSyncNode) backendSyncNode.textContent = `酒馆后端同步状态：${formatBackendSyncText(inspector)}`;
 
@@ -11154,6 +10455,13 @@ function refreshPanel(panel, state, slice = 'all') {
     if (activeTab === 'memories' && (syncAll || slice === 'memories' || slice === 'graph') && !protectActiveInput) {
         renderWorkbench(state);
     }
+    if (activeTab === 'chronicles' && (syncAll || slice === 'chronicles' || slice === 'graph' || slice === 'settings')) {
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+        const editingChronInput = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-chronicles="search"], [data-chronicle-edit], [data-prompt-editor="floorChronicle"]'));
+        if ((!editingChronInput && chronicleEditingFloor === null && !imeComposing) || changedDataChat) {
+            renderChroniclesTab();
+        }
+    }
     const matrixRevokeBtn = panel.querySelector('[data-action="matrixRevoke"]');
     if (matrixRevokeBtn) matrixRevokeBtn.disabled = Boolean(state.running);
     if (activeTab === 'matrix' && (syncAll || slice === 'matrix' || slice === 'graph')) {
@@ -11167,11 +10475,10 @@ function refreshPanel(panel, state, slice = 'all') {
             renderLogsTab(state, logs);
         }
     }
-    if (activeTab === 'data' && (syncAll || slice === 'data' || slice === 'graph' || slice === 'settings' || slice === 'logs')) {
+    if (activeTab === 'settings' && panel.querySelector('[data-fold="dataExplorer"]')?.open && (syncAll || slice === 'data' || slice === 'graph' || slice === 'settings' || slice === 'logs')) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-        const editingDataSearch = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-data="search"], [data-chronicle-edit]'));
-        const editingChronicle = dataSection === 'chronicles' && chronicleEditingFloor !== null;
-        if ((!editingDataSearch && !editingChronicle && !imeComposing) || changedDataChat) {
+        const editingDataSearch = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-data="search"]'));
+        if ((!editingDataSearch && !imeComposing) || changedDataChat) {
             renderDataTab({ loadInventory: !dataDbInventory });
         }
     }
@@ -11194,19 +10501,21 @@ export function toggleMemoryCenter(initialTab = 'memories') {
 function setFollowupView(panel, opening) {
     const scroller = panel.querySelector('.egm-body');
     const previousTop = followupView?.scrollTop || 0;
-    followupView = opening ? {role:selectedNpcId, scrollTop:scroller?.scrollTop || 0} : null;
+    followupView = opening ? { role: selectedNpcId, scrollTop: scroller?.scrollTop || 0 } : null;
     renderWorkbench(actions.getState());
     if (scroller) scroller.scrollTop = opening ? 0 : previousTop;
     const target = opening ? 'backFromFollowups' : 'openFollowups';
-    panel.querySelector(`[data-action="${target}"]`)?.focus?.({preventScroll:true});
+    panel.querySelector(`[data-action="${target}"]`)?.focus?.({ preventScroll: true });
 }
 
 export function openMemoryCenter(initialTab = 'memories') {
     if (!actions?.getState) return false;
-    activeTab = VALID_TABS.has(initialTab) ? initialTab : 'memories';
+    const wantsDataExplorer = initialTab === 'data';
+    activeTab = wantsDataExplorer ? 'settings' : (VALID_TABS.has(initialTab) ? initialTab : 'memories');
     if (popup && root()) {
-        switchTab(activeTab, {skipRender:true});
+        switchTab(wantsDataExplorer ? 'data' : activeTab, { skipRender: true });
         refreshMemoryPanel();
+        if (wantsDataExplorer) openEmbeddedDataExplorer(root(), { scroll: true });
         if (initialTab === 'followups') setFollowupView(root(), true);
         actions?.onPanelStateChange?.(true);
         return true;
@@ -11258,6 +10567,7 @@ export function openMemoryCenter(initialTab = 'memories') {
     bindPanel();
     if (root()) {
         refreshPanel(root(), snapshot);
+        if (wantsDataExplorer) openEmbeddedDataExplorer(root(), { scroll: true });
         if (initialTab === 'followups') setFollowupView(root(), true);
     }
     return true;
