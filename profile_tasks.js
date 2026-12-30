@@ -212,7 +212,7 @@ function verifiedLoreStage(graph, id, stages, floor, row, filter) {
     }
 }
 
-const LORE_PROFILE_FIELDS = ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+const LORE_PROFILE_FIELDS = ['identity', 'role', 'affiliation', 'selfTitle', 'appearance', 'status', 'publicTraits', 'privateTraits'];
 const LORE_SEED_CACHE_MAX = 64;
 const LORE_SEED_CACHE_TTL_MS = 15 * 60 * 1000;
 const loreSeedCache = new Map();
@@ -497,7 +497,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
             extracted = local;
         } else if (!fromCache) {
             if (local.identity && extracted.role === local.identity) extracted.role = local.role;
-            for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
+            for (const k of ['role', 'identity', 'affiliation', 'selfTitle', 'appearance', 'publicTraits']) {
                 if (!extracted[k] && local[k]) extracted[k] = local[k];
             }
             if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
@@ -516,6 +516,7 @@ export async function prepareTurnLoreSeeds(ctx, chatId, candidateNames = [], {
                     target: resolveLorePlaceholders(r.target, { userName: loreUserName, charName: loreCharName }),
                     kind: resolveLorePlaceholders(r.kind, { userName: loreUserName, charName: loreCharName }),
                     stance: resolveLorePlaceholders(r.stance, { userName: loreUserName, charName: loreCharName }),
+                    ...(r.addressAs ? { addressAs: resolveLorePlaceholders(r.addressAs, { userName: loreUserName, charName: loreCharName }) } : {}),
                     note: resolveLorePlaceholders(r.note, { userName: loreUserName, charName: loreCharName })
                 }));
             }
@@ -670,7 +671,7 @@ export function applyLocalLoreToNpc(targetGraph, ctx, npcId, entries, {
     }
     const patch = {};
     const existingVals = LORE_PROFILE_FIELDS.map(k => p[k]).filter(Boolean);
-    for (const k of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
+    for (const k of ['role', 'identity', 'affiliation', 'selfTitle', 'appearance', 'publicTraits']) {
         if (!extracted[k] || p.manualFields?.includes(k)) continue;
         if (p[k]) continue;
         if (existingVals.includes(extracted[k]) || Object.values(patch).includes(extracted[k])) continue;
@@ -885,7 +886,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
         extracted = local;
     } else if (!fromCache) {
         if (local.identity && extracted.role===local.identity) extracted.role=local.role;
-        for (const k of ['role','identity','affiliation','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
+        for (const k of ['role','identity','affiliation','selfTitle','appearance','publicTraits']) if (!extracted[k] && local[k]) extracted[k]=local[k];
         if (!extracted.aliases?.length && local.aliases?.length) extracted.aliases = [...local.aliases];
         if (!extracted.relations?.length && local.relations?.length) extracted.relations = local.relations.map(r => ({ ...r }));
     }
@@ -908,6 +909,7 @@ export async function syncNpcProfileFromLore(chatId, npcId, { shared = null, flo
                 target: resolveLorePlaceholders(r.target, { userName: loreUserName, charName: loreCharName }),
                 kind: resolveLorePlaceholders(r.kind, { userName: loreUserName, charName: loreCharName }),
                 stance: resolveLorePlaceholders(r.stance, { userName: loreUserName, charName: loreCharName }),
+                ...(r.addressAs ? { addressAs: resolveLorePlaceholders(r.addressAs, { userName: loreUserName, charName: loreCharName }) } : {}),
                 note: resolveLorePlaceholders(r.note, { userName: loreUserName, charName: loreCharName })
             }));
         }

@@ -12,6 +12,7 @@ import { updateAllBeliefs } from './perspective_beliefs.js';
 import { reservedPersonaId, resolvePersonaId } from './persona_identity.js';
 import { aliasKey } from './recall_feedback.js';
 import { leakPairKey } from './leak_review.js';
+import { isAddressLikeAliasTerm } from './relation_evidence.js';
 
 
 export function getAliasOwners(graph, nameOrAlias) {
@@ -180,6 +181,10 @@ export function resolveNpcId(graph, nameOrAlias, options = null) {
 function observedNickname(line, owner, alias) {
     const at = line.indexOf(owner);
     if (at < 0 || /不叫|没人|并非|没有|未曾|并不|并没|不再|否认|如果|假如|[?？]/u.test(line)) return false;
+    const preposed = line.slice(0, at).replace(/[“”「」『』"\s]/gu, '');
+    if (preposed.endsWith(alias + '的') && /(?:人称|江湖人称|外号|绰号|小名|乳名|别名|别称|代号|又名)(?:为|叫|叫做|叫作|是)?$/u.test(preposed.slice(0, -(alias.length + 1)))) {
+        return true;
+    }
     const after = at + owner.length;
     const start = line.indexOf(alias,after);
     if (start < 0 || !/^(?:[，、；：”」』"\s]|$)/u.test(line.slice(start+alias.length))) return false;
@@ -201,6 +206,9 @@ export function recordAliasCandidate(graph, npcId, rawAlias, floor = 0, { minFlo
     }
     if (isGenericTitleAlias(trimmed) || isDisguise(trimmed) || isDisguise(resolved)) {
         return { status: 'generic_skipped', npcId: resolved, alias: trimmed };
+    }
+    if (isAddressLikeAliasTerm(trimmed, graph, resolved, prose)) {
+        return { status: 'address_skipped', npcId: resolved, alias: trimmed };
     }
     const proseParts=Array.isArray(prose)?prose:prose==null?null:[prose];
     if (proseParts) {

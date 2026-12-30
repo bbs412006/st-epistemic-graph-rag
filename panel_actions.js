@@ -17,7 +17,7 @@ import { embedder, graph, saveProviderChanges, storage } from './runtime_session
 import { decryptProviderKey, encryptProviderKey, sameVaultBinding, validVault } from './provider_vault.js';
 import { analysisProvider } from './judge_tasks.js';
 import { applyFeedbackFromRecallEntry, clearDeferredAutoJudge, drainDeferredAutoJudge, isRecallEntryAlreadyRated, judgeModelLabel, runRecallJudgeBatch, runRecallJudgeSingle, stopRecallJudgeJob, waitBeforeManualJudge } from './judge_queue.js';
-import { buildInspectorState, historyInspector, writeRelation } from './panel_inspector.js';
+import { buildInspectorState, historyInspector, inspectNpcAddressForms, writeRelation } from './panel_inspector.js';
 import { bindCurrentPersona, pauseRealtimeBuild, relationStamp, silentFailureMatches, usesTransAmCalendar } from './turn_source.js';
 import { abortSilentJobsForChat, drainDeferredSilentJobs, recordSilentFailure, resumeRecovery } from './task_recovery.js';
 import { saveSettings, saveSettingsDebounced } from '../../../../script.js';
@@ -739,7 +739,7 @@ export const wandActions = {
         const activeProtag = graph.activePersonaId && graph.npcs.has(graph.activePersonaId) && !graph.isNpcArchived?.(graph.activePersonaId) ? graph.activePersonaId : '';
         const firstActiveNpc = activeProtag || Array.from(graph.npcs.keys()).find(id => !graph.isNpcArchived?.(id)) || graph.npcs.keys().next().value || '';
         const target = npcId || resolveActiveNpc() || firstActiveNpc;
-        if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0 };
+        if (!target) return { npcId: '', name: '', aliases: [], abilities: [], items: [], unauthorizedSecretCount: 0, addressForms: { selfTitle: '', outgoing: [], incoming: [] } };
         const resolved = graph.resolveNpcId(target);
         const npcObj = graph.npcs.get(resolved);
         const edges = graph.knowledgeEdges.get(resolved) || new Map();
@@ -893,6 +893,7 @@ export const wandActions = {
             profile: typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(resolved) : null,
             continuity: typeof graph.getCharacterContinuity === 'function' ? graph.getCharacterContinuity(resolved, maxFloor) : null,
             relations: currentRelations(graph,resolved),
+            addressForms: inspectNpcAddressForms(resolved),
             threads: listNpcThreads(graph,resolved,maxFloor),
             commitments,
             chapters: typeof graph.getNpcChapters === 'function' ? graph.getNpcChapters(resolved) : [],
@@ -1482,9 +1483,9 @@ export const wandActions = {
             )))) return false;
             const current = graph.getNpcProfile(npcId);
             const view = edit?.structured ? {...current,...graph.getStructuredNpcProfile(npcId,floor).fields} : current;
-            if (edit && Object.keys(fields).some(key => view[key] !== edit.before?.[key])) return false;
+            if (edit && Object.keys(fields).some(key => (view[key] ?? '') !== (edit.before?.[key] ?? ''))) return false;
             const res = graph.updateNpcProfile(npcId, fields, {
-                projected:Object.keys(fields).filter(key=>view[key]!==current[key]),
+                projected:Object.keys(fields).filter(key=>(view[key] ?? '')!==(current[key] ?? '')),
                 floor: allHistory ? null : floor,
                 source: 'manual',
                 recordRevision: !allHistory
@@ -1507,7 +1508,8 @@ export const wandActions = {
             const profile=graph.npcs.get(id)?.profile;
             const current=graph.getNpcProfile(id);
             if (!profile || (!current.protectedFields.includes(key) && !current.manualFields?.includes(key))) return false;
-            (profile.allowUpdates ??= []).push(key);
+            const list = (profile.allowUpdates ??= []);
+            if (!list.includes(key)) list.push(key);
             profile.loreSeeded=false;
             profile.loreStatus='waiting';
             graph.graphVersion++;

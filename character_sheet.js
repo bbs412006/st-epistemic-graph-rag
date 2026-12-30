@@ -4,7 +4,7 @@ import { isDisguise } from './character_identity.js';
 import { characterChange, roleClause, sheetSlot, asItemHolder } from './role_engine.js';
 
 const labels = {
-    identity:'身份', role:'职业', office:'职务', affiliation:'所属势力',
+    identity:'身份', selfTitle:'自我称谓', role:'职业', office:'职务', affiliation:'所属势力',
     appearance:'外貌', outfit:'穿戴', whereabouts:'当前所在地', mood:'当下情绪',
     health:'伤势与健康', status:'当前处境',
     owner:'所有物品', holder:'持有物品', location:'存放位置', ability:'能力表现',
@@ -593,7 +593,7 @@ export function characterProfile(graph,id,floor=Infinity) {
         items.set(item.name,item);
     }
     const injuries=byKind('health').map(({part,value,floor:rowFloor,quote})=>({part,value,floor:rowFloor,quote}));
-    const fields=Object.fromEntries(['identity','role','affiliation','appearance','status','health','items',
+    const fields=Object.fromEntries(['identity','selfTitle','role','affiliation','appearance','status','health','items',
         'publicTraits','privateTraits'].map(key=>[key,base[key]]));
     const origins={};
     for (const key of ['identity','affiliation','health','items']) {
@@ -601,6 +601,14 @@ export function characterProfile(graph,id,floor=Infinity) {
         fields[key]=sources.map(r=>r.value).join('；');
         const latest=sources.sort((a,b)=>(b.floor??-1)-(a.floor??-1))[0];
         if (latest) origins[key]={floor:latest.floor,source:latest.setting?'lorebook':'story'};
+    }
+    const selfTitleRows=byKind('selfTitle');
+    if (selfTitleRows.length) {
+        const latest=selfTitleRows.sort((a,b)=>(b.floor??-1)-(a.floor??-1))[0];
+        if (latest) {
+            fields.selfTitle=latest.value;
+            origins.selfTitle={floor:latest.floor,source:latest.setting?'lorebook':'story'};
+        }
     }
     // Classify only proven legacy values, never split free-form author edits.
     if (base.status) {
@@ -623,8 +631,8 @@ export function characterProfile(graph,id,floor=Infinity) {
         fields.publicTraits=traitRows.map(r=>r.value).join('；');
     }
     const shown=new Set([fields.role??base.role,fields.appearance??base.appearance,fields.publicTraits??base.publicTraits,fields.status??base.status,
-        fields.identity,fields.affiliation, ...byKind('status').map(r=>r.value)]);
-    const details=rows.filter(r=>!['identity','affiliation','health','holder','status'].includes(r.field) &&
+        fields.identity,fields.affiliation,fields.selfTitle??base.selfTitle, ...byKind('status').map(r=>r.value)]);
+    const details=rows.filter(r=>!['identity','selfTitle','affiliation','health','holder','status'].includes(r.field) &&
         (r.item || !shown.has(r.value)));
     return {fields,origins,injuries,inventory:[...items.values()],details};
 }
@@ -741,6 +749,7 @@ export function characterContinuityState(graph, id, maxFloor = Infinity) {
     };
 
     const identitySlot = makeSlot('identity', base.identity);
+    const selfTitleSlot = makeSlot('selfTitle', base.selfTitle);
     const affiliationSlot = makeSlot('affiliation', base.affiliation);
     let roleSlot = makeSlot('role', '');
     let officeSlot = makeSlot('office', '');
@@ -866,6 +875,7 @@ export function characterContinuityState(graph, id, maxFloor = Infinity) {
         asOfFloor: Number.isFinite(maxFloor) ? maxFloor : null,
         stable: {
             identity: identitySlot,
+            selfTitle: selfTitleSlot,
             appearance: appearanceSlot,
             role: roleSlot,
             affiliation: affiliationSlot,
@@ -899,6 +909,7 @@ export function effectiveProfileProjection(graph, id, maxFloor = Infinity) {
     const state = characterContinuityState(graph, id, maxFloor);
     return {
         identity: state.stable.identity?.value || '',
+        selfTitle: state.stable.selfTitle?.value || '',
         affiliation: state.stable.affiliation?.value || '',
         role: state.stable.role?.value || '',
         office: state.dynamic.office?.value || '',

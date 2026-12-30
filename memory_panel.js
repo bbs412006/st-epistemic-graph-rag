@@ -11,7 +11,7 @@ import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 import { relationPolarityLabel } from './relation_history.js';
 
-const PANEL_VERSION = '3.3.5';
+const PANEL_VERSION = '3.3.7';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -1591,6 +1591,11 @@ function memoriesTabHtml(state = {}) {
                   <input class="text_pole" type="text" data-wb="abilities">
                 </label>
                 <label class="egm-meta-field egm-field-full">
+                  <span>自我称谓</span>
+                  <input class="text_pole" type="text" data-profile-field="selfTitle" maxlength="16" placeholder="如：本座 / 在下 / 妾身（普通「我」可留空）">
+                  <small class="egm-profile-origin" data-profile-origin="selfTitle"></small>
+                </label>
+                <label class="egm-meta-field egm-field-full">
                   <span>公开印象</span>
                   <textarea class="text_pole" rows="1" data-profile-field="publicTraits" maxlength="160"></textarea>
                   <small class="egm-profile-origin" data-profile-origin="publicTraits"></small>
@@ -2963,6 +2968,7 @@ function updateApiVisibility(section, preferred) {
 // Author-only UI. Keep the full history out of every NPC pill and model prompt.
 const profileLabels = {
     identity: '身份', role: '职业与职务', affiliation: '所属势力', appearance: '外貌与穿戴',
+    selfTitle: '自我称谓',
     status: '当前处境', health: '伤势与健康', items: '持有物品', publicTraits: '公开印象', privateTraits: '内在底细'
 };
 const profileMetaLabels = { aliases: '小名/外号', abilities: '角色专长' };
@@ -3117,7 +3123,7 @@ function renderStageTimelineHtml(editor, lockSvg) {
 // Older Android WebViews lack field-sizing:content. Only measure visible
 // controls, batching reads so switching profiles doesn't reflow per field.
 function fitProfileFields(fields) {
-    const visible = fields.filter(field => field?.clientWidth > 0);
+    const visible = fields.filter(field => field?.tagName === 'TEXTAREA' && field.clientWidth > 0);
     for (const field of visible) field.style.height = 'auto';
     const heights = visible.map(field => field.scrollHeight + field.offsetHeight - field.clientHeight);
     visible.forEach((field,i) => { field.style.height = heights[i] + 'px'; });
@@ -3374,6 +3380,18 @@ function renderProfileShowcase(card, editor) {
         fmtChipRow('能力', abilityChanges)
     ].filter(Boolean);
 
+    const selfTitleSlot = slotOrFallback(cont?.stable?.selfTitle, prof.selfTitle || editor.addressForms?.selfTitle);
+    const selfTitleVal = String(selfTitleSlot?.value || '').trim();
+    const selfTitleBadge = selfTitleVal ? originBadge(selfTitleSlot, 'selfTitle', 'selfTitle', selfTitleVal) : '';
+    const addrForms = editor.addressForms || null;
+    const outgoingAddrs = Array.isArray(addrForms?.outgoing)
+        ? addrForms.outgoing.filter(r => r?.target && String(r?.addressAs || '').trim())
+        : [];
+    const incomingAddrs = Array.isArray(addrForms?.incoming)
+        ? addrForms.incoming.filter(r => r?.from && String(r?.addressAs || '').trim())
+        : [];
+    const hasAddress = Boolean(selfTitleVal) || outgoingAddrs.length > 0 || incomingAddrs.length > 0;
+
     const privSlot = slotOrFallback(cont?.stable?.privateTraits, prof.privateTraits);
     const privVal = String(privSlot?.value || '').trim();
     const privBadge = privVal ? originBadge(privSlot, 'privateTraits', 'privateTraits', privVal) : '';
@@ -3382,7 +3400,7 @@ function renderProfileShowcase(card, editor) {
     const hasStable = stableRows.length > 0 || stableChips.length > 0;
     const hasDynamic = dynamicRows.length > 0 || dynamicChips.length > 0;
     const hasPrivate = Boolean(privVal);
-    const hasAny = hasStable || hasDynamic || hasPrivate || Boolean(stageTimelineHtml);
+    const hasAny = hasStable || hasDynamic || hasAddress || hasPrivate || Boolean(stageTimelineHtml);
 
     if (!hasAny) {
         node.innerHTML = '';
@@ -3406,6 +3424,48 @@ function renderProfileShowcase(card, editor) {
         </div>`);
     }
 
+    const lockedAttr = editor.relationsLocked ? ' disabled' : '';
+    const focusNpcId = editor.npcId || '';
+    const addressRows = [];
+    if (selfTitleVal) {
+        addressRows.push(`<div class="egm-address-row is-self">
+          <span class="egm-sheet-key">自称</span>
+          <div class="egm-address-chips">
+            <span class="egm-address-self-badge">自称「${escapeHtml(selfTitleVal)}」</span>
+            ${selfTitleBadge}
+          </div>
+        </div>`);
+    }
+    if (incomingAddrs.length) {
+        addressRows.push(`<div class="egm-address-row is-incoming">
+          <span class="egm-sheet-key">他人称呼</span>
+          <div class="egm-address-chips">${incomingAddrs.map(r => {
+            const fromLabel = String(r.fromLabel || r.from || '').trim();
+            const addr = String(r.addressAs || '').trim();
+            const tip = `点击编辑「${fromLabel}」对当前角色的称呼与单向关系`;
+            return `<button type="button" class="egm-address-chip is-incoming" data-action="editRelation" data-from="${escapeHtml(r.from)}" data-target="${escapeHtml(focusNpcId)}" title="${escapeHtml(tip)}"${lockedAttr}>${escapeHtml(fromLabel)} 称「${escapeHtml(addr)}」</button>`;
+        }).join('')}</div>
+        </div>`);
+    }
+    if (outgoingAddrs.length) {
+        addressRows.push(`<div class="egm-address-row is-outgoing">
+          <span class="egm-sheet-key">称呼他人</span>
+          <div class="egm-address-chips">${outgoingAddrs.map(r => {
+            const targetLabel = String(r.targetLabel || r.target || '').trim();
+            const addr = String(r.addressAs || '').trim();
+            const tip = `点击编辑当前角色对「${targetLabel}」的称呼与单向关系`;
+            return `<button type="button" class="egm-address-chip is-outgoing" data-action="editRelation" data-from="${escapeHtml(focusNpcId)}" data-target="${escapeHtml(r.target)}" title="${escapeHtml(tip)}"${lockedAttr}>称 ${escapeHtml(targetLabel)}「${escapeHtml(addr)}」</button>`;
+        }).join('')}</div>
+        </div>`);
+    }
+    const addressHtml = hasAddress ? `<div class="egm-address-box" data-wb="profileAddressBox">
+      <div class="egm-address-head">
+        <span class="egm-address-title">称呼设定</span>
+        <button type="button" class="egm-pill-btn egm-address-chart-btn" data-action="openRoleChart" data-focus-id="${escapeHtml(focusNpcId)}" title="在关系图中查看完整互称与关系网络">关系图</button>
+      </div>
+      <div class="egm-address-body">${addressRows.join('')}</div>
+    </div>` : '';
+
     const privateHtml = hasPrivate ? `<ul class="egm-sheet-private-list"><li class="egm-sheet-private">
       <div class="egm-sheet-private-head">
         <span>${lockSvg} 内在底细 · 仅本人视角</span>
@@ -3415,12 +3475,12 @@ function renderProfileShowcase(card, editor) {
     </li></ul>` : '';
 
     const gridHtml = cols.length ? `<div class="egm-sheet-grid${cols.length === 1 ? ' is-single' : ''}">${cols.join('')}</div>` : '';
-    node.innerHTML = `${gridHtml}${privateHtml}${stageTimelineHtml}`;
+    node.innerHTML = `${gridHtml}${addressHtml}${privateHtml}${stageTimelineHtml}`;
     syncProfileEditUi(card, true);
     return true;
 }
 
-function renderProfileEditor(panel, profile, chatId, npcId, meta = null, continuity = undefined) {
+function renderProfileEditor(panel, profile, chatId, npcId, meta = null, continuity = undefined, addressForms = undefined, relationsLocked = undefined) {
     const card = panel.querySelector('[data-wb="npcProfileCard"]');
     if (!card) return;
     let editor = profileEditors.get(card);
@@ -3463,6 +3523,10 @@ function renderProfileEditor(panel, profile, chatId, npcId, meta = null, continu
     editor.original = profile;
     editor.npcId=npcId;
     if (continuity !== undefined) editor.continuity = continuity;
+    else if (switched) editor.continuity = null;
+    if (addressForms !== undefined) editor.addressForms = addressForms;
+    else if (switched) editor.addressForms = null;
+    if (relationsLocked !== undefined) editor.relationsLocked = Boolean(relationsLocked);
     const details=renderProfileDetails(card,editor);
     editor.structured=Boolean(details);
     editor.profile = {...profile,...details?.fields};
@@ -3939,6 +4003,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             if (profile.identity && profile.identity!==profile.role) pieces.push(profile.identity);
             if (profile.role) pieces.push(profile.role);
             if (profile.affiliation) pieces.push(profile.affiliation);
+            if (profile.selfTitle) pieces.push(`自称「${profile.selfTitle}」`);
             if (profile.status) pieces.push(profile.status);
             if (!pieces.length && profile.health) pieces.push(profile.health);
             if (!pieces.length && profile.appearance) pieces.push(profile.appearance);
@@ -3948,7 +4013,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
             if (abilities.length) pieces.push('专长 ' + abilities.join('、'));
             compactSub.textContent = pieces.join(' · ');
         }
-        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId, { aliases, abilities }, inspected?.continuity || null);
+        renderProfileEditor(panel, profile, inspector.chatId || '', selectedNpcId, { aliases, abilities }, inspected?.continuity || null, inspected?.addressForms || null, Boolean(state.running));
         const loreState=panel.querySelector('[data-wb="loreState"]');
         if (loreState) loreState.textContent='世界书 · '+(({ready:'已核对',waiting:'待加载或复核',missing:'未匹配，下次登场复查',local:'本地核对',partial:'已补部分，待复核'})[profile.loreStatus]||'待核对');
         const locks=panel.querySelector('[data-wb="profileLocks"]');
@@ -4013,7 +4078,7 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
                     const conflictNote = c.conflicted ? ' · 有重名冲突' : '';
                     return `<span class="egm-alias-cand-chip"><span>${escapeHtml(c.alias)}（出现 ${c.count} 次${conflictNote}）</span><button type="button" class="egm-pill-btn is-hit" data-action="acceptAliasCandidate" data-alias="${escapeHtml(c.alias)}" ${state.running ? 'disabled' : ''}>✓ 采纳</button><button type="button" class="egm-pill-btn" data-action="rejectAliasCandidate" data-alias="${escapeHtml(c.alias)}" ${state.running ? 'disabled' : ''}>✕ 忽略</button></span>`;
                 }).join('');
-                parts.push(`<div class="egm-alias-insight-row"><span class="egm-alias-cand-label">发现疑似别名（跨 2 楼无冲突自动转正）：</span>${candChips}</div>`);
+                parts.push(`<div class="egm-alias-insight-row"><span class="egm-alias-cand-label">实体别名候选（跨场景通用的化名/小名；单向互称请走称呼与关系）：</span>${candChips}</div>`);
             }
             insightsNode.hidden = parts.length === 0;
             insightsNode.innerHTML = parts.join('');
@@ -5220,7 +5285,10 @@ async function handleNpcProfileAndRoleAction({ action, button, panel, memoryStat
     }
     if (action === 'editRelation' || action === 'addRelation') {
         const from = button.dataset.from;
-        if (from && from === selectedNpcId) openRelationEditor(from, button.dataset.target);
+        const target = button.dataset.target || '';
+        if (from && (from === selectedNpcId || (action === 'editRelation' && target && target === selectedNpcId))) {
+            openRelationEditor(from, target);
+        }
         return ACTION_HANDLED;
     }
     if (action === 'saveNpcRelation' || action === 'deleteNpcRelation') {
@@ -8154,7 +8222,8 @@ function renderDataAllSection(snap, q) {
 
 function renderDataActorsSection(snap, q) {
     const a = snap.actors || {};
-    const npcs = (a.npcs || []).filter(n => dataMatchQuery(q, n.name, n.id, n.aliases, n.abilities, n.profilePairs.map(p => p.value), n.relations.map(r => `${r.targetName} ${r.kind} ${r.addressAs}`)));
+    const selfTitleOf = n => String(n?.selfTitle || n?.profilePairs?.find(p => p.key === 'selfTitle')?.value || '').trim();
+    const npcs = (a.npcs || []).filter(n => dataMatchQuery(q, n.name, n.id, selfTitleOf(n), n.aliases, n.abilities, n.profilePairs.map(p => p.value), n.relations.map(r => `${r.targetName} ${r.kind} ${r.addressAs}`)));
     const personaHtml = a.personas?.length ? `<section class="egm-settings-card egm-data-section">
       <div class="egm-data-sec-head">
         <h4>${egIcon('star')}主角身份记录（${a.personas.length}）</h4>
@@ -8166,11 +8235,15 @@ function renderDataActorsSection(snap, q) {
       ${a.personaFloors?.length ? `<div class="egm-hint-text" style="margin-top:6px;">身份楼层绑定：${a.personaFloors.slice(-10).map(pf => `#${pf.floor} ${escapeHtml(pf.name)}`).join(' · ')}</div>` : ''}
     </section>` : '';
 
-    const npcCards = npcs.length ? `<div class="egm-data-card-grid">${npcs.map(n => `
+    const npcCards = npcs.length ? `<div class="egm-data-card-grid">${npcs.map(n => {
+        const selfTitle = selfTitleOf(n);
+        const visiblePairs = (n.profilePairs || []).filter(p => p.key !== 'selfTitle');
+        return `
       <article class="egm-data-item-card">
         <div class="egm-data-item-head">
           <div class="egm-data-item-title">
             <strong>${escapeHtml(n.name)}</strong>
+            ${selfTitle ? `<span class="egm-ta-pill egm-data-self-title">自称「${escapeHtml(selfTitle)}」</span>` : ''}
             ${n.isProtagonist ? '<span class="egm-ta-pill is-accent">主角</span>' : ''}
             ${n.archived ? '<span class="egm-ta-pill">已归档</span>' : '<span class="egm-ta-pill is-ok">活跃</span>'}
           </div>
@@ -8185,9 +8258,10 @@ function renderDataActorsSection(snap, q) {
         </div>
         ${n.aliases.length ? `<div class="egm-data-kv"><span>别名</span><div>${escapeHtml(n.aliases.join('、'))}</div></div>` : ''}
         ${n.abilities.length ? `<div class="egm-data-kv"><span>能力</span><div>${escapeHtml(n.abilities.join('、'))}</div></div>` : ''}
-        ${n.profilePairs.length ? `<div class="egm-data-kv-grid">${n.profilePairs.slice(0, 8).map(p => `<div class="egm-data-kv-chip"><span>${escapeHtml(p.label)}</span><strong>${escapeHtml(p.value)}</strong></div>`).join('')}</div>` : ''}
+        ${visiblePairs.length ? `<div class="egm-data-kv-grid">${visiblePairs.slice(0, 8).map(p => `<div class="egm-data-kv-chip"><span>${escapeHtml(p.label)}</span><strong>${escapeHtml(p.value)}</strong></div>`).join('')}</div>` : ''}
         ${n.relations.length ? `<div class="egm-data-rel-list">${n.relations.slice(0, 6).map(r => `<span class="egm-ta-pill">${escapeHtml(`→ ${r.targetName}`)}${r.addressAs ? ` 称「${escapeHtml(r.addressAs)}」` : ''}${r.kind ? ` · ${escapeHtml(r.kind)}` : ''}${r.stance ? `(${escapeHtml(r.stance)})` : ''}</span>`).join('')}</div>` : ''}
-      </article>`).join('')}</div>` : '<div class="egm-empty">暂无匹配的角色档案记录。</div>';
+      </article>`;
+    }).join('')}</div>` : '<div class="egm-empty">暂无匹配的角色档案记录。</div>';
 
     const exclHtml = a.excluded?.length ? `<section class="egm-settings-card egm-data-section">
       <div class="egm-data-sec-head"><h4>${egIcon('hide')}作者排除角色（${a.excluded.length}）</h4></div>

@@ -1,6 +1,6 @@
 // A relationship is the owner's stance. An observed gesture, a quoted opinion
 // of a third person or an unrelated fact is never a license to publish a note.
-import {splitBalancedSentences} from './graph_primitives.js';
+import {isGenericTitleAlias, splitBalancedSentences} from './graph_primitives.js';
 import {findQuoteSpan, normalizeQuoteText} from './quote_match.js';
 import {isDisguise} from './character_identity.js';
 import {inferRelationPolarity, normalizeRelationPolarity} from './relation_history.js';
@@ -92,6 +92,10 @@ function clauseChanges({line,normalized}, rel, owners, targets) {
         if (kind && kind.length<=32 && !/[<>\r\n]/u.test(kind) && evidence.includes(kind)) patch.kind = kind;
         const pol = normalizeRelationPolarity(rel.polarity);
         if (pol) patch.polarity = pol;
+        const addr = cleanAddressForm(rel.addressAs || '');
+        if (addr && !owners.includes(addr) && evidence.includes(addr) && !ADDRESS_IRONY_RE.test(evidence)) {
+            patch.addressAs = addr;
+        }
         changes.push({patch,evidence});
     }
     return changes;
@@ -111,7 +115,12 @@ export function verifiedAttitude(lines, rel, owners, targets) {
             const stance = text(rel.stance);
             if (!owners.includes(row.from) || !targets.includes(row.to) ||
                 !supports(row.speech,'我','你',stance,false)) continue;
-            changes = [{patch:{stance:'自述·'+stance},evidence:row.line}];
+            const patch = {stance:'自述·'+stance};
+            const addr = cleanAddressForm(rel.addressAs || '');
+            if (addr && !owners.includes(addr) && row.speech.includes(addr) && !ADDRESS_IRONY_RE.test(row.line)) {
+                patch.addressAs = addr;
+            }
+            changes = [{patch,evidence:row.line}];
         } else {
             changes = clauseChanges(row,rel,names,addresses);
         }
@@ -298,36 +307,51 @@ export function verifyRelationClaimDetailed(prose, lines, rel, owners, targets, 
     const stanceVal = text(rel.stance).slice(0, 48);
     const trustVal = text(rel.trust).slice(0, 48);
     const rawNote = text(rel.note).slice(0, 140);
-    if (!kindVal && !stanceVal && !trustVal && !rawNote) {
+    const addressAsVal = cleanAddressForm(rel.addressAs || '');
+    if (!kindVal && !stanceVal && !trustVal && !rawNote && !addressAsVal) {
         return { ok: false, changes: null, reason: '关系变更内容为空' };
     }
     if (/[<>\r\n]/u.test(kindVal) || /[<>\r\n]/u.test(stanceVal) || /[<>\r\n]/u.test(trustVal)) {
         return { ok: false, changes: null, reason: '关系字段包含非法字符' };
     }
-    if (hasPolarityContradiction(matched, stanceVal)) {
+    if (stanceVal && hasPolarityContradiction(matched, stanceVal)) {
         return { ok: false, changes: null, reason: '申报态度与正文否定极性冲突' };
     }
 
     const hasVerifiedRelationFact = Boolean(cause && (cause.category === 'relation' || RELATIONAL_SIGNAL_RE.test(cause.content || '')));
-    if (!RELATIONAL_SIGNAL_RE.test(matched) && !hasVerifiedRelationFact) {
+    const hasRelationalSignal = RELATIONAL_SIGNAL_RE.test(matched) || hasVerifiedRelationFact;
+    const hasAddressEvidence = Boolean(
+        addressAsVal &&
+        !owners.includes(addressAsVal) &&
+        matched.includes(addressAsVal) &&
+        !ADDRESS_IRONY_RE.test(matched) &&
+        !ADDRESS_IRONY_RE.test(sentence) &&
+        (/(?:改口|称呼?|唤|喊|叫)/u.test(sentence) || /[“「『"]/u.test(sentence))
+    );
+    if (!hasRelationalSignal && !hasAddressEvidence) {
         return { ok: false, changes: null, reason: '引文仅为中性动作，缺少明确关系或态度依据' };
     }
 
     const patch = {};
-    if (kindVal) patch.kind = kindVal;
-    if (stanceVal) patch.stance = stanceVal;
-    if (trustVal && (trust.test(trustVal) || /信任|信赖|信得过|信服/u.test(matched))) patch.trust = trustVal;
-    const pol = normalizeRelationPolarity(rel.polarity) || inferRelationPolarity({ kind: kindVal, stance: stanceVal, trust: patch.trust || '' });
-    if (pol) patch.polarity = pol;
-    const safeNote = safeRelationNote(rawNote, matched, prose, cause?.content || '', otherNpcNames);
-    if (safeNote) patch.note = safeNote;
-    if (!patch.kind && !patch.stance && !patch.trust && !patch.note) {
+    if (hasRelationalSignal) {
+        if (kindVal) patch.kind = kindVal;
+        if (stanceVal) patch.stance = stanceVal;
+        if (trustVal && (trust.test(trustVal) || /信任|信赖|信得过|信服/u.test(matched))) patch.trust = trustVal;
+        const pol = normalizeRelationPolarity(rel.polarity) || inferRelationPolarity({ kind: kindVal, stance: stanceVal, trust: patch.trust || '' });
+        if (pol) patch.polarity = pol;
+        const safeNote = safeRelationNote(rawNote, matched, prose, cause?.content || '', otherNpcNames);
+        if (safeNote) patch.note = safeNote;
+    }
+    if (hasAddressEvidence) {
+        patch.addressAs = addressAsVal;
+    }
+    if (!patch.kind && !patch.stance && !patch.trust && !patch.addressAs && !patch.note) {
         return { ok: false, changes: null, reason: '关系字段未通过正文核验' };
     }
     return { ok: true, changes: [{ patch, evidence: matched }], mode: 'natural', reason: '' };
 }
 
-const ADDRESS_INVALID_RE = /[<>\r\n。！？；;?!，,]/u;
+const ADDRESS_INVALID_RE = /[<>\r\n。！？；;?!，,：:]/u;
 const ADDRESS_PRONOUN_OR_FILLER_RE = /^(?:你|您|他|她|它|我|咱|咱们|我们|你们|他们|她们|大家|各位|对方|这人|那人|某人|别人|那位|这位|喂|嗯|啊|哎|唉|哦|噢|呵|哼|哈|哇|咦|呀|好|行|对|不|别|快|请|等等|等一下|算了|罢了|没事|没关系|谢谢|多谢|抱歉|对不起|救命|慢着|住手|站住|闭嘴|滚|走吧|过来|其实|所以|但是|不过|可是|如果|假如|而且|因为|难道|既然|原来|真的|确实|当然|是的|不是|没有|知道|明白|听着|看|听我说|说真的|说实话|怎么|为什么|什么|哪儿|哪里|还好|放心)$/u;
 const ADDRESS_IRONY_RE = /开玩笑|戏称|嘲讽|讥讽|反讽|挖苦|假装|佯装|演戏|学着|模仿|如果|假如|倘若|不再|拒绝|别叫|不要叫|不准叫|禁止|从前|曾经|原本|以前/u;
 const ADDRESS_HONORIFIC_SUFFIX_RE = /(?:公子|姑娘|小姐|大人|殿下|陛下|王爷|侯爷|将军|师父|师尊|师兄|师姐|师弟|师妹|前辈|老板|掌柜|队长|主任|船长|警官|医生|大夫|先生|夫人|少爷|少主|主子|兄台|老兄|哥|姐|弟|妹|叔|姨|伯|爷爷|奶奶|阿哥|阿姐|殿主|长老|宗主|盟主|道友|阁下|小友|殿|卿)$/u;
@@ -507,6 +531,21 @@ export function extractVerifiedAddressForms(prose, graph, floor, presentNpcs = [
  * - 显式改口叙述或首次出现且命中目标词干的呼语立即入账；
  * - 覆盖已有稳定互称的非显式呼语需跨 2 楼累计出现 ≥ 2 次才切换，防偶发戏称抖动。
  */
+export function isManualAddressLocked(graph, fromId, toId, floor = Infinity) {
+    if (!graph || !fromId || !toId) return false;
+    const ownerNpc = graph.npcs?.get(fromId);
+    const existingRec = ownerNpc?.relations?.[toId];
+    const revs = Array.isArray(existingRec?.revisions) ? existingRec.revisions : [];
+    for (let i = revs.length - 1; i >= 0; i--) {
+        const rev = revs[i];
+        if (!rev || (Number.isFinite(floor) && rev.floor > floor)) continue;
+        if (rev.next && Object.hasOwn(rev.next, 'addressAs')) {
+            return rev.source === 'manual';
+        }
+    }
+    return false;
+}
+
 export function applyVerifiedAddressForms(graph, prose, floor, presentNpcs = [], originEvent = null) {
     if (!graph || !prose || !Number.isInteger(floor) || floor < 0) return 0;
     const forms = extractVerifiedAddressForms(prose, graph, floor, presentNpcs);
@@ -515,20 +554,7 @@ export function applyVerifiedAddressForms(graph, prose, floor, presentNpcs = [],
     let applied = 0;
 
     for (const item of forms) {
-        const ownerNpc = graph.npcs?.get(item.from);
-        const existingRec = ownerNpc?.relations?.[item.to];
-        const revs = Array.isArray(existingRec?.revisions) ? existingRec.revisions : [];
-        // Protect manual addressAs edits against automated overwrite
-        let manualAddressLocked = false;
-        for (let i = revs.length - 1; i >= 0; i--) {
-            const rev = revs[i];
-            if (!rev || rev.floor > floor) continue;
-            if (rev.next && Object.hasOwn(rev.next, 'addressAs')) {
-                manualAddressLocked = rev.source === 'manual';
-                break;
-            }
-        }
-        if (manualAddressLocked) continue;
+        if (isManualAddressLocked(graph, item.from, item.to, floor)) continue;
 
         const current = graph.getNpcRelationsAtFloor?.(item.from, floor, false)?.[item.to];
         const currentAddr = String(current?.addressAs || '').trim();
@@ -561,4 +587,341 @@ export function applyVerifiedAddressForms(graph, prose, floor, presentNpcs = [],
     }
     return applied;
 }
+
+const SELF_TITLE_INVALID_RE = /[<>\r\n。！？；;?!，,、：:]/u;
+const SELF_TITLE_TRIVIAL_RE = /^(?:我|咱|咱们|我们|俺们|本人|自己|自身|主角|玩家|角色|她|他|它|你|您|你们|他们|她们|对方|某人|别人|无|暂无|未知|不详|普通|一般|默认|第一人称|null|undefined|none|i|me|myself)$/iu;
+
+const CURATED_MULTI_SELF_TITLES = [
+    '小女子', '本公子', '本小姐', '本少爷', '本大爷', '本姑娘', '本大王', '本宗主', '本掌门', '本教主',
+    '本座', '本尊', '在下', '鄙人', '贫道', '贫僧', '贫尼',
+    '老夫', '老朽', '老身', '老汉', '老衲', '老道', '老奴', '老臣',
+    '妾身', '奴家', '奴婢', '臣妾', '哀家', '奴才', '奴身', '民女',
+    '小生', '小人', '草民', '微臣', '寡人', '本王', '本宫', '本殿', '本侯', '本宗', '本官', '本帅',
+    '属下', '卑职', '下官', '末将', '晚辈', '晚生', '弟子', '愚兄', '愚弟', '洒家', '某家', '咱家', '小的', '小可'
+].sort((a, b) => b.length - a.length);
+
+const CURATED_SELF_TITLE_SET = new Set([...CURATED_MULTI_SELF_TITLES, '朕', '孤', '臣']);
+const SELF_TITLE_NARRATION_REJECT_RE = /开玩笑|戏称|嘲讽|讥讽|反讽|挖苦|假装|佯装|演戏|装作|学着|模仿|扮演|冒充|假扮|如果|假如|倘若|要是|或许|也许|未必|不再|拒绝|不曾|从未|并非|不是|否认|听说|据说|据传|传言|传闻|转述|以为|猜测|梦见|想象|从前|曾经|原本|以前|[?？]/u;
+const SELF_TITLE_CLAUSE_PREFIX_RE = /^(?:(?:但|可|可是|不过|然而|只是|其实|倒|反而|所以|因此|既然|因为|若|哪怕|就算|如今|现在|今日|今夜|此前|先前|方才|刚才|此刻|眼下|对此|至于|实不相瞒|说来|恕|请恕|还望|还请|望|愿|哼|呵|嗯|唉|哎|哦|罢了|算了|行|好)[，,]?\s*)?/u;
+const SELF_TITLE_PRE_POSSESSIVE_RE = /(?:的|这|那|个|位|名|些|众|诸|群|你|他|她|其|门下|亲传|内门|外门|大|朝|权|奸|忠|功|重|近|君|称|收|派|杀|骂|斥|做|当|算|一介|作为|身为|像个|真是个|什么|哪个|哪位)$/u;
+const SELF_TITLE_GU_FOLLOW_RE = /^(?:要|会|不|没|已|正|倒|自|乃|为|是|意|心|知|闻|观|赐|准|许|令|命|问|且|岂|绝|定|必|尚|亦|曾|早|既|今|如今|向来|从不|并不|不想|不会|不能|觉得|以为|看|听|说|让|叫|给|把|将|对|向|与|和|来|去|在|也|还|都|就|才|却|便|可|愿|只|宁|的)/u;
+const SELF_TITLE_GU_COMPOUND_RE = /^(?:独|单|儿|立|身|影|魂|注|城|岛|峰|零|傲|僻|苦|寂|芳|掌|舟|灯|烟|雁|军|本|品|狼|寒|冷|陋|高|绝|悬|寡)/u;
+const SELF_TITLE_CHEN_FOLLOW_RE = /^(?:遵旨|领旨|明白|知罪|叩谢|拜见|参见|启奏|禀|奏|敢|不敢|愿|不愿|已|正|曾|定|必|绝|岂|倒|只|且|亦|也|还|都|就|便|会|要|想|不|没|无|有|在|为|乃|是|以为|觉得|恳请|请|谢|告退|领命|遵命|效忠|誓死|万死|罪该万死|愚钝|惶恐|斗胆|的)/u;
+const SELF_TITLE_CHEN_COMPOUND_RE = /^(?:子|民|服|属|僚|工|妾|下|等|仆)/u;
+const SELF_TITLE_OCCUPATION_END_RE = /(?:医生|大夫|护士|警察|捕快|探员|侦探|队长|主管|学生|助理|职员|店员|船员|研究员|管理员|科员|专员|馆长|船长|站长|经理|掌柜|老板|店主|店长|主任|教授|会长|保镖|骑士|侍卫|记者|秘书|律师|编辑|院长|局长|校长|总裁|总监|导演|演员|顾问|讲师|导师|工程师|科学家|法官)$/u;
+
+export function normalizeSelfTitle(raw, { maxLen = 12 } = {}) {
+    if (typeof raw !== 'string') return '';
+    let s = raw
+        .replace(/^[\s“”「」『』"'《》<>【】\[\]（()）]+|[\s“”「」『』"'《》<>【】\[\]（()）]+$/gu, '')
+        .replace(/\s+/g, '')
+        .trim();
+    s = s.replace(/^(?:平素|平时|一向|习惯|常|对外)?自称(?:为|作)?[：:]?/u, '')
+        .replace(/^[\s“”「」『』"'《》<>【】\[\]（()）]+|[\s“”「」『』"'《》<>【】\[\]（()）]+$/gu, '')
+        .trim();
+    const limit = Number.isInteger(maxLen) && maxLen >= 1 ? maxLen : 12;
+    if (!s || s.length < 1 || s.length > limit) return '';
+    if (SELF_TITLE_INVALID_RE.test(s) || SELF_TITLE_TRIVIAL_RE.test(s)) return '';
+    if (/^\d+$/.test(s)) return '';
+    return s;
+}
+
+function isIndexInsideQuotes(textStr, idx) {
+    let doubleCurly = 0;
+    let corner = 0;
+    let doubleCorner = 0;
+    let straightDouble = false;
+    for (let i = 0; i < idx && i < textStr.length; i++) {
+        const ch = textStr[i];
+        if (ch === '“') doubleCurly++;
+        else if (ch === '”') doubleCurly = Math.max(0, doubleCurly - 1);
+        else if (ch === '「') corner++;
+        else if (ch === '」') corner = Math.max(0, corner - 1);
+        else if (ch === '『') doubleCorner++;
+        else if (ch === '』') doubleCorner = Math.max(0, doubleCorner - 1);
+        else if (ch === '"') straightDouble = !straightDouble;
+    }
+    return doubleCurly > 0 || corner > 0 || doubleCorner > 0 || straightDouble;
+}
+
+function matchDialogueSelfTitle(rawSpeech) {
+    if (typeof rawSpeech !== 'string' || !rawSpeech.trim()) return '';
+    // Strip nested inner quotes so quoting someone else's self-title never attributes to the current speaker.
+    const speech = rawSpeech
+        .replace(/‘[^’]*(?:’|$)|『[^』]*(?:』|$)|'[^']*(?:'|$)/gu, ' ')
+        .trim();
+    if (!speech) return '';
+    const clauses = speech.split(/[，,。！？!?;；：:……—\r\n]+/u).map(c => c.trim()).filter(Boolean);
+    for (const clause of clauses) {
+        if (/学着|模仿|假装|开玩笑|戏称|口口声声|自称|说自己/u.test(clause)) continue;
+        const stripped = clause.replace(SELF_TITLE_CLAUSE_PREFIX_RE, '').trim();
+        if (!stripped) continue;
+
+        // 1. Check multi-char curated self-titles longest-first
+        for (const term of CURATED_MULTI_SELF_TITLES) {
+            const idx = stripped.indexOf(term);
+            if (idx < 0) continue;
+            const before = stripped.slice(0, idx);
+            const after = stripped.slice(idx + term.length);
+            if (after.startsWith('们')) continue;
+            if (term === '小人' && /^(?:行径|嘴脸|把戏|之心|得志|作祟)/u.test(after)) continue;
+            if (before) {
+                if (before.length > 6 || SELF_TITLE_PRE_POSSESSIVE_RE.test(before)) continue;
+                if (/(?:他|她|你|那|这|谁|别人|旁人|对方|说|道|喊|叫|唤|称)/u.test(before)) continue;
+            }
+            return term;
+        }
+
+        // 2. Check single-char curated self-titles strictly at clause start
+        if (stripped.startsWith('朕') && !stripped.startsWith('朕兆')) return '朕';
+        if (stripped.startsWith('孤') && !SELF_TITLE_GU_COMPOUND_RE.test(stripped.slice(1)) && SELF_TITLE_GU_FOLLOW_RE.test(stripped.slice(1))) {
+            return '孤';
+        }
+        if (stripped.startsWith('臣') && !SELF_TITLE_CHEN_COMPOUND_RE.test(stripped.slice(1)) && SELF_TITLE_CHEN_FOLLOW_RE.test(stripped.slice(1))) {
+            return '臣';
+        }
+    }
+    return '';
+}
+
+function isValidExplicitSelfTitleCandidate(candidate, graph) {
+    if (!candidate) return false;
+    if (CURATED_SELF_TITLE_SET.has(candidate)) return true;
+    if (candidate.length > 6 || SELF_TITLE_OCCUPATION_END_RE.test(candidate)) return false;
+    if (isGenericTitleAlias(candidate) || isDisguise(candidate)) return false;
+    if (graph?.npcs instanceof Map) {
+        for (const [id, npc] of graph.npcs) {
+            if (id === candidate || npc?.name === candidate) return false;
+            if (Array.isArray(npc?.aliases) && npc.aliases.includes(candidate)) return false;
+        }
+    }
+    return /^本[\p{Script=Han}]{1,4}$/u.test(candidate);
+}
+
+/**
+ * 纯本地零成本提取角色的显式特色自称（如本座/在下/妾身/老夫/本王/朕）：
+ * 1) 显式叙述（如「沈星平素自称「本座」」「沈星以「老夫」自称」），单次高置信入账；
+ * 2) 明确归属说话人的本人台词内自称，过滤第三人转述、嵌套引语、假设与反讽。
+ */
+export function extractVerifiedSelfTitle(prose, graph, floor, presentNpcs = []) {
+    if (!prose || typeof prose !== 'string' || !graph?.npcs?.size) return [];
+    const rosterSet = new Set();
+    for (const raw of Array.isArray(presentNpcs) ? presentNpcs : []) {
+        const id = graph.npcs.has(raw) ? raw : graph.resolveNpcId?.(raw);
+        if (id && graph.npcs.has(id) && !graph.findExcludedNpc?.(id) && !graph.isNpcArchived?.(id)) {
+            rosterSet.add(id);
+        }
+    }
+    const protagId = graph.personaIdAtFloor?.(floor) || graph.activePersonaId;
+    if (protagId && graph.npcs.has(protagId) && !graph.isNpcArchived?.(protagId)) {
+        rosterSet.add(protagId);
+    }
+    const rosterIds = [...rosterSet];
+    if (!rosterIds.length) return [];
+
+    const out = [];
+    const seen = new Set();
+    const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const actorLabels = new Set(['你']);
+    if (protagId) actorLabels.add('我');
+    for (const id of rosterIds) {
+        for (const lbl of relationLabels(graph, id)) {
+            if (lbl && lbl.length >= 2) actorLabels.add(lbl);
+        }
+    }
+    const actorPat = [...actorLabels].sort((a, b) => b.length - a.length).map(escRe).join('|');
+    if (!actorPat) return [];
+
+    const resolveSpeaker = (rawLabel) => {
+        const cleanLbl = text(rawLabel);
+        if (!cleanLbl) return '';
+        if (/^(?:你|我)(?!们)$/u.test(cleanLbl)) {
+            return protagId && graph.npcs?.has(protagId) ? protagId : '';
+        }
+        return resolveAddressActor(graph, cleanLbl, floor, rosterIds);
+    };
+
+    const pushItem = (npcId, selfTitle, explicit, evidence) => {
+        if (!npcId || !selfTitle) return;
+        const k = `${npcId}\x00${selfTitle}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        out.push({
+            npcId,
+            selfTitle,
+            explicit,
+            evidence: String(evidence || '').trim().slice(0, 240)
+        });
+    };
+
+    const explicitRe = new RegExp(
+        `(${actorPat})(?:平素|平时|一向|向来|习惯|从此|此后|便|遂|开始|改口|改)?(?:以[「“『"]([^」”』"，。！？；\\r\\n]{1,12})[」”』"]自称|自称(?:为|作)?[「“『"]([^」”』"，。！？；\\r\\n]{1,12})[」”』"]|的?(?:自我称谓|第一人称自称|第一人称)(?:是|为)[「“『"]?([^」”』"，。！？；\\r\\n]{1,12})[」”』"]?)`,
+        'gu'
+    );
+    const speechRe = new RegExp(
+        `(${actorPat})(?:[^。！？\\r\\n“「『"]{0,28}?)(?:说道?|问道?|答道?|笑道?|冷笑道?|轻笑道?|嗤笑道?|沉声道?|低声道?|轻声道?|冷声道?|缓声道?|淡声道?|叹道?|喝道?|哼道?|怒道?|斥道?|开口|回道?|应道?|吟道?|朗声道?|慢悠悠地道?|傲然道?|拱手道?|行礼道?|俯身道?|跪地道?|垂首道?|抱拳道?)(?:[^。！？\\r\\n“「『"]{0,10}?)[：:，,]?\\s*[“「『"]([^”」』"\\r\\n]{2,180})[”」』"]`,
+        'gu'
+    );
+
+    const sentences = splitBalancedSentences(prose);
+    for (const rawSent of sentences) {
+        const sent = rawSent.trim();
+        if (!sent || sent.length > 360) continue;
+
+        // Pattern 1: Explicit narration (must be outside quotes and non-hypothetical)
+        if (!SELF_TITLE_NARRATION_REJECT_RE.test(sent)) {
+            explicitRe.lastIndex = 0;
+            let m;
+            while ((m = explicitRe.exec(sent)) !== null) {
+                if (isIndexInsideQuotes(sent, m.index)) continue;
+                const npcId = resolveSpeaker(m[1]);
+                if (!npcId) continue;
+                const isExplicitSelfTermPhrase = Boolean(m[2] || m[4]);
+                const rawTerm = m[2] || m[3] || m[4] || '';
+                const normalized = normalizeSelfTitle(rawTerm);
+                if (!normalized) continue;
+                if (!isExplicitSelfTermPhrase && !isValidExplicitSelfTitleCandidate(normalized, graph)) continue;
+                if (isExplicitSelfTermPhrase && !CURATED_SELF_TITLE_SET.has(normalized)) {
+                    if (SELF_TITLE_OCCUPATION_END_RE.test(normalized) || isDisguise(normalized) || graph.npcs.has(normalized)) continue;
+                }
+                pushItem(npcId, normalized, true, sent);
+            }
+        }
+
+        // Pattern 2: Speaker-attributed direct dialogue
+        speechRe.lastIndex = 0;
+        let sm;
+        while ((sm = speechRe.exec(sent)) !== null) {
+            if (isIndexInsideQuotes(sent, sm.index)) continue;
+            const prefix = sent.slice(0, sm.index + sm[0].indexOf(sm[2]));
+            if (SELF_TITLE_NARRATION_REJECT_RE.test(prefix)) continue;
+            const npcId = resolveSpeaker(sm[1]);
+            if (!npcId) continue;
+            const found = matchDialogueSelfTitle(sm[2]);
+            if (!found) continue;
+            pushItem(npcId, found, false, sent);
+        }
+    }
+
+    return out;
+}
+
+/**
+ * 将已核验的特色自称写回 profile.selfTitle：
+ * - 人工修改过的 selfTitle 受保护，绝不被剧情自动覆盖；
+ * - 显式叙述（X自称「Y」）立即写入；
+ * - 台词观察到的自称需跨 >= 2 楼累计出现（通过 graph._selfTitleCandidates）才写入，防偶发戏称/模仿抖动；
+ * - 对 noNewFacts / metadataOnly 空白轮次可传 allowDialogue:false 仅允许显式叙述写入。
+ */
+export function applyVerifiedSelfTitle(graph, prose, floor, presentNpcs = [], originEvent = null, { allowDialogue = true } = {}) {
+    if (!graph || !prose || !Number.isInteger(floor) || floor < 0) return 0;
+    const items = extractVerifiedSelfTitle(prose, graph, floor, presentNpcs);
+    if (!items.length) return 0;
+    if (!(graph._selfTitleCandidates instanceof Map)) graph._selfTitleCandidates = new Map();
+    let applied = 0;
+
+    for (const item of items) {
+        if (!item.explicit && !allowDialogue) continue;
+        const npc = graph.npcs?.get(item.npcId);
+        if (!npc || graph.isNpcArchived?.(item.npcId) || graph.findExcludedNpc?.(item.npcId)) continue;
+
+        // Protect manual selfTitle edits against automated overwrite
+        const prof = npc.profile;
+        let manualSelfTitleLocked = false;
+        if (prof && !prof.allowUpdates?.includes('selfTitle')) {
+            const revs = Array.isArray(prof.revisions) ? prof.revisions : [];
+            let foundRev = false;
+            for (let i = revs.length - 1; i >= 0; i--) {
+                const rev = revs[i];
+                if (!rev || rev.floor > floor) continue;
+                if ((rev.next && Object.hasOwn(rev.next, 'selfTitle')) || (rev.prev && Object.hasOwn(rev.prev, 'selfTitle'))) {
+                    manualSelfTitleLocked = rev.source === 'manual';
+                    foundRev = true;
+                    break;
+                }
+            }
+            if (!foundRev && prof.baselineSources?.selfTitle === 'manual') {
+                manualSelfTitleLocked = true;
+            }
+        }
+        if (manualSelfTitleLocked) continue;
+
+        const currentTitle = String(graph.getNpcProfileAtFloor?.(item.npcId, floor)?.selfTitle || '').trim();
+        if (currentTitle === item.selfTitle) continue;
+
+        let shouldWrite = Boolean(item.explicit);
+        if (!shouldWrite) {
+            const candKey = `${item.npcId}\x00${item.selfTitle}`;
+            const floors = graph._selfTitleCandidates.get(candKey) || new Set();
+            floors.add(floor);
+            graph._selfTitleCandidates.set(candKey, floors);
+            if (floors.size >= 2) {
+                shouldWrite = true;
+                graph._selfTitleCandidates.delete(candKey);
+            }
+        }
+        if (!shouldWrite) continue;
+
+        const res = graph.updateNpcProfile?.(item.npcId, { selfTitle: item.selfTitle }, {
+            floor,
+            source: 'story',
+            recordRevision: true,
+            allowAbilities: false,
+            ...(originEvent ? { originEvent } : {}),
+            ...(item.evidence ? { proofs: { selfTitle: { quote: item.evidence } } } : {})
+        });
+        if (res?.changed) applied++;
+    }
+    return applied;
+}
+
+const ADDRESS_LIKE_ALIAS_SUFFIX_RE = /(?:师兄|师姐|师弟|师妹|师父|师尊|师叔|师伯|师姑|师母|大人|公子|姑娘|小姐|少爷|少主|先生|夫人|娘子|相公|掌柜|老板|主公|主人|主子|陛下|殿下|王爷|侯爷|世子|娘娘|哥哥|姐姐|弟弟|妹妹|兄长|叔叔|阿姨|大叔|前辈|后辈|学长|学姐|学弟|学妹|老公|老婆|宝贝|亲爱的|笨蛋|傻瓜|蠢货|混蛋|家伙|小子|丫头|小鬼|老东西|狗东西|爱卿|卿家|爱妃|阁下|道友|兄台)$/u;
+const GLOBAL_ALIAS_CUE_RE = /(?:别名|别称|小名|乳名|外号|绰号|昵称|爱称|代号|又名|又叫|也叫|人称|江湖人称|(?:大家|大伙儿?|众人|世人|人们|同事|朋友|家里人)(?:平时)?(?:都)?(?:叫|喊|唤|称呼?))/u;
+
+/**
+ * 判断候选别名是否属于「人与人之间的定向称呼 / 敬称 / 亲属称谓 / 爱称 / 纯对话呼语」，
+ * 若为 true 则应拦截进入全局 aliases / aliasCandidates（改由关系侧 addressAs 承载）。
+ */
+export function isAddressLikeAliasTerm(term, graph = null, ownerId = '', prose = '') {
+    const cleanTerm = typeof term === 'string' ? term.trim() : '';
+    if (!cleanTerm) return false;
+    const lower = cleanTerm.toLowerCase();
+
+    // (a) Already exists as a live interpersonal addressAs in any NPC's relations
+    if (graph?.npcs instanceof Map) {
+        for (const npc of graph.npcs.values()) {
+            if (!npc?.relations || typeof npc.relations !== 'object') continue;
+            for (const rel of Object.values(npc.relations)) {
+                if (!rel || typeof rel !== 'object' || rel.deleted) continue;
+                if (typeof rel.addressAs === 'string' && rel.addressAs.trim().toLowerCase() === lower) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // (b) Matches or ends with interpersonal title / kinship / honorific / pet-name forms
+    if (ADDRESS_LIKE_ALIAS_SUFFIX_RE.test(cleanTerm)) return true;
+
+    // (c) In supplied prose, only appears as direct dialogue vocative or one-sided rename
+    // without any global nickname-definition cue (别名/小名/外号/绰号/又名/人称/大家叫)
+    const proseText = Array.isArray(prose) ? prose.filter(Boolean).join('\n') : String(prose || '');
+    if (proseText && proseText.includes(cleanTerm)) {
+        const esc = cleanTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const hasGlobalCue = proseText.split(/[。！？!\n]/u).some(sent =>
+            sent.includes(cleanTerm) && GLOBAL_ALIAS_CUE_RE.test(sent)
+        );
+        if (!hasGlobalCue) {
+            const vocativeRe = new RegExp(`[“「『"]\\s*${esc}(?:\\s*[，,！!？?……—~～]|\\s*[。.]?\\s*[”」』"])`, 'u');
+            const oneSidedRenameRe = new RegExp(`(?:改口)?(?:称呼?|唤|喊|叫)[^，。！？\\r\\n]{1,12}(?:为|作|一声)?[「“『"]${esc}[」”』"]`, 'u');
+            const outsideDialogue = proseText.replace(/“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)/gu, ' ');
+            if ((vocativeRe.test(proseText) || oneSidedRenameRe.test(proseText)) && !outsideDialogue.includes(cleanTerm)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 

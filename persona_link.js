@@ -26,10 +26,29 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const centerId = floor == null ? graph.activePersonaId : graph.personaIdAtFloor(floor);
     const centerNpc = centerId ? graph.npcs.get(centerId) : null;
     const center = centerNpc ? centerNpc.id : '玩家';
-    const people = new Map([[center,{id:center, name:centerNpc ? (centerNpc.name || centerNpc.id) : '主角',kind:'persona'}]]);
+    const selfTitleOf = (id) => {
+        if (!id || !graph.npcs?.has(id)) return '';
+        const prof = floor == null
+            ? graph.getNpcProfile?.(id)
+            : graph.getNpcProfileAtFloor?.(id, floor);
+        return typeof prof?.selfTitle === 'string' ? prof.selfTitle.trim() : '';
+    };
+    const centerSelfTitle = centerNpc ? selfTitleOf(center) : '';
+    const people = new Map([[center, {
+        id: center,
+        name: centerNpc ? (centerNpc.name || centerNpc.id) : '主角',
+        kind: 'persona',
+        ...(centerSelfTitle && { selfTitle: centerSelfTitle })
+    }]]);
     for (const [id,n] of graph.npcs) {
         if (id === center || n?.isProtagonist || graph.excludedNpcs.has(id) || graph.isNpcArchived?.(id)) continue;
-        people.set(id, {id,name:n.name || id,kind:'npc'});
+        const st = selfTitleOf(id);
+        people.set(id, {
+            id,
+            name: n.name || id,
+            kind: 'npc',
+            ...(st && { selfTitle: st })
+        });
     }
     const relations = [];
     for (const from of [...people.keys()]) {
@@ -59,6 +78,85 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
         }
     }
     return {chatId,centerId:center,people:[...people.values()],relations,maxFloor,asOf:floor,stamp};
+}
+
+/**
+ * Author-side read-only projection of one character's self-appellation and
+ * directed interpersonal address forms (outgoing: npc -> target; incoming: from -> npc),
+ * sourced directly from `profile.selfTitle` and `relations[target].addressAs`.
+ */
+export function listAddressFormsForNpc(graph, npcId, floor = null) {
+    if (!graph || !npcId) return { selfTitle: '', outgoing: [], incoming: [] };
+    const resolved = graph.npcs?.has(npcId) ? npcId : (graph.resolveNpcId?.(npcId) || '');
+    if (!resolved || !graph.npcs?.has(resolved)) {
+        return { selfTitle: '', outgoing: [], incoming: [] };
+    }
+    const hasFloor = floor != null && floor !== '' && Number.isFinite(Number(floor));
+    const cutoff = hasFloor ? Math.max(0, Math.floor(Number(floor))) : Infinity;
+    const prof = hasFloor
+        ? graph.getNpcProfileAtFloor?.(resolved, cutoff)
+        : graph.getNpcProfile?.(resolved);
+    const selfTitle = typeof prof?.selfTitle === 'string' ? prof.selfTitle.trim() : '';
+    const activeProtagId = hasFloor
+        ? (graph.personaIdAtFloor?.(cutoff) || graph.activePersonaId || null)
+        : (graph.activePersonaId || null);
+
+    const isSkipped = (id) => {
+        if (!id || id === resolved || id.startsWith('@user:')) return true;
+        if (graph.excludedNpcs?.has(id) || graph.findExcludedNpc?.(id)) return true;
+        if (graph.archivedNpcs?.has(id) || graph.isNpcArchived?.(id)) return true;
+        const npc = graph.npcs?.get(id);
+        if (npc?.isProtagonist && activeProtagId && id !== activeProtagId) return true;
+        return false;
+    };
+
+    const outgoing = [];
+    const outEdges = graph.getNpcRelationsAtFloor?.(resolved, cutoff) || {};
+    for (const [target, rel] of Object.entries(outEdges)) {
+        if (isSkipped(target)) continue;
+        const addressAs = typeof rel?.addressAs === 'string' ? rel.addressAs.trim() : '';
+        if (!addressAs) continue;
+        const targetNpc = graph.npcs?.get(target);
+        const targetLabel = (targetNpc?.name && targetNpc.name.trim())
+            ? targetNpc.name.trim()
+            : (plainPersonaName(target) || target);
+        outgoing.push({
+            target,
+            targetLabel,
+            addressAs,
+            kind: typeof rel.kind === 'string' ? rel.kind : '',
+            stance: typeof rel.stance === 'string' ? rel.stance : '',
+            updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
+        });
+    }
+    outgoing.sort((a, b) => ((b.updatedAtMsg ?? -1) - (a.updatedAtMsg ?? -1)) || a.targetLabel.localeCompare(b.targetLabel, 'zh'));
+
+    const incoming = [];
+    const resolvedNpc = graph.npcs.get(resolved);
+    const resolvedIsActiveProtag = Boolean(resolvedNpc?.isProtagonist && (!activeProtagId || activeProtagId === resolved));
+    for (const [from, fromNpc] of graph.npcs) {
+        if (isSkipped(from)) continue;
+        const fromEdges = graph.getNpcRelationsAtFloor?.(from, cutoff) || {};
+        const rel = Object.hasOwn(fromEdges, resolved)
+            ? fromEdges[resolved]
+            : (resolvedIsActiveProtag && Object.hasOwn(fromEdges, '玩家') ? fromEdges['玩家'] : null);
+        const addressAs = typeof rel?.addressAs === 'string' ? rel.addressAs.trim() : '';
+        if (!addressAs) continue;
+        const fromLabel = (fromNpc?.name && fromNpc.name.trim())
+            ? fromNpc.name.trim()
+            : (plainPersonaName(from) || from);
+        incoming.push({
+            from,
+            fromLabel,
+            addressAs,
+            kind: typeof rel.kind === 'string' ? rel.kind : '',
+            stance: typeof rel.stance === 'string' ? rel.stance : '',
+            updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
+        });
+    }
+    incoming.sort((a, b) => ((b.updatedAtMsg ?? -1) - (a.updatedAtMsg ?? -1)) || a.fromLabel.localeCompare(b.fromLabel, 'zh'));
+
+    return { selfTitle, outgoing, incoming };
 }
 
 function activeKnowledgeSet(graph, npcId, cutoff) {

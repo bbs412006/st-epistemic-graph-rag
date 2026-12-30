@@ -234,15 +234,45 @@
 #eg-memory-panel .egm-rc-pending button {color:var(--egm-warn)}
 
 .egm-rc-side {display:grid;grid-template-columns:minmax(0,1fr);min-width:0;gap:8px}
-.egm-rc-heading {gap:9px}
+.egm-rc-heading {gap:6px 9px;flex-wrap:wrap}
 .egm-rc-heading .egm-subhead {white-space:nowrap}
+.egm-rc-focus-meta {
+    display:inline-flex;
+    align-items:center;
+    flex-wrap:wrap;
+    justify-content:flex-end;
+    gap:4px 6px;
+    min-width:0;
+    max-width:100%;
+}
+.egm-rc-focus-name {
+    font-size:12px;
+    font-weight:600;
+    color:var(--egm-ink);
+    max-width:100%;
+    overflow-wrap:anywhere;
+}
+.egm-rc-self-title {
+    display:inline-flex;
+    align-items:center;
+    padding:1px 7px;
+    border-radius:999px;
+    font-size:11.5px;
+    line-height:1.35;
+    font-weight:600;
+    color:var(--egm-accent);
+    border:1px solid color-mix(in srgb,var(--egm-accent) 42%,var(--egm-line));
+    background:color-mix(in srgb,var(--egm-accent) 12%,var(--egm-field));
+    max-width:100%;
+    overflow-wrap:anywhere;
+}
 #eg-memory-panel .egm-rc-heading [data-rc="profile"] {
     border:0;
     background:transparent;
     color:var(--egm-accent);
     padding:2px;
     min-height:26px;
-    max-width:65%;
+    max-width:100%;
     gap:3px;
 }
 .egm-rc-list,.egm-rc-empty {
@@ -282,7 +312,8 @@
 .egm-rc-direction b {font-size:13.5px;font-weight:600;letter-spacing:.015em;min-width:0}
 .egm-rc-direction .egm-ico {font-size:17px;color:var(--rc-hue);flex:none}
 .egm-rc-kind,
-.egm-rc-pol {
+.egm-rc-pol,
+.egm-rc-addr {
     display:inline-flex;
     align-items:center;
     font-size:11.5px;
@@ -293,6 +324,11 @@
     color:var(--rc-pol,var(--egm-accent));
     border:1px solid color-mix(in srgb,var(--rc-pol,var(--egm-accent)) 36%,transparent);
     background:color-mix(in srgb,var(--rc-pol,var(--egm-accent)) 12%,transparent);
+}
+.egm-rc-addr {
+    color:var(--egm-accent);
+    border-color:color-mix(in srgb,var(--egm-accent) 42%,var(--egm-line));
+    background:color-mix(in srgb,var(--egm-accent) 12%,transparent);
 }
 .egm-rc-pol {
     font-size:11px;
@@ -409,7 +445,7 @@
     .egm-rc-record {padding:9px 9px 10px}
     .egm-rc-row,.egm-rc-direction {gap:5px}
     .egm-rc-direction b {font-size:12.5px}
-    .egm-rc-stance {font-size:11.5px;padding-inline:5px}
+    .egm-rc-stance,.egm-rc-self-title,.egm-rc-addr {font-size:11px;padding-inline:5px}
     .egm-rc-record .egm-rc-medal {width:20px;height:20px}
     #eg-memory-panel .egm-rc-floor {font-size:11px}
     #eg-memory-panel .egm-rc-record p {font-size:12px;line-height:1.6;margin-top:5px}

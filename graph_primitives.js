@@ -59,12 +59,30 @@ export function isGenericTitleAlias(alias) {
     return GENERIC_TITLE_PATTERN.test(trimmed);
 }
 
-export const PROFILE_FIELDS = ['role', 'appearance', 'status', 'publicTraits', 'privateTraits', 'identity', 'affiliation', 'health', 'items'];
+export const PROFILE_FIELDS = ['role', 'appearance', 'status', 'publicTraits', 'privateTraits', 'identity', 'affiliation', 'health', 'items', 'selfTitle'];
 export const MAX_REJECTED_ALIASES = 50;
+
+const ORDINARY_SELF_TITLE_RE = /^(?:我|我们|本人|自己|主角|玩家|他|她|它|你|您|i)$/iu;
 
 export function sanitizeProfileText(val, maxLen = 160) {
     if (typeof val !== 'string') return '';
     return val.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+export function sanitizeSelfTitle(val) {
+    if (typeof val !== 'string') return '';
+    const stripped = val
+        .replace(/^[\s“”「」『』"'《》<>]+|[\s“”「」『』"'《》<>]+$/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!stripped || ORDINARY_SELF_TITLE_RE.test(stripped)) return '';
+    if (/[<>\r\n。！？；;?!]/u.test(stripped)) return '';
+    return stripped.slice(0, 16).trim();
+}
+
+export function sanitizeProfileField(key, val) {
+    if (key === 'selfTitle') return sanitizeSelfTitle(val);
+    return sanitizeProfileText(val);
 }
 
 export function createNullDict() {
@@ -86,6 +104,7 @@ export function emptyNpcProfile() {
         status: '',
         publicTraits: '',
         privateTraits: '',
+        selfTitle: '',
         loreSeeded: false,
         loreEntryHash: '',
         updatedAtMsg: null,
@@ -130,7 +149,7 @@ export function normalizeLoreStages(rawStages) {
         if (unlocked && raw.fields && typeof raw.fields === 'object') {
             const cleanFields = {};
             for (const key of PROFILE_FIELDS) {
-                const v = sanitizeProfileText(raw.fields[key]);
+                const v = sanitizeProfileField(key, raw.fields[key]);
                 if (v) cleanFields[key] = v;
             }
             if (Object.keys(cleanFields).length) fields = cleanFields;
@@ -158,7 +177,7 @@ export function normalizeLoreStages(rawStages) {
 export function cloneNpcProfile(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const out = emptyNpcProfile();
-    for (const k of PROFILE_FIELDS) out[k] = sanitizeProfileText(raw[k]);
+    for (const k of PROFILE_FIELDS) out[k] = sanitizeProfileField(k, raw[k]);
     out.loreSeeded = Boolean(raw.loreSeeded);
     if (typeof raw.reviewStamp==='string' && /^\d+:[0-9a-f]{1,8}$/u.test(raw.reviewStamp))
         out.reviewStamp=raw.reviewStamp;
@@ -262,14 +281,14 @@ export function repairProfileHeadings(profile) {
 export function resolveProfileRevisionNext(allRevsSorted, revIdx, field, currentFieldVal) {
     const rev = allRevsSorted[revIdx];
     if (rev?.next && hasOwn(rev.next, field)) {
-        return rev.next[field] === null ? '' : sanitizeProfileText(rev.next[field]);
+        return rev.next[field] === null ? '' : sanitizeProfileField(field, rev.next[field]);
     }
     for (let j = revIdx + 1; j < allRevsSorted.length; j++) {
         if (allRevsSorted[j]?.prev && hasOwn(allRevsSorted[j].prev, field)) {
-            return sanitizeProfileText(allRevsSorted[j].prev[field]);
+            return sanitizeProfileField(field, allRevsSorted[j].prev[field]);
         }
     }
-    return sanitizeProfileText(currentFieldVal);
+    return sanitizeProfileField(field, currentFieldVal);
 }
 
 export function computeProfileStateFromRevisions(prof, survivingRevs, { rebase = false } = {}) {
@@ -278,7 +297,7 @@ export function computeProfileStateFromRevisions(prof, survivingRevs, { rebase =
     const values = {};
     for (const k of PROFILE_FIELDS) {
         const firstIdx = allSorted.findIndex(r => r?.prev && hasOwn(r.prev, k));
-        values[k] = firstIdx >= 0 ? sanitizeProfileText(allSorted[firstIdx].prev[k]) : sanitizeProfileText(prof?.[k]);
+        values[k] = firstIdx >= 0 ? sanitizeProfileField(k, allSorted[firstIdx].prev[k]) : sanitizeProfileField(k, prof?.[k]);
     }
     const rebased = [];
     for (let i = 0; i < allSorted.length; i++) {

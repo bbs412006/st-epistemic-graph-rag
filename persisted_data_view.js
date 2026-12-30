@@ -1,6 +1,6 @@
 // Pure read-only projection of all persisted Haro data for the Data Explorer UI.
 // Zero SillyTavern runtime imports and strictly masks all credentials / API keys.
-import { PROFILE_FIELDS } from './graph_primitives.js';
+import { PROFILE_FIELDS, sanitizeSelfTitle } from './graph_primitives.js';
 
 const SOURCE_TYPE_LABELS = {
     ACTOR: '亲身经历',
@@ -99,6 +99,7 @@ function summarizeApi(kind, cfg = {}, keyState = '') {
 
 const PROFILE_FIELD_LABELS = {
     identity: '身份',
+    selfTitle: '自我称谓',
     role: '职业与职务',
     affiliation: '所属势力',
     appearance: '外貌与穿戴',
@@ -133,9 +134,10 @@ function buildActorsSection(graph) {
             }
         }
         const profile = npc.profile || {};
+        const selfTitle = sanitizeSelfTitle(profile.selfTitle);
         const profilePairs = [];
         for (const key of (Array.isArray(PROFILE_FIELDS) ? PROFILE_FIELDS : [])) {
-            const v = profile[key];
+            const v = key === 'selfTitle' ? selfTitle : profile[key];
             if (typeof v === 'string' && v.trim()) {
                 profilePairs.push({
                     key,
@@ -171,6 +173,7 @@ function buildActorsSection(graph) {
             isProtagonist: Boolean(npc.isProtagonist || (activePersonaId && id === activePersonaId)),
             archived: Boolean(npc.archived || archivedSet.has(id)),
             aliases: Array.isArray(npc.aliases) ? [...npc.aliases] : [],
+            selfTitle,
             abilities: Array.isArray(npc.abilities) ? [...npc.abilities] : [],
             heldCount,
             forgottenCount,
@@ -198,6 +201,7 @@ function buildActorsSection(graph) {
             name: actor.name || pid,
             active: pid === activePersonaId,
             aliases: Array.isArray(actor.aliases) ? [...actor.aliases] : [],
+            selfTitle: sanitizeSelfTitle(actor.profile?.selfTitle),
             knowledgeCount,
             relationCount: actor.relations ? Object.keys(actor.relations).length : 0
         });

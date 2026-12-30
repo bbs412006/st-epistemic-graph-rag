@@ -11,6 +11,13 @@ import { isGenericTitleAlias } from './graph_primitives.js';
 import { DEFAULT_LORE_PROFILE_RULES, interpolatePromptTemplate } from './prompt_registry.js';
 import { formatNumberedProse } from './sentence_anchor.js';
 import { inferRelationPolarity, normalizeRelationPolarity } from './relation_history.js';
+import { cleanAddressForm, isAddressLikeAliasTerm, normalizeSelfTitle } from './relation_evidence.js';
+
+function normalizeLoreSelfTitle(raw) {
+    if (typeof raw !== 'string') return '';
+    const primary = raw.replace(/[（(][^）)]{1,40}[）)]\s*$/u, '').trim();
+    return normalizeSelfTitle(primary, { maxLen: 16 });
+}
 
 const MECHANISM_ZH_TITLE_RE = /(?:思维链|状态栏|变量(?:表|规则|初始化)?|大总结|阶段摘要|事件｜|未决定事项|抽签池|立绘(?:展示|触发)?|插图规则|前端美化|正则规则|格式规范|输出格式|系统指令|行动选项|合理性审查)/;
 const MECHANISM_EN_TITLE_RE = /(?:^|[\s·_\/\-【\[])(?:cot|mvu|initvar|system|prompt|rule|format|schema|script|style|css|html|ui|summary)(?:$|[\s·_\/\-】\]])/i;
@@ -409,19 +416,26 @@ export function extractStageLocalFields(npcName, stageRawText, { userName = '', 
         身份: 'identity', 出身: 'identity', 身世: 'identity', 定位: 'identity',
         职业: 'role', 职务: 'role', 职位: 'role', 职称: 'role', 头衔: 'role',
         所属势力: 'affiliation', 势力: 'affiliation', 阵营: 'affiliation', 组织: 'affiliation', 所属: 'affiliation',
+        自称: 'selfTitle', 自我称谓: 'selfTitle', 第一人称自称: 'selfTitle', 第一人称: 'selfTitle',
         外貌: 'appearance', 装扮: 'appearance', 穿戴: 'appearance', 服饰: 'appearance', 形象: 'appearance',
         性格: 'publicTraits', 公开印象: 'publicTraits', 印象: 'publicTraits', 态度: 'publicTraits', 表现: 'publicTraits',
         处境: 'status', 状态: 'status', 现状: 'status', 近况: 'status', 当前处境: 'status',
         私密: 'privateTraits', 隐私: 'privateTraits', 内心: 'privateTraits', 秘密: 'privateTraits', 底细: 'privateTraits', 内在底细: 'privateTraits'
     };
-    const keyRe = new RegExp(`^(?:[•\\-*·【\\[]\\s*)?(${Object.keys(labelMap).join('|')})\\s*[：:】\\]][ \\t]*(.{2,140})$`, 'u');
+    const keyRe = new RegExp(`^(?:[•\\-*·【\\[]\\s*)?(${Object.keys(labelMap).join('|')})\\s*[：:】\\]][ \\t]*(.{1,140})$`, 'u');
     for (const line of cleanedLines) {
         const m = keyRe.exec(line);
         if (!m) continue;
         const field = labelMap[m[1]];
-        const val = m[2].replace(/[*_`]/g, '').trim().slice(0, 140);
-        if (!field || !val || isProfileHeading(val) || STAGE_GATED_LINE_RE.test(val)) continue;
-        if (!out[field]) out[field] = val;
+        const rawVal = m[2].replace(/[*_`]/g, '').trim().slice(0, 140);
+        if (!field || !rawVal || isProfileHeading(rawVal) || STAGE_GATED_LINE_RE.test(rawVal)) continue;
+        if (field === 'selfTitle') {
+            const norm = normalizeLoreSelfTitle(rawVal);
+            if (norm && !out.selfTitle) out.selfTitle = norm;
+            continue;
+        }
+        if (rawVal.length < 2) continue;
+        if (!out[field]) out[field] = rawVal;
     }
     return out;
 }
@@ -502,9 +516,15 @@ function partitionLore(rawText, gatedEntry=false) {
             const trigger=stage[0].match(/^(?:解锁条件|触发条件|触发)[：:]\s*([^，,；;。！？<>“”「」]{4,88})[。！]?$/u)?.[1];
             if (trigger && !stage.slice(1).some(line=>STAGE_GATED_LINE_RE.test(line))) {
                 for (const row of stage.slice(1)) {
-                    const m=/^(职业|职务|外貌|性格|公开印象|处境|状态)[：:]\s*([^<>{}]{2,80})$/u.exec(row);
+                    const m=/^(职业|职务|外貌|性格|公开印象|处境|状态|自称)[：:]\s*([^<>{}]{1,80})$/u.exec(row);
                     if(!m || /秘密|私下|隐藏|暗中|底细|隐瞒|真实身份|尚未|将会|也许|可能|如果/.test(m[2])) continue;
-                    strictFields[({职业:'role',职务:'role',外貌:'appearance',性格:'publicTraits',公开印象:'publicTraits',处境:'status',状态:'status'})[m[1]]]=m[2];
+                    const key=({职业:'role',职务:'role',外貌:'appearance',性格:'publicTraits',公开印象:'publicTraits',处境:'status',状态:'status',自称:'selfTitle'})[m[1]];
+                    if (key==='selfTitle') {
+                        const norm=normalizeLoreSelfTitle(m[2]);
+                        if (norm) strictFields.selfTitle=norm;
+                    } else if (m[2].length>=2) {
+                        strictFields[key]=m[2];
+                    }
                 }
                 if (Object.keys(strictFields).length) {
                     literalValid = true;
@@ -659,22 +679,44 @@ export function extractHeuristicRelationsFromLore(npcName, combinedText) {
             continue;
         }
 
-        // Pattern 1b: Explicit address-form line or clause in lorebook: 对X称呼：阿昭 / 称呼X为“阿昭”
-        const explicitAddr = /(?:^|[。；;•\-*·【\[\s])(?:对([\p{L}\d·{}]{2,18}?)的?称呼\s*[：:】\]][ \t]*[「“『"]?([^」”』"，。！？；\r\n]{1,16})[」”』"]?|称呼([\p{L}\d·{}]{2,18}?)(?:为|作)[「“『"]?([^」”』"，。！？；\r\n]{1,16})[」”』"]?)(?:[。；;]|$)/u.exec(line);
-        if (explicitAddr) {
-            const rawT = explicitAddr[1] || explicitAddr[3];
-            const rawA = (explicitAddr[2] || explicitAddr[4] || '').trim();
-            const target = cleanLoreRelationTarget(rawT, npcName);
-            if (target && rawA) {
-                const existing = results.find(r => r.target.toLowerCase() === target.toLowerCase());
-                if (existing) existing.addressAs = rawA.slice(0, 16);
-                else if (results.length < 6) {
-                    seen.add(target.toLowerCase());
-                    results.push({ target, kind: '', stance: '', polarity: '', note: '', addressAs: rawA.slice(0, 16) });
+        // Pattern 1b & 1c: Explicit outgoing & incoming address-form clauses (supports multiple clauses per line separated by ；/;/。)
+        const addrClauses = line.split(/[。；;]+/u).map(s => s.trim()).filter(Boolean);
+        let matchedAddrClause = false;
+        for (const clause of addrClauses) {
+            const explicitAddr = /(?:^|[，,\s•\-*·【\[])(?:对([\p{L}\d·{}]{2,18}?)的?称呼\s*[：:】\]][ \t]*[「“『"]?([^」”』"，。！？；;：:\r\n]{1,16})[」”』"]?|(?<!自)称呼?([\p{L}\d·{}]{2,18}?)(?:为|作)\s*[：:]?\s*[「“『"]?([^」”』"，。！？；;：:\r\n]{1,16})[」”』"]?)$/u.exec(clause);
+            if (explicitAddr) {
+                const rawT = explicitAddr[1] || explicitAddr[3];
+                const rawA = cleanAddressForm(explicitAddr[2] || explicitAddr[4] || '');
+                const target = cleanLoreRelationTarget(rawT, npcName);
+                if (target && rawA) {
+                    const existing = results.find(r => r.direction !== 'incoming' && r.target.toLowerCase() === target.toLowerCase());
+                    if (existing) existing.addressAs = rawA.slice(0, 16);
+                    else if (results.length < 8) {
+                        seen.add(target.toLowerCase());
+                        results.push({ target, kind: '', stance: '', polarity: '', note: '', addressAs: rawA.slice(0, 16) });
+                    }
+                    matchedAddrClause = true;
+                }
+                continue;
+            }
+            const reverseAddr = /(?:^|[，,\s•\-*·【\[])(?:([\p{L}\d·{}]{2,18}?)(?:平时|常|习惯|私下)?(?:(?<!自)称呼?其(?:为|作)\s*[：:]?\s*|(?<!自)称呼?[他她](?:为|作)\s*[：:]?\s*|(?:叫|喊|唤)[他她](?:作|为)?\s*[：:]?\s*|对[他她其]的?称呼\s*[：:】\]][ \t]*)|被([\p{L}\d·{}]{2,18}?)(?:称呼?为|称作|叫做|叫作|唤作|喊作)\s*[：:]?\s*)[「“『"]?([^」”』"，。！？；;：:\r\n]{1,16})[」”』"]?$/u.exec(clause);
+            if (reverseAddr) {
+                const rawFrom = reverseAddr[1] || reverseAddr[2];
+                const rawA = cleanAddressForm(reverseAddr[3] || '');
+                const fromTarget = cleanLoreRelationTarget(rawFrom, npcName);
+                if (fromTarget && rawA) {
+                    const inKey = `in:${fromTarget.toLowerCase()}`;
+                    const existingIn = results.find(r => r.direction === 'incoming' && r.target.toLowerCase() === fromTarget.toLowerCase());
+                    if (existingIn) existingIn.addressAs = rawA.slice(0, 16);
+                    else if (!seen.has(inKey) && results.length < 8) {
+                        seen.add(inKey);
+                        results.push({ target: fromTarget, direction: 'incoming', kind: '', stance: '', polarity: '', note: '', addressAs: rawA.slice(0, 16) });
+                    }
+                    matchedAddrClause = true;
                 }
             }
-            continue;
         }
+        if (matchedAddrClause) continue;
 
         // Pattern 2: Bond-role labeled line: 师尊：陆沉（敬畏） / 室友：苏青（关系不错）
         const bondLine = LORE_REL_BOND_LINE_RE.exec(line);
@@ -727,6 +769,7 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
         identity: '',
         role: '',
         affiliation: '',
+        selfTitle: '',
         appearance: '',
         status: '',
         publicTraits: '',
@@ -737,8 +780,8 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
     };
     if (!text.trim()) return out;
 
-    const findField = (labels) => {
-        const re = new RegExp(`(?:^|[\\n\\r•\\-*·【\\[])\\s*(?:${labels})\\s*[：:】\\]][ \\t]*([^\\n\\r]{2,140})`, 'i');
+    const findField = (labels, minLen = 2) => {
+        const re = new RegExp(`(?:^|[\\n\\r•\\-*·【\\[])\\s*(?:${labels})\\s*[：:】\\]][ \\t]*([^\\n\\r]{${minLen},140})`, 'i');
         const m = re.exec(text);
         if (!m) return '';
         const val = m[1].replace(/[*_`]/g, '').trim().slice(0, 140);
@@ -755,13 +798,20 @@ export function heuristicExtractProfileFromLore(npcName, combinedText) {
         out.role=structured.role;
     }
     if (structured.affiliation) out.affiliation=structured.affiliation;
+
+    const rawSelfTitle = findField('自称|自我称谓|第一人称自称|第一人称', 1);
+    if (rawSelfTitle) {
+        out.selfTitle = normalizeLoreSelfTitle(rawSelfTitle);
+    }
+
     // Alias and ability evidence keeps the stricter single-line syntax.
-    const rawAliases = findField('别名|别称|外号|小名|称呼|昵称|代号|Alias|Nickname');
+    // Deliberately exclude 「称呼」 from aliases so interpersonal address forms stay on relations[].addressAs.
+    const rawAliases = findField('别名|别称|外号|小名|昵称|代号|Alias|Nickname');
     if (rawAliases) {
         out.aliases = rawAliases
             .split(/[,，、/／;；\s]+/)
             .map(s => s.replace(/^["'「『（(]+|["'」』）)]+$/g, '').trim())
-            .filter(s => s && s.length <= 20 && s.toLowerCase() !== String(npcName || '').trim().toLowerCase() && !isGenericTitleAlias(s))
+            .filter(s => s && s.length <= 20 && s.toLowerCase() !== String(npcName || '').trim().toLowerCase() && !isGenericTitleAlias(s) && !isAddressLikeAliasTerm(s))
             .slice(0, 6);
     }
 
@@ -795,8 +845,16 @@ export function localBackfillProfile(ctx,npcName,match) {
         const desc=card.data?.description || card.description;
         const traits=card.data?.personality || card.personality;
         if (typeof desc==='string' && !MECHANISM_BODY_RE.test(desc)) {
-            const fields=staticProfileFields(personSection(stripStageGatedLoreSections(desc),npcName),{structured:true});
+            const scopedDesc = personSection(stripStageGatedLoreSections(desc), npcName);
+            const fields=staticProfileFields(scopedDesc,{structured:true});
             for (const [key,value] of Object.entries(fields)) out[key] ??= value;
+            if (!out.selfTitle) {
+                const m = /(?:^|[\n\r•\-*·【\[])\s*(?:自称|自我称谓|第一人称自称|第一人称)\s*[：:】\]][ \t]*([^\n\r]{1,80})/iu.exec(scopedDesc);
+                if (m && !STAGE_GATED_LINE_RE.test(m[1])) {
+                    const norm = normalizeLoreSelfTitle(m[1].replace(/[*_`]/g, '').trim());
+                    if (norm) out.selfTitle = norm;
+                }
+            }
         }
         if (!out.publicTraits && typeof traits==='string' && !MECHANISM_BODY_RE.test(traits)) {
             const text=stripStageGatedLoreSections(traits);
@@ -813,9 +871,9 @@ export function extractLocalLoreSeed(ctx, npcName, aliases = [], entries = [], {
     const resolvedLoreText = resolveLorePlaceholders(match.combinedText, { userName, charName });
     const extracted = heuristicExtractProfileFromLore(cleanName, resolvedLoreText);
     const cardFields = localBackfillProfile(ctx, cleanName, match);
-    const fields = ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits'];
+    const fields = ['identity', 'role', 'affiliation', 'selfTitle', 'appearance', 'status', 'publicTraits', 'privateTraits'];
     const usedVals = () => fields.map(k => extracted[k]).filter(Boolean);
-    for (const key of ['role', 'identity', 'affiliation', 'appearance', 'publicTraits']) {
+    for (const key of ['role', 'identity', 'affiliation', 'selfTitle', 'appearance', 'publicTraits']) {
         if (!extracted[key] && cardFields[key] && !usedVals().includes(cardFields[key])) extracted[key] = cardFields[key];
     }
     if (!extracted.relations?.length) {
@@ -863,10 +921,15 @@ export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor
         if (!raw || typeof raw !== 'object') continue;
         const targetRaw = typeof raw.target === 'string' ? raw.target.trim() : '';
         if (!targetRaw) continue;
-        const target = targetGraph.resolveRelationTarget?.(targetRaw, lookupFloor) || targetGraph.resolveNpcId?.(targetRaw);
-        if (!target || target === owner || !targetGraph.npcs.has(target)) continue;
-        if (targetGraph.findExcludedNpc?.(target) || targetGraph.isNpcArchived?.(target)) continue;
-        const existingRec = npc.relations?.[target];
+        const counterpart = targetGraph.resolveRelationTarget?.(targetRaw, lookupFloor) || targetGraph.resolveNpcId?.(targetRaw);
+        if (!counterpart || counterpart === owner || !targetGraph.npcs.has(counterpart)) continue;
+        if (targetGraph.findExcludedNpc?.(counterpart) || targetGraph.isNpcArchived?.(counterpart)) continue;
+        const isIncoming = raw.direction === 'incoming';
+        const edgeFrom = isIncoming ? counterpart : owner;
+        const edgeTo = isIncoming ? owner : counterpart;
+        const fromNpc = targetGraph.npcs.get(edgeFrom);
+        if (!fromNpc) continue;
+        const existingRec = fromNpc.relations?.[edgeTo];
         const existingRevs = Array.isArray(existingRec?.revisions) ? existingRec.revisions : [];
         if (existingRevs.some(rev => rev && rev.source === 'manual' && rev.remove)) continue;
         const higherFields = new Set();
@@ -883,21 +946,24 @@ export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor
             }
         }
         const patch = {};
-        if (typeof raw.kind === 'string' && raw.kind.trim() && !higherFields.has('kind')) patch.kind = raw.kind.trim().slice(0, 24);
-        if (typeof raw.stance === 'string' && raw.stance.trim() && !higherFields.has('stance')) patch.stance = raw.stance.trim().slice(0, 40);
-        if (typeof raw.polarity === 'string' && raw.polarity.trim() && !higherFields.has('polarity')) patch.polarity = raw.polarity.trim();
-        if (typeof raw.trust === 'string' && raw.trust.trim() && !higherFields.has('trust')) patch.trust = raw.trust.trim().slice(0, 24);
-        if (typeof raw.addressAs === 'string' && raw.addressAs.trim() && !higherFields.has('addressAs')) patch.addressAs = raw.addressAs.trim().slice(0, 16);
-        if (typeof raw.note === 'string' && raw.note.trim() && !higherFields.has('note')) patch.note = raw.note.trim().slice(0, 120);
+        if (!isIncoming) {
+            if (typeof raw.kind === 'string' && raw.kind.trim() && !higherFields.has('kind')) patch.kind = raw.kind.trim().slice(0, 24);
+            if (typeof raw.stance === 'string' && raw.stance.trim() && !higherFields.has('stance')) patch.stance = raw.stance.trim().slice(0, 40);
+            if (typeof raw.polarity === 'string' && raw.polarity.trim() && !higherFields.has('polarity')) patch.polarity = raw.polarity.trim();
+            if (typeof raw.trust === 'string' && raw.trust.trim() && !higherFields.has('trust')) patch.trust = raw.trust.trim().slice(0, 24);
+            if (typeof raw.note === 'string' && raw.note.trim() && !higherFields.has('note')) patch.note = raw.note.trim().slice(0, 120);
+        }
+        const cleanedAddr = typeof raw.addressAs === 'string' ? cleanAddressForm(raw.addressAs) : '';
+        if (cleanedAddr && !higherFields.has('addressAs')) patch.addressAs = cleanedAddr.slice(0, 16);
         if (!patch.kind && !patch.stance && !patch.trust && !patch.addressAs && !patch.note) continue;
-        const current = targetGraph.getNpcRelationsAtFloor?.(owner, writeFloor, false)?.[target];
+        const current = targetGraph.getNpcRelationsAtFloor?.(edgeFrom, writeFloor, false)?.[edgeTo];
         if (current &&
             (!patch.kind || (current.kind || '') === patch.kind) &&
             (!patch.stance || (current.stance || '') === patch.stance) &&
             (!patch.trust || (current.trust || '') === patch.trust) &&
             (!patch.addressAs || (current.addressAs || '') === patch.addressAs) &&
             (!patch.note || (current.note || '') === patch.note)) continue;
-        const res = targetGraph._writeRelation?.(owner, target, patch, {
+        const res = targetGraph._writeRelation?.(edgeFrom, edgeTo, patch, {
             floor: writeFloor,
             originEvent: null,
             source: 'lorebook'
@@ -1018,7 +1084,7 @@ function extractBestJsonObject(raw, predicate = null) {
 }
 
 export function parseLoreProfileResponse(rawText, npcName = '', { userName = '', charName = '' } = {}) {
-    const isProfileObj = (obj) => ['identity', 'role', 'affiliation', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities', 'relations']
+    const isProfileObj = (obj) => ['identity', 'role', 'affiliation', 'selfTitle', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities', 'relations']
         .some(k => Object.hasOwn(obj, k));
     const parsed = extractBestJsonObject(rawText, isProfileObj);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
@@ -1031,7 +1097,7 @@ export function parseLoreProfileResponse(rawText, npcName = '', { userName = '',
     };
     const cleanList = (arr, filterGeneric = false) => (Array.isArray(arr) ? arr : [])
         .map(v => (typeof v === 'string' ? resolveText(v).trim() : ''))
-        .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || !isGenericTitleAlias(v)))
+        .filter(v => v && v.length <= 24 && v.toLowerCase() !== String(npcName || '').trim().toLowerCase() && (!filterGeneric || (!isGenericTitleAlias(v) && !isAddressLikeAliasTerm(v))))
         .slice(0, 8);
     const relations = [];
     const seenRel = new Set();
@@ -1045,18 +1111,20 @@ export function parseLoreProfileResponse(rawText, npcName = '', { userName = '',
             const kind = cleanStr(raw.kind).slice(0, 24);
             const stance = cleanStr(raw.stance).slice(0, 40);
             const trust = cleanStr(raw.trust).slice(0, 24);
+            const addressAs = cleanAddressForm(resolveText(raw.addressAs || '')).slice(0, 16);
             const note = cleanStr(raw.note).slice(0, 96);
-            if (!kind && !stance && !trust && !note) continue;
-            if (STAGE_GATED_LINE_RE.test(`${kind} ${stance} ${note}`)) continue;
+            if (!kind && !stance && !trust && !addressAs && !note) continue;
+            if (STAGE_GATED_LINE_RE.test(`${kind} ${stance} ${note} ${addressAs}`)) continue;
             const polarity = normalizeRelationPolarity(raw.polarity) || inferRelationPolarity({ kind, stance, trust, note });
             seenRel.add(tKey);
-            relations.push({ target, kind, stance, polarity, trust, note });
+            relations.push({ target, kind, stance, polarity, trust, ...(addressAs ? { addressAs } : {}), note });
         }
     }
     return {
         identity: cleanStr(parsed.identity),
         role: cleanStr(parsed.role),
         affiliation: cleanStr(parsed.affiliation),
+        selfTitle: normalizeLoreSelfTitle(resolveText(parsed.selfTitle || '')),
         appearance: cleanStr(parsed.appearance),
         status: cleanStr(parsed.status),
         publicTraits: cleanStr(parsed.publicTraits),
@@ -1108,8 +1176,8 @@ export function buildLoreStageExtractMessages(npcName, stageLabel, stageRawText,
         '你是角色分阶段世界书设定提取器。角色现已进入指定阶段，请仅从「该阶段世界书正文」中提取该阶段**新增或发生变化**的档案字段与关系，保留简明客观表述。',
         '规则：',
         '1. 只提取该阶段正文明确提到的变化项（未提及的字段留空字符串 ""），不要重复编造未写出的信息，也不要生成 abilities/aliases。',
-        '2. 外貌变化只摘录本阶段新增的装扮/形象特征；内在底细/秘密放 privateTraits，公开性格/表现放 publicTraits。',
-        '3. 仅输出严格合法 JSON：{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","relations":[{"target":"","kind":"","stance":"","polarity":"","trust":"","note":""}]}'
+        '2. 外貌变化只摘录本阶段新增的装扮/形象特征；若本阶段明确启用或变更非普通「我」的特色自称（如本座/在下/妾身/老夫/本王/朕，普通「我」留空）填 selfTitle；对目标的特定称呼（1~16字，可选）填 relations[].addressAs；内在底细/秘密放 privateTraits，公开性格/表现放 publicTraits。',
+        '3. 仅输出严格合法 JSON：{"identity":"","role":"","affiliation":"","selfTitle":"","appearance":"","status":"","publicTraits":"","privateTraits":"","relations":[{"target":"","kind":"","stance":"","polarity":"","trust":"","addressAs":"","note":""}]}'
     ].join('\n');
     const user = [
         `目标角色：${npcName}`,
@@ -1159,10 +1227,10 @@ export function buildSilentTurnExtractionMessages({
         '1. 玩家发言中未说出口的心理活动、计划、动机、感受对其他角色 0% 可见，严禁授权给任何未获知的角色。',
         '2. 事件分类白名单与粒度红线：只记影响后续剧情的关键事件，每条 fact 须归入 6 类 category 之一——decision（决策/规矩/约定）、reveal（秘密/线索/隐藏物/旧账揭露）、transfer（物品/地点/权力易手）、state（伤势/身份/修为/处境实质变化）、relation（关系实质转折）、plot（其他关键剧情推进）。行动选项、状态面板、思考块、单纯路过/提及不算「发生」，塞不进这 6 类的调情/斗嘴/逐帧肢体描写一律略过，同一场连续互动合并为 1 条概要（常规每轮 0~2 条，无实质进展填 noNewFacts:true）。',
         '即使没有新增事实，仍按实填 present、单回合切场前较早同场者 earlierPresent（无切场省略）和直接听到上条玩家发言的 userPresent。在场不自动知情。分开记录可见迹象与隐情，转述记 sourceNpc 和实际听到的版本 distortedContent，重提约定不算兑现。',
-        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若下文附带「已命中已知角色句号」提示，请据此核对在场者与仅对白提及者，新出场具名角色仍照常按原文真名提取。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（含主角，不含无名路人，不可留空数组屏蔽已授权角色）；若出现稳定专属昵称可填 aliases:{"真名":["昵称"]}（绝不填大叔/老板/先生等通用泛称）。',
+        '3. 严禁把卡名/标题当作角色名；尽量复用已知角色名。若下文附带「已命中已知角色句号」提示，请据此核对在场者与仅对白提及者，新出场具名角色仍照常按原文真名提取。trackedNpcs 须列出本轮出场或被提及的重要具名/常驻角色（含主角，不含无名路人，不可留空数组屏蔽已授权角色）；aliases 仅填跨场景通用的真实化名/外号/公认小名（如 {"真名":["通用别名"]}），绝不填大叔/老板/先生等通用泛称，也严禁填单向互称/敬称/亲属称谓/爱称（如师兄/大人/主人/老公/笨蛋/X姑娘/阿X，单向称呼一律写入 relations[].addressAs）。',
         '4. 强制授权：只要 facts 非空，严禁把 grants 留空——每条在场事实须把全部在场当事人（主动方、被动方/主角与明确目击者）各自写一条 grant（切勿只写一人，也勿产出无人知晓的在场孤立事实）；npcId 须用剧情原文/中文真名（严禁留空或写成拼音/英文代号如 su_qing）。isSecret:true 仅限刻意隐瞒的秘密/暗藏，当场公开说出口或翻开展示给在场者的内容填 false。优先用 quoteIds 标明含获知者与依据的句号（跨句代词指代连标前句如 [1,2]），或用 quote 逐人照录含角色名的完整原句（主角正文可用「你」「我」或第三人称「他/她」），排除否定、假设、离场和听不见的情况。仅授权 ACTOR(亲历，明确电话/传音/书信等远程通讯参与可标 remote:true) / WITNESS(目击) / HEARSAY(听闻) / INFERRED(推断，附该角色已知线索的 basisFactIds) / RUMOR_FALSE(谣言)。听闻、推断、谣言须填本人版本 distortedContent（普通 ACTOR/WITNESS 勿填 distortedContent/sourceNpc/noticedCue）。若事实标记 subtle:true 或 requiresAbilities 非空，直接目击的 grant 须填观察机会 noticedCue；替代旧状态时填 supersedesFactId。',
-        '5. 首次明确或增量变化的身份、势力、职业职务、外貌穿戴、处境情绪、性格也要建档。profilePatches 按人附 quoteIds 或具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。伤势变化/痊愈、调职任免、物品易手/消耗与跨地离场去向同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
-        '6. 可选字段：若本轮出现明确的单向关系定位或主观态度变化，可填 relations:[{"from":"角色A","to":"目标B","kind":"据剧情自由概括2~10字关系，不限固定列表，可·复合","stance":"警戒/信任/敌视/口硬心软等","polarity":"intimate(爱慕亲密)|positive(信赖友善)|reverent(敬重感恩)|neutral(中立平淡)|ambivalent(爱恨纠葛)|estranged(冷淡疏离)|tense(戒备紧张)|fearful(畏惧受制)|hostile(敌对仇恨)","trust":"低/中/高","note":"一句话心结或印象","evidenceIds":[1],"factId":"f1"}]。',
+        '5. 首次明确或增量变化的身份、势力、职业职务、非普通「我」的特色自称(selfTitle，如本座/在下/妾身/老夫/本王/朕，普通「我」留空)、外貌穿戴、处境情绪、性格也要建档。profilePatches 按人附 quoteIds 或具名 quote 原句（主角可用「你」），字段值摘录原词，未知省略。无新增事实也可建档。逐人检查亲历、接收和明确目击，按同一事实分别给出 grants，不把在场当知情。伤势变化/痊愈、调职任免、物品易手/消耗与跨地离场去向同步写入事实的 state，回忆和假设不能改写现状（勿给角色私自编造 abilities）。',
+        '6. 可选字段：若本轮出现明确的单向关系定位、主观态度变化或 A 对 B 的特定称呼，可填 relations:[{"from":"角色A","to":"目标B","kind":"据剧情自由概括2~10字关系，不限固定列表，可·复合","stance":"警戒/信任/敌视/口硬心软等","polarity":"intimate(爱慕亲密)|positive(信赖友善)|reverent(敬重感恩)|neutral(中立平淡)|ambivalent(爱恨纠葛)|estranged(冷淡疏离)|tense(戒备紧张)|fearful(畏惧受制)|hostile(敌对仇恨)","trust":"低/中/高","addressAs":"A对B的特定称呼(1~16字，可选)","note":"一句话心结或印象","evidenceIds":[1],"factId":"f1"}]。',
         '每条事实可附 importance（milestone 仅重大转折，其次 high、normal、low），focalEntities 和 secondaryEntities 数组填 entities 中的主次实体，互斥，不确定省略。仅用于检索，不授权、不置顶，勿与伏笔重要度混用。',
         '7. 只给实际出现或进展的伏笔在对应 facts 项内加 narrative:{"key":"同一线索沿用稳定名称","status":"open|progress|partial|resolved","importance":1}。重要度1至3。线索和真相分开，未证实的推测不能算揭晓。',
         '8. 明确成立或有变化的约定写 commitments:[{"action":"add|progress|partial|reschedule|fulfill|cancel|breach|inform","id":"沿用原编号，不明留空","content":"具体事由","knowers":["仅本次实际获知者"],"withNpcs":["约定对象"],"triggerLocation":"","triggerTime":"","triggerItems":[],"condition":"","quoteIds":[1],"quote":"含知情者和具体事项的完整原句","factId":"本轮来源事实编号"}]。已有约定勿重建，保留当事人和事由。改期或更改条件用 reschedule，向他人告知已有进展用 inform。提议未必成立，重提、计划、到期不算履约或失约。无获知依据时不登记。',
@@ -1174,7 +1242,7 @@ export function buildSilentTurnExtractionMessages({
         '- [该记] [S1] 洛玉衡打开紫檀立柜，柜中竟放着萧既白半年前丢失的暖玉扳指。 -> 记 1 条 category:"reveal"、isSecret:false、quoteIds:[1]，同时为洛玉衡(ACTOR)与在场的萧既白(WITNESS)各写一条 grant(quoteIds:[1])。',
         '- [勿拆琐事] 连续数段亲吻、斗嘴、挑逗或重复肢体动作但无新约定/新秘密/物品或位置变化 -> 不逐句拆成多条事实；若整场仅促成一项结果（如决定改期或转场），合并为 1 条；无实质变化则 facts:[]、grants:[]、noNewFacts:true。',
         '9. 仅输出一个严格合法的 JSON 对象，不要代码块或额外说明：',
-        '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","category":"decision|reveal|transfer|state|relation|plot","content":"","quoteIds":[1],"quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null,"state":{"entity":"","field":"伤势|职务|穿戴|重要物品|持有人|去向","value":""}}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quoteIds":[1],"quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","identity":"","affiliation":"","role":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quoteIds":[1],"quote":"具名原句"}],"relations":[{"from":"角色A","to":"目标B","kind":"据剧情自由概括(可·复合)","stance":"","polarity":"intimate|positive|reverent|neutral|ambivalent|estranged|tense|fearful|hostile","trust":"","note":"","evidenceIds":[1],"factId":"f1"}],"commitments":[]}'
+        '{"storyTime":"","location":"","present":[],"earlierPresent":[],"trackedNpcs":["本轮重要具名角色"],"userPresent":[],"facts":[{"id":"f1","category":"decision|reveal|transfer|state|relation|plot","content":"","quoteIds":[1],"quote":"正文原句","entities":[],"keywords":[],"isSecret":false,"subtle":false,"requiresAbilities":[],"supersedesFactId":null,"state":{"entity":"","field":"伤势|职务|穿戴|重要物品|持有人|去向","value":""}}],"grants":[{"npcId":"角色真名","factId":"f1","sourceType":"ACTOR","quoteIds":[1],"quote":"含角色名的本人获知原句"}],"aliases":{},"profilePatches":[{"npc":"角色真名","identity":"","affiliation":"","role":"","selfTitle":"","appearance":"","status":"","publicTraits":"","privateTraits":"","quoteIds":[1],"quote":"具名原句"}],"relations":[{"from":"角色A","to":"目标B","kind":"据剧情自由概括(可·复合)","stance":"","polarity":"intimate|positive|reverent|neutral|ambivalent|estranged|tense|fearful|hostile","trust":"","addressAs":"","note":"","evidenceIds":[1],"factId":"f1"}],"commitments":[]}'
     ].join('\n');
     const pName = personaName || '';
     const sys = typeof customSystemRules === 'string' && customSystemRules.trim()

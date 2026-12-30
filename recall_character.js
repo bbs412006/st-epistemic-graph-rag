@@ -77,10 +77,12 @@ export function profileForSpeaker(graph, npc, floor) {
         }
         return text;
     };
-    const { appearance, outfit } = effectiveProfileProjection(graph, npc, floor);
+    const { selfTitle, appearance, outfit } = effectiveProfileProjection(graph, npc, floor);
+    const safeTitle = safeLook(selfTitle);
     const look = safeLook(appearance);
     const worn = safeLook(outfit);
     const parts = [];
+    if (safeTitle) parts.push(`自称「${safeTitle}」`);
     if (look && worn && look !== worn) {
         parts.push('固有外貌：' + look, '当前穿戴：' + worn);
     } else if (look) {

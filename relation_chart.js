@@ -26,7 +26,13 @@ function model(data) {
     for (const person of data.people || []) {
         const id = String(person.id ?? '');
         if (id && (person.kind !== 'persona' || id === dataCenter)) {
-            people.set(id, { id, name: String(person.name || id), pending: person.kind === 'unresolved' });
+            const selfTitle = typeof person.selfTitle === 'string' ? person.selfTitle.trim() : '';
+            people.set(id, {
+                id,
+                name: String(person.name || id),
+                pending: person.kind === 'unresolved',
+                ...(selfTitle ? { selfTitle } : {})
+            });
         }
     }
     const edges = new Map();
@@ -187,6 +193,22 @@ function arc(a, b, coords, mark, label, polarity = 'neutral') {
         <path class="egm-rc-wire" d="${d}" pathLength="1"/>
         <path class="egm-rc-tip" transform="translate(${end}) rotate(${angle})" d="M-6.3 -3.3 0 0 -6.3 3.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
     </g>`;
+}
+
+// Prefer stance on canvas callouts; when stance is absent, fall back to
+// interpersonal addressAs (prefixed with 称 when <=3 chars) so address-only
+// links still surface on the constellation plot.
+function edgeCalloutLabel(r) {
+    if (!r) return '';
+    if (r.stance) return r.stance;
+    if (r.addressAs) {
+        const addr = String(r.addressAs).trim();
+        const chars = Array.from(addr);
+        if (chars.length >= 1 && chars.length <= 3) return `称${addr}`;
+        if (chars.length === 4) return addr;
+        if (chars.length > 4) return `${chars.slice(0, 3).join('')}…`;
+    }
+    return r.kind || '';
 }
 
 // The arrow is always visible. Animate a separate, short glint only on
@@ -527,13 +549,20 @@ class Chart {
         const m=this.m;
         const [a=m.center,b]=this.selection;
         const name=esc(m.name(a)), unlocked=this.asOf===null;
-        const known=!m.people.get(a).pending && !(a===m.dataCenter && a==='玩家');
+        const personA=m.people.get(a);
+        const selfTitleBadge=personA?.selfTitle
+            ? `<span class="egm-rc-self-title" title="${esc(m.name(a))}的自我称谓">自称「${esc(personA.selfTitle)}」</span>`
+            : '';
+        const known=!personA.pending && !(a===m.dataCenter && a==='玩家');
         const profile=unlocked && known && this.actions.onProfile
             ? button('profile',name+'的档案'+icon('right'),m.name(a)+'的档案',personAttrs(a)):'';
         const editable=unlocked && typeof this.actions.onEdit==='function';
         const allowNew=editable && known && [...m.people.keys()].some(id=>id!==a && !m.people.get(id).pending && !m.edge(a,id));
         const add=allowNew ? button('add',icon('plus')+'新增','新增'+m.name(a)+'的单向关系',personAttrs(a)) : '';
-        const heading = `<div class="egm-rc-heading"><div class="egm-subhead">${icon('chain')}单向关系</div>${unlocked?profile:'<small>回看 · 只读</small>'}</div>`;
+        const focusMeta = unlocked
+            ? (profile || selfTitleBadge ? `<span class="egm-rc-focus-meta">${profile}${selfTitleBadge}</span>` : '')
+            : `<span class="egm-rc-focus-meta">${selfTitleBadge ? `<span class="egm-rc-focus-name">${name}</span>${selfTitleBadge}` : ''}<small>回看 · 只读</small></span>`;
+        const heading = `<div class="egm-rc-heading"><div class="egm-subhead">${icon('chain')}单向关系</div>${focusMeta}</div>`;
         if (!b) {
             const hint = allowNew ? '还没有相连的关系。点「新增」记录第一条看法。' : '暂时没有关系记录。';
             return heading+`<div class="egm-rc-empty">${hint}</div>${add}`;
@@ -762,9 +791,10 @@ class Chart {
                 ? previous.coords : route(a,b,both,positions);
             const lit=selected.includes(a) && selected.includes(b);
             const edgeObj=m.edge(a,b);
-            const callout=edgeObj.stance || edgeObj.kind || '';
+            const callout=edgeCalloutLabel(edgeObj);
             const pol=edgePolarity(edgeObj);
-            const desc=[edgeObj.kind, edgeObj.stance].filter((v,i,arr)=>v && arr.indexOf(v)===i).join(' · ');
+            const addrPart=edgeObj.addressAs ? `称「${edgeObj.addressAs}」` : '';
+            const desc=[addrPart, edgeObj.kind, edgeObj.stance].filter((v,i,arr)=>v && arr.indexOf(v)===i).join(' · ');
             const label=m.name(a)+' 对 '+m.name(b)+(desc?' · '+desc:'');
             let el=previous?.el;
             if (!previous || previous.coords!==coords || previous.label!==label || previous.pol!==pol) {
@@ -773,13 +803,14 @@ class Chart {
                 el=fragment.firstElementChild;
                 wires.append(el);
             }
-            if (lit!==el.classList.contains('is-lit')) {
+            const wasLit=el.classList.contains('is-lit');
+            if (lit!==wasLit || (lit && previous && previous.callout!==callout)) {
                 el.classList.toggle('is-lit',lit);
+                el.querySelector('.egm-rc-highlight')?.remove();
                 if (lit) highlight(el,coords,callout,selected[0]===a);
-                else el.querySelector('.egm-rc-highlight')?.remove();
             }
             if (lit) foreground.push(el);
-            newEdges.set(key,{el,coords,both,label,pol});
+            newEdges.set(key,{el,coords,both,label,pol,callout});
         }
         for (const [key,edge] of this.edges) if (!newEdges.has(key)) edge.el.remove();
         // Keep labels above crossing paths without moving an active

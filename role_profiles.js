@@ -3,7 +3,7 @@ import { isDisguise } from './character_identity.js';
 import { refreshSkills, skillChanges } from './ability_history.js';
 // NPC profile projection, lore/author precedence and reversible field history.
 import {updateAliasSources, protectAlias} from './alias_sources.js';
-import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, normalizeLoreStages, resolveProfileRevisionNext, sanitizeProfileText } from './graph_primitives.js';
+import { PROFILE_FIELDS, profileProofs, computeProfileStateFromRevisions, emptyNpcProfile, hasOwn, normalizeLoreStages, resolveProfileRevisionNext, sanitizeProfileField, sanitizeProfileText } from './graph_primitives.js';
 import { sheetEvidence, injuryPart, effectiveProfileProjection } from './character_sheet.js';
 import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
 
@@ -71,7 +71,7 @@ export function getNpcProfile(graph, npcId) {
     const { loreStages, activeLoreStageId } = projectLoreStagesAtFloor(p, Infinity);
     return {
         npcId: resolved || npcId || '',
-        ...Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileText(p?.[key])])),
+        ...Object.fromEntries(PROFILE_FIELDS.map(key=>[key,sanitizeProfileField(key,p?.[key])])),
         loreSeeded: Boolean(p?.loreSeeded),
         loreStatus:p?.loreStatus || (p?.loreEntryHash ? 'ready':'waiting'),
         protectedFields: [],
@@ -95,7 +95,7 @@ export function getNpcProfileHistory(graph, npcId) {
     const changes = [];
     for (const key of PROFILE_FIELDS) {
         const first = revisions.find(r => hasOwn(r.prev, key));
-        const value = sanitizeProfileText(first ? first.prev[key] : profile?.[key]);
+        const value = sanitizeProfileField(key, first ? first.prev[key] : profile?.[key]);
         const source = profile?.baselineSources?.[key] || '';
         if (value || source) {
             fields[key] = { floor: null, source };
@@ -106,7 +106,7 @@ export function getNpcProfileHistory(graph, npcId) {
         for (const key of PROFILE_FIELDS) {
             if (!hasOwn(rev.prev, key) && !hasOwn(rev.next, key)) continue;
             const value = resolveProfileRevisionNext(revisions, i, key, profile[key]);
-            const previous = sanitizeProfileText(rev.prev?.[key]);
+            const previous = sanitizeProfileField(key, rev.prev?.[key]);
             fields[key] = {
                 floor: rev.floor,
                 source: rev.source || '',
@@ -151,6 +151,7 @@ export function getNpcProfileAtFloor(graph, npcId, maxFloor = Infinity) {
 export function formatNpcProfileText(graph, npcId, { includePrivate = true, maxFloor = Infinity } = {}) {
     const p = effectiveProfileProjection(graph, npcId, maxFloor);
     const pub = [];
+    if (p.selfTitle) pub.push(`自称「${p.selfTitle}」`);
     if (p.identity && p.identity !== p.role) pub.push('身份：' + p.identity);
     if (p.affiliation && ![p.identity, p.role, p.office].includes(p.affiliation)) pub.push('势力：' + p.affiliation);
     if (p.role && p.office && p.role !== p.office) {
@@ -239,10 +240,10 @@ export function updateNpcProfile(graph, npcId, patch = {}, options = {}) {
         for (const key of PROFILE_FIELDS) {
             if (patch[key] === undefined) continue;
             const isExplicitClear = patch[key] === null;
-            const nextVal = isExplicitClear ? '' : sanitizeProfileText(patch[key]);
+            const nextVal = isExplicitClear ? '' : sanitizeProfileField(key, patch[key]);
             // 非手动模式不以空串清空已有槽位（除非显式 null 要求清除）
             if (source !== 'manual' && !isExplicitClear && (!nextVal || isProfileHeading(nextVal))) continue;
-            const oldVal = sanitizeProfileText(earlier ? earlier[key] : prof[key]);
+            const oldVal = sanitizeProfileField(key, earlier ? earlier[key] : prof[key]);
             const originAtFloor=prof.revisions.findLast(rev=>(!late||rev.floor<=floor) &&
                 (hasOwn(rev.prev,key)||hasOwn(rev.next,key)))?.source || prof.baselineSources?.[key];
             const manualFloor = latestManualFloor(prof, key);
@@ -785,8 +786,22 @@ function retractRevisions(graph, matches) {
     }
 }
 
+function pruneSelfTitleCandidates(graph, mapFloor) {
+    if (!(graph?._selfTitleCandidates instanceof Map) || !graph._selfTitleCandidates.size) return;
+    for (const [key, floors] of [...graph._selfTitleCandidates.entries()]) {
+        const next = new Set();
+        for (const f of floors || []) {
+            const mapped = mapFloor(f);
+            if (Number.isInteger(mapped) && mapped >= 0) next.add(mapped);
+        }
+        if (next.size) graph._selfTitleCandidates.set(key, next);
+        else graph._selfTitleCandidates.delete(key);
+    }
+}
+
 export function rollbackProfileAtFloor(graph, floorIndex) {
     if (!Number.isInteger(floorIndex)) return;
+    pruneSelfTitleCandidates(graph, at => at === floorIndex ? null : at);
     for (const npc of graph.npcs.values()) {
         const prof = npc?.profile;
         if (!prof) continue;
@@ -823,6 +838,7 @@ export function rollbackProfileAtFloor(graph, floorIndex) {
 
 export function rollbackProfileFromFloor(graph, minFloor) {
     if (!Number.isInteger(minFloor)) return;
+    pruneSelfTitleCandidates(graph, at => at >= minFloor ? null : at);
     for (const npc of graph.npcs.values()) {
         const prof = npc?.profile;
         if (!prof) continue;
@@ -861,6 +877,7 @@ export function rollbackProfileFromFloor(graph, minFloor) {
 
 export function shiftProfileRevisionsAfterDelete(graph, deletedIndex) {
     if (!Number.isInteger(deletedIndex)) return;
+    pruneSelfTitleCandidates(graph, at => at === deletedIndex ? null : (at > deletedIndex ? at - 1 : at));
     for (const npc of graph.npcs.values()) {
         const prof = npc?.profile;
         if (!prof) continue;

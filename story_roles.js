@@ -8,6 +8,7 @@ import { findQuoteSpan, includesQuote } from './quote_match.js';
 import { reviewTurn } from './turn_review.js';
 import { restorePlayerKnowledge } from './grant_review.js';
 import { stripEndPunct } from './text_norm.js';
+import { normalizeSelfTitle } from './relation_evidence.js';
 
 const text=v=>typeof v==='string'?v.trim():'';
 const rows=v=>Array.isArray(v)?v:[];
@@ -387,9 +388,10 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
         names.set('你',protagonistId);
     }
     if (!names.size) return [];
+    const hasSelfTitleProposal = proposals.some(p => text(p?.selfTitle));
     const statements=profileStatements(prose,names).filter(s=>
         !excludeSpans?.some(span=>s.start<span.end && s.end>span.start));
-    if (!statements.length) return [];
+    if (!statements.length && !hasSelfTitleProposal) return [];
     // Even literal, named evidence can be secret. A private claim in one
     // field may never become another field's public text.
     const restricted=proposals.map(p=>text(p.privateTraits)).filter(Boolean);
@@ -408,17 +410,38 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
         }
     }
     for (const s of statements) s.fields=descriptors(s.parts.join('，'));
+    const selfTitleRejectRe = /开玩笑|戏称|嘲讽|讥讽|反讽|挖苦|假装|佯装|演戏|装作|学着|模仿|扮演|冒充|假扮|如果|假如|倘若|要是|或许|也许|未必|不再|拒绝|不曾|从未|并非|不是|否认|听说|据说|据传|传言|传闻|转述|以为|猜测|梦见|想象|从前|曾经|原本|以前|[?？]/u;
+    const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const selfTitleEntries = [];
     for (const row of proposals) {
         const rawOwner=owner(row);
         const id=names.get(rawOwner) || graph.resolveNpcId(rawOwner,{contextNpcs:roster});
         const name=graph.npcs.get(id)?.name || rawOwner;
         const q=text(row.quote);
-        if (!id || ![...names.values()].includes(id) || (!q && (originEvent || row.quote!=null)) || q.length>300 || (q && uncertain(q))) continue;
+        if (!id || ![...names.values()].includes(id) || (!q && (originEvent || row.quote!=null)) || q.length>300) continue;
         const span=q ? findQuoteSpan(prose,q) : null;
         const quoteNamesOwner=span && (includesQuote(span.matched,name) || includesQuote(span.matched,rawOwner) ||
             (graph.isProtagonistId?.(id) && /你(?!们)/u.test(span.matched)));
         if (q && (!span || prose.indexOf(span.matched,span.start+1)!==-1 || !quoteNamesOwner)) continue;
+
+        // Dedicated verification path for profilePatches[].selfTitle (allows owner's own dialogue or explicit X自称「Y」 narration).
+        if (text(row.selfTitle) && span && !excludeSpans?.some(ex => span.start < ex.end && span.end > ex.start)) {
+            const normSelf = normalizeSelfTitle(row.selfTitle, { maxLen: 16 });
+            if (normSelf && normSelf !== name && includesQuote(span.matched, normSelf) && !selfTitleRejectRe.test(span.matched)) {
+                const escapedSelf = escRe(normSelf);
+                const strippedInner = span.matched.replace(/‘[^’]*(?:’|$)|『[^』]*(?:』|$)|'[^']*(?:'|$)/gu, ' ');
+                const explicitSelfNarration = new RegExp(`(?:以[「“『"]?${escapedSelf}[」”』"]?自称|自称(?:为|作)?[「“『"]${escapedSelf}[」”』"]|(?:自我称谓|第一人称自称|第一人称)(?:是|为)?[：:]?[「“『"]?${escapedSelf}[」”』"]?)`, 'u').test(span.matched) && !/自称是/u.test(span.matched);
+                const ownerDialogueHasSelf = /[“「『"]([^”」』"]*)[”」』"]/u.test(strippedInner) &&
+                    new RegExp(`[“「『"][^”」』"]*${escapedSelf}[^”」』"]*[”」』"]`, 'u').test(strippedInner);
+                if (explicitSelfNarration || ownerDialogueHasSelf) {
+                    selfTitleEntries.push({ id, fields: { selfTitle: normSelf }, quote: span.matched, hidden: false });
+                }
+            }
+        }
+
+        if (q && uncertain(q)) continue;
         for(const key of PROFILE_FIELDS) {
+            if (key === 'selfTitle') continue;
             const value=text(row[key]);
             if (!value || value.length>140 || value===name || (span && !includesQuote(span.matched,value)) ||
                 /[<>\n]|^(?:未知|不详|暂无|无|未提及|null|undefined)$/iu.test(value)) continue;
@@ -432,6 +455,7 @@ export function applyStoryProfiles(graph,{floor,prose,roster=[],patches=[],origi
             s.fields[key]=value;
         }
     }
+    if (selfTitleEntries.length) statements.push(...selfTitleEntries);
     const results=[];
     // Freeze scope once. Replaying evidence for a previously blank slot
     // must still record later changes and allow their independent removal.

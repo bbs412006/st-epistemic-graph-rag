@@ -1,6 +1,8 @@
 // Perspective-safe prompt composition for single speakers and ensembles.
 import { isEdgeLeakQuarantined } from './recall_feedback.js';
 import { profileForSpeaker, relationAudience } from './recall_character.js';
+import { isDisguise } from './character_identity.js';
+import { containsLabel } from './recall_paths.js';
 import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
 import { queryForRecipient } from './recall_pipeline.js';
@@ -38,6 +40,190 @@ function formatRelationBrief(graph, r) {
         : [];
     const refTag = refIds.length ? ` [关联 ${refIds.join(', ')}]` : '';
     return `${r.target}（${summary}${note ? `：${note}` : ''}）${refTag}`;
+}
+
+function hasPresence(pres, id) {
+    if (!pres) return false;
+    if (typeof pres.has === 'function') return pres.has(id);
+    if (Array.isArray(pres)) return pres.includes(id);
+    return false;
+}
+
+function presenceSize(pres) {
+    if (!pres) return 0;
+    if (typeof pres.size === 'number') return pres.size;
+    if (Array.isArray(pres)) return pres.length;
+    return 0;
+}
+
+function isSecretUnseenEvent(graph, ev, speakerId, cutoff) {
+    if (!ev?.id || !graph?.facts?.size) return false;
+    let hasFacts = false;
+    let allSecret = true;
+    for (const f of graph.facts.values()) {
+        if (!f || f.eventId !== ev.id || f.sourceDeleted || graph.isFactSourceDeleted?.(f)) continue;
+        hasFacts = true;
+        if (!f.isSecret) {
+            allSecret = false;
+            break;
+        }
+        const edge = graph._evidenceAt?.(speakerId, f.id, cutoff);
+        if (edge && !edge.forgotten && edge.confidence !== 0) {
+            allSecret = false;
+            break;
+        }
+    }
+    return hasFacts && allSecret;
+}
+
+function canSpeakerKnowIncomingAddress(graph, speakerId, rawRel, cutoff) {
+    if (!rawRel) return false;
+    const revs = Array.isArray(rawRel.revisions) ? rawRel.revisions : [];
+    let lastAddrRev = null;
+    for (const rev of revs) {
+        if (rev.floor > cutoff) break;
+        if (rev.remove) { lastAddrRev = null; continue; }
+        if (rev.next && Object.hasOwn(rev.next, 'addressAs')) {
+            lastAddrRev = rev;
+        }
+    }
+    if (!lastAddrRev || lastAddrRev.source === 'manual' || lastAddrRev.source === 'lorebook') {
+        return true;
+    }
+    const fid = lastAddrRev.next?.evidenceFactId;
+    if (fid) {
+        const edge = graph._evidenceAt?.(speakerId, fid, cutoff);
+        if (edge && !edge.forgotten && edge.confidence !== 0) return true;
+        if (edge && (edge.forgotten || edge.confidence === 0)) return false;
+        const fact = graph.facts?.get?.(fid);
+        if (fact) {
+            if (fact.isSecret || fact.subtle || fact.requiresAbilities?.length) return false;
+            if (fact.authorRevoked?.includes?.(speakerId)) return false;
+            if (Number.isInteger(fact.messageId) && fact.messageId > cutoff) return false;
+            const factEv = fact.eventId ? graph.events?.get?.(fact.eventId) : null;
+            if (factEv && Array.isArray(factEv.participants) && factEv.participants.length > 0 && !factEv.participants.includes(speakerId)) {
+                return false;
+            }
+        }
+    }
+    const ev = lastAddrRev.originEvent ? graph.events?.get?.(lastAddrRev.originEvent) : null;
+    if (ev && Array.isArray(ev.participants) && ev.participants.length > 0) {
+        return ev.participants.includes(speakerId) && !isSecretUnseenEvent(graph, ev, speakerId, cutoff);
+    }
+    const floorPres = graph.messagePresence?.get?.(lastAddrRev.floor);
+    if (presenceSize(floorPres) > 0) {
+        return hasPresence(floorPres, speakerId);
+    }
+    return true;
+}
+
+// Epistemic-safe incoming address hints: expose how present or known non-archived
+// counterparts address the speaker, never leaking absent strangers or private nicknames.
+function selectIncomingAddressHints(graph, speakerId, cutoff, {
+    presentNpcs = [],
+    queryText = '',
+    readVoiceSource = null,
+    maxCount = 3
+} = {}) {
+    if (!graph?.npcs?.has(speakerId)) return [];
+    const speakerNpc = graph.npcs.get(speakerId);
+    const speakerName = String(speakerNpc?.name || speakerId).trim();
+    const speakerIsProtag = Boolean(speakerNpc?.isProtagonist || graph.isProtagonistId?.(speakerId));
+    const speakerIsMask = isDisguise(speakerId);
+    const activeProtagId = Number.isFinite(cutoff)
+        ? (graph.personaIdAtFloor?.(cutoff) || graph.activePersonaId || null)
+        : (graph.activePersonaId || null);
+
+    const presentSet = new Set();
+    for (const raw of Array.isArray(presentNpcs) ? presentNpcs : []) {
+        if (typeof raw !== 'string' || !raw.trim()) continue;
+        const rid = graph.npcs.has(raw) ? raw : graph.resolveNpcId?.(raw);
+        if (rid && rid !== speakerId && graph.npcs.has(rid)) presentSet.add(rid);
+    }
+
+    const knownSet = new Set(presentSet);
+    const outRaw = graph.getNpcRelationsAtFloor?.(speakerId, cutoff, true, readVoiceSource) || {};
+    for (const targetKey of Object.keys(outRaw)) {
+        if (!targetKey || targetKey.startsWith('@user:')) continue;
+        if (graph.npcs.has(targetKey)) {
+            if (targetKey !== speakerId) knownSet.add(targetKey);
+        } else if (/^(?:玩家|主角|\{\{user\}\}|\{user\}|user)$/i.test(targetKey) && activeProtagId && activeProtagId !== speakerId) {
+            knownSet.add(activeProtagId);
+        } else {
+            const rid = graph.resolveNpcId?.(targetKey);
+            if (rid && rid !== speakerId && graph.npcs.has(rid)) knownSet.add(rid);
+        }
+    }
+    for (const ev of graph.events?.values?.() || []) {
+        if (!ev || ev.sourceDeleted || graph.isEventSourceDeleted?.(ev)) continue;
+        if (Number.isInteger(ev.messageId) && ev.messageId > cutoff) continue;
+        if (!Array.isArray(ev.participants) || !ev.participants.includes(speakerId)) continue;
+        if (isSecretUnseenEvent(graph, ev, speakerId, cutoff)) continue;
+        for (const p of ev.participants) {
+            if (p && p !== speakerId && graph.npcs.has(p)) knownSet.add(p);
+        }
+    }
+    for (const [fl, pres] of graph.messagePresence?.entries?.() || []) {
+        if (Number.isInteger(fl) && fl > cutoff) continue;
+        if (!hasPresence(pres, speakerId)) continue;
+        for (const p of pres) {
+            if (p && p !== speakerId && graph.npcs.has(p)) knownSet.add(p);
+        }
+    }
+
+    if (!knownSet.size) return [];
+
+    const qLower = String(queryText || '').toLowerCase();
+    const hits = [];
+    for (const fromId of knownSet) {
+        if (!fromId || fromId === speakerId || fromId.startsWith('@user:')) continue;
+        if (graph.archivedNpcs?.has(fromId) || graph.isNpcArchived?.(fromId)) continue;
+        if (graph.excludedNpcs?.has(fromId) || graph.findExcludedNpc?.(fromId)) continue;
+        const fromNpc = graph.npcs.get(fromId);
+        if (!fromNpc) continue;
+        if (fromNpc.isProtagonist && activeProtagId && fromId !== activeProtagId) continue;
+
+        const fromRels = graph.getNpcRelationsAtFloor?.(fromId, cutoff, true, readVoiceSource) || {};
+        let targetKey = Object.hasOwn(fromRels, speakerId) ? speakerId : '';
+        if (!targetKey && speakerIsProtag && (!activeProtagId || activeProtagId === speakerId) && Object.hasOwn(fromRels, '玩家')) {
+            targetKey = '玩家';
+        }
+        if (!targetKey) continue;
+        const rel = fromRels[targetKey];
+        const rawAddr = typeof rel?.addressAs === 'string' ? graph._safeRelationText(rel.addressAs) : '';
+        if (!rawAddr || rawAddr === speakerName || rawAddr === speakerId) continue;
+
+        const rawStoredRel = fromNpc.relations?.[targetKey];
+        if (!canSpeakerKnowIncomingAddress(graph, speakerId, rawStoredRel, cutoff)) continue;
+
+        if (speakerIsMask) {
+            let leaksOther = false;
+            for (const otherId of graph.npcs.keys()) {
+                if (otherId !== speakerId && otherId !== fromId && containsLabel(rawAddr, otherId)) {
+                    leaksOther = true;
+                    break;
+                }
+            }
+            if (leaksOther) continue;
+        }
+
+        const fromLabel = String(fromNpc.name || fromId).trim();
+        let priority = 0;
+        if (presentSet.has(fromId)) priority += 3;
+        if (fromLabel.length >= 2 && qLower.includes(fromLabel.toLowerCase())) priority += 2;
+        if (activeProtagId && fromId === activeProtagId) priority += 1.5;
+
+        hits.push({
+            from: fromId,
+            fromLabel,
+            addressAs: rawAddr,
+            updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : -1,
+            priority
+        });
+    }
+
+    hits.sort((a, b) => (b.priority - a.priority) || (b.updatedAtMsg - a.updatedAtMsg) || a.fromLabel.localeCompare(b.fromLabel, 'zh'));
+    return hits.slice(0, maxCount);
 }
 
 // An async retrieval may have completed before an edit, swipe or lapse.
@@ -146,8 +332,9 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff, readVoiceSource);
     const activeProtag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
     const priorityTargets = activeProtag ? [activeProtag.id, activeProtag.name].filter(Boolean) : [];
+    const singleAudience = relationAudience(graph, resolvedNpc, retrievalCutoff, queryContext?.queryText || queryText, queryContext?.presentNpcs || []);
     const pickedRelations = selectSubjectiveRelations(relsAtCutoff, {
-        presentNpcs: relationAudience(graph, resolvedNpc, retrievalCutoff, queryContext?.queryText || queryText, queryContext?.presentNpcs || []),
+        presentNpcs: singleAudience,
         queryText: queryContext?.queryText || '',
         priorityTargets,
         maxCount: 4
@@ -157,6 +344,18 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
             .map(r => formatRelationBrief(graph, r))
             .join('；');
         rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的单向主观关系印象（仅本人视角）】：${escapeXmlCloseTags(relText)}`);
+    }
+    const incomingAddresses = selectIncomingAddressHints(graph, resolvedNpc, retrievalCutoff, {
+        presentNpcs: singleAudience,
+        queryText: queryContext?.queryText || queryText || '',
+        readVoiceSource,
+        maxCount: 3
+    });
+    if (incomingAddresses.length) {
+        const inAddrText = incomingAddresses
+            .map(a => `${a.fromLabel}称你「${a.addressAs}」`)
+            .join('；');
+        rawSupplemental.push(`【他人称呼】：${escapeXmlCloseTags(inAddrText)}`);
     }
     const npcObjForChap = graph.npcs.get(resolvedNpc);
     const pickedChapters = selectRelevantNpcChapters(npcObjForChap?.chapters, {
@@ -463,8 +662,9 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         }
         const activeProtagScene = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
         const scenePriorityTargets = activeProtagScene ? [activeProtagScene.id, activeProtagScene.name].filter(Boolean) : [];
+        const sceneAudience = relationAudience(graph, npc, sceneCutoff, queryText, presentNpcs);
         const npcRelPicked = selectSubjectiveRelations(graph.getPromptRelationsAtFloor(npc, sceneCutoff, options.readVoiceSource), {
-            presentNpcs: relationAudience(graph, npc, sceneCutoff, queryText, presentNpcs),
+            presentNpcs: sceneAudience,
             queryText,
             priorityTargets: scenePriorityTargets,
             maxCount: 3
@@ -474,6 +674,19 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
                 .map(r => formatRelationBrief(graph, r))
                 .join('；');
             suppItems.push({ line: escapeXmlCloseTags(`- [单向主观关系印象（仅本人视角）] ${relSummary}`), priority: 0.95 });
+        }
+        const npcIncomingAddresses = selectIncomingAddressHints(graph, npc, sceneCutoff, {
+            presentNpcs: sceneAudience,
+            queryText,
+            readVoiceSource: options.readVoiceSource,
+            maxCount: 2
+        });
+        if (npcIncomingAddresses.length) {
+            const speakerLabel = String(graph.npcs.get(npc)?.name || npc).trim();
+            const inAddrSummary = npcIncomingAddresses
+                .map(a => `${a.fromLabel}称${speakerLabel}「${a.addressAs}」`)
+                .join('；');
+            suppItems.push({ line: escapeXmlCloseTags(`- [他人称呼] ${inAddrSummary}`), priority: 0.88 });
         }
         const npcChapters = selectRelevantNpcChapters(graph.npcs.get(npc)?.chapters, {
             queryText,

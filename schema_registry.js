@@ -56,6 +56,7 @@ export const EXTRACTION_SCHEMA_FIELDS = Object.freeze({
     profilePatch: Object.freeze([
         Object.freeze({ key: 'npc', type: 'string', required: true, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '真名' }),
         Object.freeze({ key: 'role', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
+        Object.freeze({ key: 'selfTitle', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile'], example: '' }),
         Object.freeze({ key: 'appearance', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
         Object.freeze({ key: 'status', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
         Object.freeze({ key: 'publicTraits', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam'], example: '' }),
@@ -69,6 +70,7 @@ export const EXTRACTION_SCHEMA_FIELDS = Object.freeze({
         Object.freeze({ key: 'stance', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
         Object.freeze({ key: 'polarity', type: 'enum', enum: RELATION_POLARITIES, required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: RELATION_POLARITIES.join('|') }),
         Object.freeze({ key: 'trust', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: '' }),
+        Object.freeze({ key: 'addressAs', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
         Object.freeze({ key: 'note', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'loreProfile', 'relationReview'], example: '' }),
         Object.freeze({ key: 'evidence', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: '' }),
         Object.freeze({ key: 'factId', type: 'string', required: false, pipelines: ['inline', 'silent', 'backfill', 'transam', 'relationReview'], example: 'a' }),
@@ -103,7 +105,7 @@ export function fieldsForPipeline(section, pipeline) {
 
 export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQuoteIds = false, compact = false } = {}) {
     if (pipeline === 'loreProfile') {
-        return '{"identity":"","role":"","affiliation":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[],"relations":[]}';
+        return '{"identity":"","role":"","affiliation":"","selfTitle":"","appearance":"","status":"","publicTraits":"","privateTraits":"","aliases":[],"abilities":[],"relations":[]}';
     }
     if (pipeline === 'grantReview') {
         return includeQuoteIds
@@ -111,7 +113,7 @@ export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQu
             : '{"items":[{"source":0,"grants":[{"factId":"原编号","npcId":"角色名","sourceType":"ACTOR","quote":"原句"}]}]}';
     }
     if (pipeline === 'relationReview') {
-        return `{"items":[{"source":0,"relations":[{"from":"A","to":"B","kind":"","stance":"","polarity":"${RELATION_POLARITIES.join('|')}","trust":"","note":"","evidence":"原文完整句","factId":""}]}]}`;
+        return `{"items":[{"source":0,"relations":[{"from":"A","to":"B","kind":"","stance":"","polarity":"${RELATION_POLARITIES.join('|')}","trust":"","addressAs":"","note":"","evidence":"原文完整句","factId":""}]}]}`;
     }
     const factSample = {
         id: 'a',
@@ -141,8 +143,8 @@ export function renderPipelineSchema(pipeline, { allowBeliefs = false, includeQu
         grants: [grantSample],
     };
     if (!compact && pipeline !== 'inlineLight') {
-        item.profilePatches = [{ npc: '真名', identity: '', affiliation: '', role: '', appearance: '', status: '', publicTraits: '', privateTraits: '', quote: '原句' }];
-        item.relations = [{ from: 'A', to: 'B', kind: '', stance: '', polarity: RELATION_POLARITIES.join('|'), trust: '', note: '', evidence: '', factId: 'a' }];
+        item.profilePatches = [{ npc: '真名', identity: '', affiliation: '', role: '', selfTitle: '', appearance: '', status: '', publicTraits: '', privateTraits: '', quote: '原句' }];
+        item.relations = [{ from: 'A', to: 'B', kind: '', stance: '', polarity: RELATION_POLARITIES.join('|'), trust: '', addressAs: '', note: '', evidence: '', factId: 'a' }];
         item.commitments = [{ action: COMMITMENT_ACTIONS.join('|'), id: '', content: '', knowers: [], withNpcs: [], quote: '', factId: 'a' }];
         if (allowBeliefs && (pipeline === 'inline' || pipeline === 'silent')) {
             item.beliefs = [{ npcId: 'A', targetNpcId: 'B', factId: 'a', stance: BELIEF_STANCES.join('|'), evidence: '原句' }];

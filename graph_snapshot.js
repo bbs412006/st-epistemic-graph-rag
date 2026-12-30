@@ -6,7 +6,7 @@ import { copyBeliefs } from './perspective_beliefs.js';
 import { mergePersonas, serializePersonas } from './persona_identity.js';
 import { aliasKey, feedbackSnapshot, readContribution, replayAliases } from './recall_feedback.js';
 import { receiptSnapshot, recordVerifiedRecalls } from './recall_counts.js';
-import { cloneNpcProfile, createNullDict } from './graph_primitives.js';
+import { cloneNpcProfile, createNullDict, sanitizeSelfTitle } from './graph_primitives.js';
 import { readRelation } from './relation_history.js';
 import { narratorFields } from './narrator_memory.js';
 import { normalizeCommitment } from './commitment_history.js';
@@ -348,7 +348,23 @@ export function deserialize(graph, data) {
                 ...(Array.isArray(snap.aliasOps) && {aliasOps:snap.aliasOps.filter(r=>Array.isArray(r) &&
                     typeof r[0]==='string' && typeof r[1]==='string' && Number.isSafeInteger(r[2]) && r[2]>0).map(r=>[...r])}),
                 ...(Array.isArray(snap.profileOps) && snap.profileOps.length
-                    ? { profileOps: snap.profileOps.map(([nid, op]) => [nid, { ...op, prev: { ...(op?.prev || {}) }, next: { ...(op?.next || {}) } }]) }
+                    ? {
+                        profileOps: snap.profileOps.map(([nid, op]) => {
+                            const prev = { ...(op?.prev || {}) };
+                            const next = { ...(op?.next || {}) };
+                            if (typeof prev.selfTitle === 'string') prev.selfTitle = sanitizeSelfTitle(prev.selfTitle);
+                            if (typeof next.selfTitle === 'string') next.selfTitle = sanitizeSelfTitle(next.selfTitle);
+                            return [nid, { ...op, prev, next }];
+                        })
+                    }
+                    : {}),
+                ...(Array.isArray(snap.npcMetaOps) && snap.npcMetaOps.length
+                    ? {
+                        npcMetaOps: snap.npcMetaOps.map(([nid, meta]) => [
+                            nid,
+                            meta && typeof meta === 'object' ? structuredClone(meta) : meta
+                        ])
+                    }
                     : {}),
                 ...(Array.isArray(snap.relationOps) && snap.relationOps.length
                     ? { relationOps: snap.relationOps.map(([nid, target, op]) => [nid, target, { ...op, ...(op?.next && { next: { ...op.next } }) }]) }
@@ -372,5 +388,7 @@ export function deserialize(graph, data) {
     recordVerifiedRecalls(graph, data.verifiedRecalls);
     graph.graphVersion++;
     graph._episodeCache?.clear?.();
+    graph._selfTitleCandidates?.clear?.();
+    graph._addressCandidates?.clear?.();
     graph.recomputeCurrentStoryTime();
 }

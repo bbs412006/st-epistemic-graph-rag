@@ -14,6 +14,7 @@ import { countGhostHiddenFloors, findHaroHiddenBlockingTransAm } from './ghost_h
 import { detectTransAmPresence } from './transam_bridge.js';
 import { resolveActiveNpc } from './writing_context.js';
 import { isSilentFailureResolvedByCoverage } from './task_recovery.js';
+import { listAddressFormsForNpc } from './persona_link.js';
 
 /* ---------------------------- 面板 -------------------------------- */
 // A connected preset can own trimming without having an active recent window.
@@ -86,6 +87,64 @@ export async function writeRelation(from, to, patch, stamp) {
         uiHooks.updateStatus();
         return true;
     });
+}
+
+export function inspectNpcAddressForms(npcId, floor = null) {
+    if (!npcId || !graph?.npcs?.has(npcId)) {
+        return { selfTitle: '', outgoing: [], incoming: [] };
+    }
+    if (typeof listAddressFormsForNpc === 'function') {
+        const res = listAddressFormsForNpc(graph, npcId, floor);
+        return {
+            selfTitle: String(res?.selfTitle || ''),
+            outgoing: Array.isArray(res?.outgoing) ? res.outgoing : [],
+            incoming: Array.isArray(res?.incoming) ? res.incoming : []
+        };
+    }
+    const cutoff = floor == null || floor === '' ? null : Math.max(0, Math.floor(Number(floor) || 0));
+    const prof = cutoff == null
+        ? (typeof graph.getNpcProfile === 'function' ? graph.getNpcProfile(npcId) : graph.npcs.get(npcId)?.profile)
+        : (typeof graph.getNpcProfileAtFloor === 'function' ? graph.getNpcProfileAtFloor(npcId, cutoff) : graph.getNpcProfile?.(npcId));
+    const selfTitle = String(prof?.selfTitle || '').trim();
+    const activePersonaId = cutoff == null
+        ? graph.activePersonaId
+        : (typeof graph.personaIdAtFloor === 'function' ? graph.personaIdAtFloor(cutoff) : graph.activePersonaId);
+    const isHidden = id => !id || id.startsWith('@user:') || graph.excludedNpcs?.has(id) || Boolean(graph.isNpcArchived?.(id))
+        || (Boolean(graph.npcs.get(id)?.isProtagonist) && Boolean(activePersonaId) && id !== activePersonaId);
+    const labelOf = id => graph.npcs.get(id)?.name || id;
+    const edgesOf = id => cutoff == null
+        ? (graph.npcs.get(id)?.relations || {})
+        : (typeof graph.getNpcRelationsAtFloor === 'function' ? graph.getNpcRelationsAtFloor(id, cutoff) : (graph.npcs.get(id)?.relations || {}));
+
+    const outgoing = [];
+    for (const [target, rel] of Object.entries(edgesOf(npcId) || {})) {
+        const addressAs = String(rel?.addressAs || '').trim();
+        if (!addressAs || target === npcId || isHidden(target)) continue;
+        outgoing.push({
+            target,
+            targetLabel: labelOf(target),
+            addressAs,
+            kind: rel.kind || '',
+            stance: rel.stance || '',
+            updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
+        });
+    }
+    const incoming = [];
+    for (const [fromId] of graph.npcs) {
+        if (fromId === npcId || isHidden(fromId)) continue;
+        const rel = (edgesOf(fromId) || {})[npcId];
+        const addressAs = String(rel?.addressAs || '').trim();
+        if (!addressAs) continue;
+        incoming.push({
+            from: fromId,
+            fromLabel: labelOf(fromId),
+            addressAs,
+            kind: rel.kind || '',
+            stance: rel.stance || '',
+            updatedAtMsg: Number.isInteger(rel.updatedAtMsg) ? rel.updatedAtMsg : null
+        });
+    }
+    return { selfTitle, outgoing, incoming };
 }
 
 export function buildInspectorState(legacyVectorCount) {

@@ -1,9 +1,9 @@
 {
   "private": true,
   "type": "module",
-  "version": "3.3.6",
+  "version": "3.3.7",
   "scripts": {
-    "test:350": "node --test test/verify_320_350_roadmap.mjs test/verify_320_realworld_stress.mjs test/verify_330_features.mjs test/verify_331_transam_gap_sync.mjs test/verify_332_auto_evolution_and_relations.mjs test/verify_333_root_fix_and_coexist.mjs test/verify_335_persisted_data_explorer.mjs test/verify_335_live_activity_bar.mjs test/verify_336_unified_profiling_and_stages.mjs",
+    "test:350": "node --test test/verify_320_350_roadmap.mjs test/verify_320_realworld_stress.mjs test/verify_330_features.mjs test/verify_331_transam_gap_sync.mjs test/verify_332_auto_evolution_and_relations.mjs test/verify_333_root_fix_and_coexist.mjs test/verify_335_persisted_data_explorer.mjs test/verify_335_live_activity_bar.mjs test/verify_336_unified_profiling_and_stages.mjs test/verify_337_address_and_self_title.mjs",
     "test:319": "node --test test/verify_319_*.mjs",
     "test:318": "node --test test/verify_318_*.mjs",
     "test:315": "node --test test/verify_315_*.mjs",
@@ -45,7 +45,7 @@
     "test:181": "node --test --test-concurrency=1 test/verify_181_*.mjs",
     "test:180": "node --test --test-concurrency=1 test/verify_180_*.mjs",
     "test:evidence": "node test/verify_evidence_coverage.mjs",
-    "test:browser": "node test/browser_161.cjs && node test/browser_161_storage.cjs && node test/browser_170.cjs && node test/browser_motion.cjs && node test/browser_193_api.cjs && node test/browser_200_flow.cjs && node test/browser_232_recovery.cjs && node test/browser_250_backfill.cjs && node test/browser_262_update.cjs && node test/browser_300_characters.cjs && node test/browser_301_backfill.cjs && node test/browser_302_profile_review.cjs && node test/browser_304_write_audit.cjs && node test/browser_315_relations.cjs && node test/browser_318_judge_feedback.cjs && node test/browser_319_quarantine_profile.cjs && node test/browser_350_full_roadmap.cjs && node test/browser_320_realworld_e2e.cjs && node test/browser_330_features_e2e.cjs && node test/browser_335_data_tab_e2e.cjs && node test/browser_336_staged_profile_e2e.cjs",
+    "test:browser": "node test/browser_161.cjs && node test/browser_161_storage.cjs && node test/browser_170.cjs && node test/browser_motion.cjs && node test/browser_193_api.cjs && node test/browser_200_flow.cjs && node test/browser_232_recovery.cjs && node test/browser_250_backfill.cjs && node test/browser_262_update.cjs && node test/browser_300_characters.cjs && node test/browser_301_backfill.cjs && node test/browser_302_profile_review.cjs && node test/browser_304_write_audit.cjs && node test/browser_315_relations.cjs && node test/browser_318_judge_feedback.cjs && node test/browser_319_quarantine_profile.cjs && node test/browser_350_full_roadmap.cjs && node test/browser_320_realworld_e2e.cjs && node test/browser_330_features_e2e.cjs && node test/browser_335_data_tab_e2e.cjs && node test/browser_336_staged_profile_e2e.cjs && node test/browser_337_address_chart_e2e.cjs",
     "benchmark:ui": "node test/benchmark_ui.cjs",
     "test:sequence": "node test/verify_161_sequence.mjs",
     "eval:recall": "node test/verify_recall_quality.mjs",
