@@ -713,12 +713,22 @@ async function runViewport(browser, width, theme) {
         assert.ok(pgText.includes('纪要') && pgText.includes('楼'), `${tag}: Recall Sandbox must simulate and display recalled chronicles`);
         await checkNoOverflow(page, `${tag}/logs-chronicle-sandbox`);
 
-        // Verify Overview tab shows the 4 KPI cards including 纪要条目
+        // Verify Overview tab shows all 4 KPI cards (including 纪要条目) on ONE single row on both desktop and mobile
         await panel.locator('.egm-tab[data-tab="overview"]').click();
         await page.waitForTimeout(90);
         const ovStatsText = await panel.locator('[data-state="overviewStats"]').innerText();
         assert.ok(ovStatsText.includes('当前楼层') && ovStatsText.includes('已登记角色') && ovStatsText.includes('事实条目') && ovStatsText.includes('纪要条目'), `${tag}: Overview stats must show 纪要条目 alongside existing KPI cards`);
-        assert.equal(await panel.locator('[data-state="overviewStats"] .egm-ov-stats > div').count(), 4, `${tag}: Overview stats must render 4 KPI cards`);
+        const ovKpiRects = await panel.locator('[data-state="overviewStats"] .egm-ov-stats > div').evaluateAll(nodes =>
+            nodes.map(n => {
+                const r = n.getBoundingClientRect();
+                return { top: Math.round(r.top), left: Math.round(r.left), width: Math.round(r.width), scrollW: n.scrollWidth, clientW: n.clientWidth };
+            })
+        );
+        assert.equal(ovKpiRects.length, 4, `${tag}: Overview stats must render 4 KPI cards`);
+        for (let i = 1; i < ovKpiRects.length; i++) {
+            assert.ok(Math.abs(ovKpiRects[i].top - ovKpiRects[0].top) <= 2, `${tag}: all 4 Overview KPI cards must stay in one row (card ${i} top=${ovKpiRects[i].top} vs card 0 top=${ovKpiRects[0].top})`);
+            assert.ok(ovKpiRects[i].left > ovKpiRects[i - 1].left, `${tag}: Overview KPI cards must sit left-to-right on one row`);
+        }
         await checkNoOverflow(page, `${tag}/overview-4-kpis`);
 
         // =========================================================================

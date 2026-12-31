@@ -1850,7 +1850,7 @@
 
 .egm-ov-stats {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
     margin-bottom: 10px;
 }
@@ -3018,7 +3018,7 @@
         grid-template-columns: 1fr;
     }
     .eg-memory-panel .egm-ov-stats {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: repeat(4, minmax(0, 1fr));
     }
     .eg-memory-panel .egm-radio-cards {
         grid-template-columns: repeat(2, minmax(0, 1fr));

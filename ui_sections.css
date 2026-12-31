@@ -56,13 +56,21 @@
 #eg-memory-panel .egm-ov-head { margin:0 }
 #eg-memory-panel .egm-ov-head .egm-ta-pill { flex:none }
 #eg-memory-panel .egm-ov-stats {
-    grid-template-columns:repeat(3,minmax(0,1fr)); gap:0; margin:0;
+    grid-template-columns:repeat(4,minmax(0,1fr)); gap:0; margin:0;
     text-align:center; color:var(--egm-muted); font-size:12px;
+}
+#eg-memory-panel .egm-ov-stats > div {
+    min-width:0; padding:0 4px; white-space:nowrap;
 }
 #eg-memory-panel .egm-ov-stats > div + div { border-left:1px solid var(--egm-line) }
 #eg-memory-panel .egm-ov-stats strong {
     display:block; font-size:22px; line-height:1.35;
     color:var(--egm-accent); overflow-wrap:anywhere;
+}
+@media (max-width: 520px) {
+    #eg-memory-panel .egm-ov-stats { font-size:11px; padding-inline:4px }
+    #eg-memory-panel .egm-ov-stats > div { padding:0 2px }
+    #eg-memory-panel .egm-ov-stats strong { font-size:18px; line-height:1.3 }
 }
 #eg-memory-panel .egm-overview-grid {
     grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:var(--egm-block-gap); margin:0;
