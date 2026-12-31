@@ -2376,7 +2376,6 @@ function logsTabHtml(state = {}) {
             <button class="egm-pill-btn is-active" type="button" data-action="setLogFilter" data-log-filter="all">全部<span class="egm-filter-count" data-log-count="total"></span></button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="recall">生成日志<span class="egm-filter-count" data-log-count="recallCount"></span></button>
             <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="op">操作记录<span class="egm-filter-count" data-log-count="opCount"></span></button>
-            <button class="egm-pill-btn" type="button" data-action="setLogFilter" data-log-filter="chronicle">纪要<span class="egm-filter-count" data-log-count="chronicleLogCount"></span></button>
           </div>
           <div class="egm-logs-search-row">
             <label class="egm-lookup">
@@ -7509,6 +7508,7 @@ function renderOverviewTab(panel, state) {
             <div><strong>${floor}</strong>当前楼层</div>
             <div><strong>${Array.isArray(inspector.npcs) ? inspector.npcs.length : 0}</strong>已登记角色</div>
             <div><strong>${Number(inspector.factCount) || 0}</strong>事实条目</div>
+            <div><strong>${Number(nc.total) || 0}</strong>纪要条目</div>
           </div>`;
     }
     const context = panel.querySelector('[data-state="overviewContext"]');
@@ -9225,14 +9225,6 @@ function opTypeMeta(opType) {
     return map[opType] || { icon: 'adjust', label: opType || '记忆操作', cls: '' };
 }
 
-function isChronicleLogEntry(entry) {
-    if (!entry) return false;
-    if (entry.kind === 'recall') return Number(entry.chronicleCount) > 0;
-    return entry.opType === 'chronicle' || entry.opType === 'chronicle_backfill' ||
-        entry.opType === 'chronicle_edit' || entry.opType === 'chronicle_delete' ||
-        Boolean(entry.stats?.chronicleSaved || entry.stats?.chronicleTruncated);
-}
-
 function triggerTypeLabel(triggerType) {
     return ({
         normal: '正常生成',
@@ -9983,7 +9975,6 @@ function renderLogsTab(stateSnap = actions?.getState?.() || {}, snapshot = null)
         if (!entry) return false;
         if (logFilter === 'recall' && entry.kind !== 'recall') return false;
         if (logFilter === 'op' && entry.kind !== 'op') return false;
-        if (logFilter === 'chronicle' && !isChronicleLogEntry(entry)) return false;
         if (logFilter === 'rated' && !isLogRated(entry)) return false;
         if (logFilter === 'unrated' && (entry.kind !== 'recall' || entry.recallSkipped || isLogRated(entry))) return false;
         if (logFilter === 'low' && !isLogLowRated(entry)) return false;

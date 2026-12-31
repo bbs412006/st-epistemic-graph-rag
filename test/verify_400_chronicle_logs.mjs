@@ -164,7 +164,7 @@ test('4.0L.3: 所有运行时 opType 均在 memory_panel.js 的 opTypeMeta 中�
     }
     const panelSrc = fs.readFileSync(new URL('../memory_panel.js', import.meta.url), 'utf8');
     const start = panelSrc.indexOf('function opTypeMeta');
-    const end = panelSrc.indexOf('function isChronicleLogEntry', start);
+    const end = panelSrc.indexOf('function triggerTypeLabel', start);
     assert.ok(start > 0 && end > start, 'opTypeMeta block must exist');
     const block = panelSrc.slice(start, end);
     const mapped = new Set();

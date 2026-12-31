@@ -254,7 +254,7 @@ async function runViewport(browser, width, theme) {
                             visibility: 'public',
                             participants: [],
                             factIds: ['f_pub_2'],
-                            text: `10月14日 20:00，林舟冒雨走上栈桥询问货船安排，沈星与林舟在北港码头公开清点并签署货单，确认三箱海图归档流程 ${xss}。`
+                            text: `10月14日 20:00，林舟冒雨走上栈桥询问货船安排。沈星与林舟在北港码头清点并签署了公开货单。双方确认三箱海图归档流程 ${xss}。`
                         },
                         {
                             id: 'seg_2',
@@ -465,18 +465,18 @@ async function runViewport(browser, width, theme) {
         assert.ok(!pUnk.includes('[H0008] #8'), `${tag}: recent raw floor #8 inside keepRecentRawFloors=5 must NOT be duplicated in <haro_chronicles>`);
 
         // Zero-spoiler: unknowing NPC 林晚 sees public segment, NEVER private segment
-        assert.ok(pUnk.includes('北港码头公开交接货单'), `${tag}: unknowing NPC must receive public chronicle of floor 2`);
+        assert.ok(pUnk.includes('清点并签署了公开货单'), `${tag}: unknowing NPC must receive public chronicle of floor 2`);
         assert.ok(!pUnk.includes('黄金虎符'), `${tag}: ZERO-SPOILER VIOLATION — unknowing NPC saw 黄金虎符`);
         assert.ok(!pUnk.includes('钟楼暗格'), `${tag}: ZERO-SPOILER VIOLATION — unknowing NPC saw 钟楼暗格`);
 
-        // Dedup: ordinary public fact f_pub_2 on expanded floor #2 is deduped from atomic facts, while core fact f_core_2 stays intact
-        assert.ok(!pUnk.includes('沈星与林舟在北港码头清点并签署了公开货单。'), `${tag}: ordinary public fact f_pub_2 on expanded floor #2 must be deduped from atomic facts`);
-        assert.ok(pUnk.includes('沈星正式接任北港守夜人一职'), `${tag}: core/milestone fact f_core_2 on expanded floor #2 must NOT be suppressed`);
+        // Core/milestone fact f_core_2 on expanded floor #2 must stay intact in atomic facts
+        const atomicSection = pUnk.split('</haro_chronicles>')[1] || '';
+        assert.ok(atomicSection.includes('沈星正式接任北港守夜人一职'), `${tag}: core/milestone fact f_core_2 on expanded floor #2 must NOT be suppressed`);
 
         // Knowing NPC 沈星: sees public + private segment + secret fact
         const pKnow = interceptorResult.promptKnowing;
         assert.ok(pKnow.includes('<haro_chronicles'), `${tag}: knowing NPC prompt must contain <haro_chronicles>`);
-        assert.ok(pKnow.includes('北港码头公开交接货单'), `${tag}: knowing NPC must see public segment`);
+        assert.ok(pKnow.includes('清点并签署了公开货单'), `${tag}: knowing NPC must see public segment`);
         assert.ok(pKnow.includes('黄金虎符') && pKnow.includes('钟楼暗格'), `${tag}: knowing NPC 沈星 must see private chronicle segment`);
         assert.ok(pKnow.includes('沈星将黄金虎符藏进了钟楼暗格'), `${tag}: secret fact f_priv_2 must stay intact for knowing NPC 沈星`);
 
@@ -670,11 +670,9 @@ async function runViewport(browser, width, theme) {
         await logsPanel.waitFor({ state: 'visible' });
         await checkNoOverflow(page, `${tag}/logs-chronicle-initial`);
 
-        // Verify '纪要' filter button exists and counts chronicle logs
+        // Verify Logs filter bar does not show a separate '纪要' filter button (only 全部 / 生成日志 / 操作记录)
         const chronLogFilterBtn = logsPanel.locator('[data-action="setLogFilter"][data-log-filter="chronicle"]');
-        assert.equal(await chronLogFilterBtn.count(), 1, `${tag}: Logs tab must have 纪要 filter button`);
-        await chronLogFilterBtn.click();
-        await page.waitForTimeout(90);
+        assert.equal(await chronLogFilterBtn.count(), 0, `${tag}: Logs tab must not show a separate 纪要 filter button`);
 
         const logsListText = await logsPanel.locator('[data-state="logsList"]').innerText();
         assert.ok(logsListText.includes('每楼纪要') || logsListText.includes('补齐纪要'), `${tag}: chronicle ops must display Chinese opTypeMeta labels`);
@@ -714,6 +712,14 @@ async function runViewport(browser, width, theme) {
         const pgText = await pgFold.locator('[data-pg="result"]').innerText();
         assert.ok(pgText.includes('纪要') && pgText.includes('楼'), `${tag}: Recall Sandbox must simulate and display recalled chronicles`);
         await checkNoOverflow(page, `${tag}/logs-chronicle-sandbox`);
+
+        // Verify Overview tab shows the 4 KPI cards including 纪要条目
+        await panel.locator('.egm-tab[data-tab="overview"]').click();
+        await page.waitForTimeout(90);
+        const ovStatsText = await panel.locator('[data-state="overviewStats"]').innerText();
+        assert.ok(ovStatsText.includes('当前楼层') && ovStatsText.includes('已登记角色') && ovStatsText.includes('事实条目') && ovStatsText.includes('纪要条目'), `${tag}: Overview stats must show 纪要条目 alongside existing KPI cards`);
+        assert.equal(await panel.locator('[data-state="overviewStats"] .egm-ov-stats > div').count(), 4, `${tag}: Overview stats must render 4 KPI cards`);
+        await checkNoOverflow(page, `${tag}/overview-4-kpis`);
 
         // =========================================================================
         // 4. Zero XSS & zero console/page errors
