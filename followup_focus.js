@@ -3,6 +3,9 @@ import { floorStamp, rowData } from './floor_source.js';
 // Perform this after the writer pass has compressed any facts already present
 // in the recent story. Never rebuild a removed or redacted row from the graph.
 const heading = '【本轮约定与伏笔】';
+// Older TRANS-AM blind draws recognize the HARO prefix and exclude this
+// block just as they exclude private character memories.
+const memoryHeading = '【本轮记忆重点】[HARO CHARACTER KNOWLEDGE · 仅署名者]';
 const privateClose = '</private_memory>';
 
 function playerIndex(messages, chat) {
@@ -30,7 +33,13 @@ function playerIndex(messages, chat) {
 // where the writer pass placed them.
 function visibleRows(lines, focusLines) {
     const positions = new Map();
+    let chronicle = false;
     for (const [i, line] of lines.entries()) {
+        if (line.startsWith('<haro_chronicles ')) chronicle = true;
+        if (chronicle) {
+            if (line === '</haro_chronicles>') chronicle = false;
+            continue;
+        }
         if (!positions.has(line)) positions.set(line, []);
         positions.get(line).push(i);
     }
@@ -137,7 +146,7 @@ function compactBuild(messages, at, build, visible, refs) {
     if (text !== build.text) messages[messages.indexOf(target)] = {...target, content:target.content.replace(build.text, () => text)};
 }
 
-function splitMemory(lines, visible, maxPromptChars) {
+function splitMemory(lines, visible, maxPromptChars, priorities = []) {
     const moved = new Set();
     const groups = new Map();
     const add = (owners, line) => {
@@ -168,6 +177,12 @@ function splitMemory(lines, visible, maxPromptChars) {
         const ref = promise && /^[\w:.~-]{1,96}$/.test(promise.id) ? '「' + promise.id + '」' : '';
         add(row.owners, promise ? row.line.slice(0, -row.body.length) + '见上列约定' + ref : row.line);
     }
+    const hasFollowup = moved.size > 0;
+    for (const row of priorities) {
+        if (moved.has(row.index)) continue;
+        moved.add(row.index);
+        add(row.owners, '〔本轮相关〕' + row.line);
+    }
     if (!moved.size) return null;
     const kept = [];
     for (const [i, line] of lines.entries()) {
@@ -179,12 +194,17 @@ function splitMemory(lines, visible, maxPromptChars) {
     // boundary, but avoid empty episode and shared-memory headings.
     const memory = kept.filter((line, i) => {
         if (/^【事件段 · .*】$/.test(line)) return /^\d+\. \[/.test(kept[i+1]);
-        if (line === '【同场角色共有事实（按发生先后从早到晚排列）】：') return kept.some(s => /^- \[.* 共知.*\| id=/.test(s));
+        if (line === '【⭐ 核心记忆（常驻置顶）】：') return kept.some(s => /^⭐ \d+\. \[/.test(s));
+        if (line === '【同场角色共有事实（按发生先后从早到晚排列）】：') return kept.some(s => /^- (?:⭐ )?\[.* 共知.*\| id=/.test(s));
         if (/^【[^】]+ 的当前有效认知子图（.*）】：$/.test(line)) return kept.some(s => /^\d+\. \[.*\| id=/.test(s));
         return true;
     }).join('\n');
     const room = maxPromptChars - memory.length - 1;
-    const linesForFocus = [heading + '仅署名者按本人所知自然回应，勿强推履约或揭晓。'];
+    // TRANS-AM merges static system messages at the start of the request.
+    // Its existing dynamic marker keeps the reminder after the story instead.
+    const title = (hasFollowup ? heading : memoryHeading) + '[TA_DYNAMIC]';
+    const linesForFocus = [hasFollowup ? title + '仅署名者按本人所知自然回应，勿强推履约或揭晓。'
+        : title + '按本人所知自然回应，不复述清单。'];
     for (const group of groups.values()) linesForFocus.push('<private_memory of="' + group.names + '">', ...group.lines, privateClose);
     const focus = linesForFocus.join('\n');
     if (focus.length <= room) return {memory, focus};
@@ -192,10 +212,60 @@ function splitMemory(lines, visible, maxPromptChars) {
     // line or remove the name to fit. Separate audiences keep their tags.
     if (groups.size === 1) {
         const group = groups.values().next().value;
-        const short = [heading + '仅' + group.names + '知情', ...group.lines].join('\n');
+        const short = [title + '仅' + group.names + '知情', ...group.lines].join('\n');
         if (short.length <= room) return {memory, focus:short};
+        // Preserve the compact promise fallback for older, tight budgets.
+        if (hasFollowup && !priorities.length) {
+            const legacy = short.replace('[TA_DYNAMIC]', '');
+            if (legacy.length <= room) return {memory, focus:legacy};
+        }
     }
     return null;
+}
+
+// A compacted history row may itself have been reconstructed from Haro
+// grants (including paraphrased backfill facts). Keep the selected near-turn
+// account intact. Only shorten an exact, complete Haro projection, never
+// the original story, a free-form recap, or someone else's version.
+export function compactFocusedRecaps(messages, focus, focusLines, graph, npc) {
+    if (!focus || !npc || !focusLines?.length ||
+        !messages.some(m => m.role === 'system' && m.content === focus)) return;
+    const lines = new Set(focus.split('\n'));
+    const byFloor = new Map();
+    for (const row of focusLines) {
+        if (row.kind !== 'fact' || !row.direct || row.owners.length !== 1 || row.owners[0] !== npc ||
+            !lines.has('〔本轮相关〕' + row.line)) continue;
+        const fact = graph.facts.get(row.factId);
+        if (!fact || fact.messageId !== row.floor || !/^f\d+$/.test(fact.shortId) ||
+            fact.content !== row.body || /[<>\r\n]/.test(row.body)) continue;
+        const key = '当时所见所做：' + row.body;
+        const ref = '见本轮记忆 ' + fact.shortId;
+        if (key.length <= ref.length) continue;
+        if (!byFloor.has(row.floor)) byFloor.set(row.floor, new Map());
+        byFloor.get(row.floor).set(key, ref);
+    }
+    if (!byFloor.size) return;
+    const shorten = (text, floor) => {
+        const refs = byFloor.get(floor);
+        if (!refs) return text;
+        const {visibleLines} = graph.getFloorVisibilityForNpc(floor, npc);
+        if (visibleLines.join('；') !== text) return text;
+        return visibleLines.map(line => refs.get(line) || line).join('；');
+    };
+    for (const msg of messages) {
+        if (typeof msg.content !== 'string') continue;
+        const before = msg.content;
+        if (msg.role === 'assistant' && msg.__taHistoryCompacted === true && byFloor.has(msg.__taFloor)) {
+            msg.content = before.replace(/^(<ta_record>【历史摘要】\n)([^<>]+)(\n<\/ta_record>)$/u,
+                (_, start, text, end) => start + shorten(text, msg.__taFloor) + end);
+        } else if (msg.role === 'system' && msg.__taHistoryBackfilled && msg.__taHaroScoped &&
+            before.startsWith('【早先历史摘要补充 · 角色认知】\n')) {
+            msg.content = before.replace(/^(\[#(\d+) AI\] )([^\r\n]*)$/gm,
+                (_, label, n, text) => label + shorten(text, Number(n) - 1));
+        }
+        if (before !== msg.content && msg.__taRawContentBeforeTransform === before)
+            msg.__taRawContentBeforeTransform = msg.content;
+    }
 }
 
 // Keep the original budgeted memory intact when the active input, scope,
@@ -204,7 +274,7 @@ export function focusFollowups(messages, {ownMemory, focusLines = [], maxPromptC
     if ((!focusLines.length && !buildHint) ||
         !Number.isFinite(maxPromptChars) || !Array.isArray(messages) || messages.some(m =>
             m.role === 'tool' || m.tool_calls?.length || m.tool_call_id ||
-            (m.role === 'system' && typeof m.content === 'string' && m.content.startsWith(heading)))) return null;
+            (m.role === 'system' && typeof m.content === 'string' && (m.content.startsWith(heading) || m.content.startsWith(memoryHeading))))) return null;
     const at = playerIndex(messages, chat);
     if (at < 0) return null;
     const blocks = messages.filter(m => ownMemory && m.role === 'system' && !m.__taHistoryBackfilled &&
@@ -234,7 +304,22 @@ export function focusFollowups(messages, {ownMemory, focusLines = [], maxPromptC
         else referencedIds.push(row.factId);
         lines[row.index] = row.line = next;
     }
-    const result = splitMemory(lines, visible, maxPromptChars) ||
+    // Reuse exactly the lines surviving projection, budget and earlier
+    // compression. Keep drilled detail rows attached to their parent.
+    const reserved = new Set(visible.filter(row => row.kind !== 'fact').map(row => row.factId));
+    const priorities = visible.filter(row => row.kind === 'fact' && row.priority > 0 &&
+        !reserved.has(row.factId) && !buildHint?.promiseFacts?.has(row.factId) &&
+        !referencedIds.includes(row.factId) && !/^\s*↳/.test(lines[row.index+1] || '') &&
+        !/<\/?(?:private_memory|haro_chronicles)\b/.test(row.line))
+        .sort((a,b) => b.priority - a.priority || b.floor - a.floor || a.index - b.index)
+        .slice(0,5);
+    // Do not spend extra room to move a single marginal hit. In a tight
+    // budget keep the promises first; ordinary lines stay in the main block.
+    let result = null;
+    for (let size = priorities.length; size >= 2 && !result; --size) {
+        result = splitMemory(lines, visible, maxPromptChars, priorities.slice(0,size));
+    }
+    result ||= splitMemory(lines, visible, maxPromptChars) ||
         ((remapped.size || referencedIds.length) && {memory:lines.join('\n'),focus:''});
     if (!result) return null;
     const current = messages[memoryIndex];

@@ -56,7 +56,14 @@ function memoryDetails(messages, expected, graph, recentRows) {
     if (target.content.indexOf(expected) !== target.content.lastIndexOf(expected)) return result;
     const recent = recentEvidence(messages, recentRows);
     let isPrivate = false;
+    let inChronicle = false;
     const lines = expected.split('\n').map(line => {
+        // A line quoted in a chronicle is never an atomic memory receipt.
+        if (line.startsWith('<haro_chronicles ')) inChronicle = true;
+        if (inChronicle) {
+            if (line === '</haro_chronicles>') inChronicle = false;
+            return line;
+        }
         if (/^\s*<private_memory\b/i.test(line)) isPrivate = true;
         if (/^\s*<\/private_memory>/i.test(line)) isPrivate = false;
         const fact = /^(?:-|\d+\.) \[[^\n]*?\| id=([\w-]+)\] (.+)$/u.exec(line);

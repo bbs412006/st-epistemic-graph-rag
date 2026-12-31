@@ -729,12 +729,12 @@ export class LongTermEpistemicGraph {
         const rec = this.floorSummaries.get(floor);
         if (!rec || !Array.isArray(rec.segments) || rec.segments.length === 0) return false;
         if (!rec.segments.some(seg => typeof seg?.text === 'string' && seg.text.trim().length > 0)) return false;
-        if (msg != null && rec.sourceStamp) {
-            if (rec.manualEdited === true) return true;
-            const expected = typeof msg === 'string' ? msg : floorStamp(msg);
-            if (rec.sourceStamp !== expected) return false;
-        }
-        return true;
+        if (msg == null) return true;
+        if (typeof msg !== 'string' && rec.swipeId != null && rec.swipeId !== (msg.swipe_id ?? 0)) return false;
+        // Manual corrections survive text edits on their own branch only.
+        if (rec.manualEdited === true) return true;
+        const stamp = rec.sourceStamp || this.coveredFloors.get(floor);
+        return Boolean(stamp && stamp === (typeof msg === 'string' ? msg : floorStamp(msg)));
     }
 
     deleteFloorSummary(floor) {

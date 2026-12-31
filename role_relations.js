@@ -1,5 +1,6 @@
 // One-way relationship projection and rollback for both actor kinds.
 import { createNullDict, hasOwn } from './graph_primitives.js';
+import { isEdgeLeakQuarantined } from './recall_feedback.js';
 import { relationLabels, relationSentences, verifiedAttitude } from './relation_evidence.js';
 import { isPersonaReference } from './persona_identity.js';
 import {
@@ -224,14 +225,14 @@ export function getPromptRelationsAtFloor(graph, npcId, maxFloor = Infinity, rea
     for (const [target, row] of Object.entries(relations)) {
         if (/^@user:/i.test(target)) continue;
         const display = graph.npcs.get(target)?.name || target;
-        const verifiedKeyIds = Array.isArray(row.keyFactIds)
-            ? row.keyFactIds.filter(fid => {
-                const f = graph.facts?.get(fid);
-                if (!f || f.sourceDeleted || graph.isFactSourceDeleted?.(f)) return false;
-                const edge = graph._evidenceAt?.(npcId, fid, maxFloor);
-                return Boolean(edge && !edge.forgotten && edge.confidence !== 0);
-            })
-            : [];
+        const keys = new Set(Array.isArray(row.keyFactIds) ? row.keyFactIds : []);
+        if (row.evidenceFactId) keys.add(row.evidenceFactId);
+        const verifiedKeyIds = [...keys].filter(fid => {
+            const f = graph.facts?.get(fid);
+            if (!f || f.sourceDeleted || graph.isFactSourceDeleted?.(f)) return false;
+            const edge = graph._evidenceAt?.(npcId, fid, maxFloor);
+            return Boolean(edge && !edge.forgotten && edge.confidence !== 0 && !isEdgeLeakQuarantined(edge));
+        });
         const safeVariants = Array.isArray(row.addressVariants)
             ? row.addressVariants.map(v => graph._safeRelationText(v)).filter(Boolean)
             : [];

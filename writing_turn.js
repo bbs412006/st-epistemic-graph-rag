@@ -19,7 +19,7 @@ import { computeVisibleFullFloors, currentQueryTurn, inferLatestSceneLocation, n
 import { eventSource, event_types, extension_prompt_types, setExtensionPrompt } from '../../../../script.js';
 import { filterOutgoingArchive } from './request_delivery.js';
 import { describeAssistantStoryBody } from './story_filter.js';
-import { floorStamp, rowData } from './floor_source.js';
+import { floorStamp, isReadableChatRow, rowData } from './floor_source.js';
 import { turnContinuityHint, buildDynamicStateAnchors } from './turn_local.js';
 import { realtimeEventAt } from './turn_identity.js';
 import { buildConnectionPaused } from './task_recovery.js';
@@ -42,7 +42,17 @@ function _wtNativeChronicleState(graph, s) {
     return { active, enabled, hasChronicles, keepRecentRaw, recallMaxCount, recallMaxChars };
 }
 
-function _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, keepRecentRaw) {
+// Exclude stale, hidden or missing sources even outside the preset's window.
+function excludedChronicleFloors(graph, rawChat) {
+    const excluded = new Set();
+    for (const floor of graph.floorSummaries.keys()) {
+        const msg = rawChat[floor];
+        if (!isReadableChatRow(msg, {allowUser:true}) || !graph.hasValidFloorSummary(floor, msg)) excluded.add(floor);
+    }
+    return excluded;
+}
+
+function _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, keepRecentRaw, excluded) {
     const trimmable = new Set();
     if (!Array.isArray(chat) || !chat.length || typeof graph?.hasValidFloorSummary !== 'function') return trimmable;
     const visibleIndices = [];
@@ -58,7 +68,7 @@ function _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, gr
         const fl = precomputedFloors[idx];
         if (!Number.isInteger(fl) || fl < 0) continue;
         // Pass 1 (fail-closed): trim older floors that directly have a verified valid chronicle.
-        if (graph.hasValidFloorSummary(fl, rawChat?.[fl] ?? chat[idx])) {
+        if (graph.floorSummaries.has(fl) && !excluded.has(fl)) {
             trimmable.add(fl);
         }
     }
@@ -522,7 +532,9 @@ function _wtRecordTurnReceipt({
     promptState.lastInterceptorSnapshot = {
         chatId: startChatId,
         trace, readView:graph,
-        evidence:graph.captureDeliveryEvidence(injectedFactsByNpc,retrievalMsgId),
+        evidence:graph.captureDeliveryEvidence(chronicleMeta?.relationEvidence
+            ? [...injectedFactsByNpc, ...chronicleMeta.relationEvidence] : injectedFactsByNpc, retrievalMsgId),
+        chronicleEvidence:chronicleMeta?.delivery,
         personaStamp: expectedPersona,
         activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
         epoch: myEpoch,
@@ -886,8 +898,9 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     const visibleFullFloors = computeVisibleFullFloors(chat, precomputedFloors, rawChat, effectivePreCutoff, resolvedNpc, isSceneMode, s, graph, preFirstNarrative);
 
     const ncState = _wtNativeChronicleState(graph, s);
+    const excludedFloors = ncState.active ? excludedChronicleFloors(graph, rawChat) : null;
     const chronicleTrimmableFloors = ncState.active
-        ? _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, ncState.keepRecentRaw)
+        ? _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, graph, ncState.keepRecentRaw, excludedFloors)
         : new Set();
     if (chronicleTrimmableFloors.size > 0) {
         let maxTrimmed = hiddenFloorCeiling ?? -Infinity;
@@ -966,7 +979,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                     chronicleRecall: ncState.active ? {
                         enabled: true,
                         querySegments,
-                        cutoff: chronicleCutoff,
+                        cutoff: chronicleCutoff, excludedFloors,
                         maxCount: ncState.recallMaxCount,
                         maxChars: ncState.recallMaxChars
                     } : null,
@@ -1007,7 +1020,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                         sceneAudience: null,
                         isSceneMode: false,
                         visibleFullFloors,
-                        cutoff: chronicleCutoff,
+                        cutoff: chronicleCutoff, excludedFloors,
                         factScoreByFloor,
                         maxCount: ncState.recallMaxCount,
                         maxChars: ncState.recallMaxChars

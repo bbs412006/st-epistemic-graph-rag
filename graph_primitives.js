@@ -400,6 +400,22 @@ export function escapeXmlCloseTags(text) {
     return text.replace(/<\/(epistemic_long_term_memory|private_memory|narrator_memory)\b/gi, '&lt;/$1');
 }
 
+// Only positive evidence of relevance to this turn can move an ordinary
+// memory. Recency, a popular name and a high lifetime recall count do not.
+function turnFocusPriority(item, fact) {
+    const b = item.scoreBreakdown;
+    if (!b || b.noisePenalty || b.avoidPenalty || item.isSupersededInNpcMind || item.drilledDetails?.length || item.isEpisode ||
+        fact?.narrative || fact?.importance === 'low' || item.memoryTier === 'transient') return 0;
+    const topic = Number(b.topicLexical ?? b.lexical) || 0;
+    const direct = b.currentTurnLearnedTriggerHit || b.focusedPath || b.referenceBoost > 0 || b.turnBoost > 0;
+    const model = Number(item.llmRerankScore ?? b.llmScore);
+    const semantic = b.hasRealVector && b.vector >= 0.65 ? b.vector : 0;
+    if (!direct && topic < 0.12 && !(model >= 0.65) && !semantic) return 0;
+    return 1 + Math.min(1, Number(item.score) || 0) + Math.min(1, Math.max(topic, semantic)) +
+        (direct ? 0.45 : 0) + (item.isCore || fact?.importance === 'milestone' ? 0.2 : 0) +
+        (fact?.state || item.conflictRumor || b.relationBoost ? 0.15 : 0);
+}
+
 // Capture only the rendering actually inside the recall budget. The final
 // writer pass may move these rows, but cannot look up more graph knowledge.
 export function focusFact(graph, line, owners, item, hint) {
@@ -410,7 +426,7 @@ export function focusFact(graph, line, owners, item, hint) {
     const event = direct && graph.events.get(fact.eventId);
     const stamp = event && !event.backfill && !event.npcRepair ? event.floorStamp : null;
     return {line, owners, kind:hint ? 'thread' : 'fact', factId:item.factId, body:escapeXmlCloseTags(item.effectiveText),
-        floor:fact?.messageId, stamp};
+        floor:fact?.messageId, stamp, direct: Boolean(direct), priority:turnFocusPriority(item, fact)};
 }
 
 export function focusPromise(reminder, commitment) {

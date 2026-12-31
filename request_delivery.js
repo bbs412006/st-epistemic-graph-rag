@@ -2,7 +2,8 @@
 import { currentSceneAudience, finalTurnCue, historySummary, latestStoryIssue, openingChanged, recapOnly, recentNarrativeRows, recentNarrativeStart, recentWriterText, sceneHistoryText, sceneOmission, scopeHistoryBackfill, switchedOpening } from './history_window.js';
 import { getContext } from '../../../extensions.js';
 import { archiveState, promptState, storeState } from './runtime_state.js';
-import { focusFollowups } from './followup_focus.js';
+import { validChronicleDelivery } from './floor_chronicles.js';
+import { compactFocusedRecaps, focusFollowups } from './followup_focus.js';
 import { isTransAmAuxiliaryMessage, outgoingText, replaceOutgoingText } from './outgoing_text.js';
 import { rowData } from './floor_source.js';
 import { ASSISTANT_GENERATION_TYPES, MODULE, currentChatId, getSettings } from './runtime_config.js';
@@ -135,8 +136,13 @@ export async function filterOutgoingArchive(data) {
     }
     if (writing && captured?.chatId === chatId && captured?.epoch === startEpoch &&
         !samePerspective(captured, ctx)) return discardStalePrompt(data, ctx, startEpoch);
-    if (delivery && captured.evidence && !graphForSend(chatId).validDeliveryEvidence(captured.evidence))
-        return discardStalePrompt(data,ctx,startEpoch,'选入的记忆已撤回或被修订，请重新生成。',captured);
+    if (delivery) {
+        const current = graphForSend(chatId);
+        if (captured.chronicleEvidence && !validChronicleDelivery(current, ctx.chat, captured.chronicleEvidence))
+            return discardStalePrompt(data, ctx, startEpoch, '已选纪要的原楼、分支或知情范围已变化，请重新生成。', captured);
+        if (captured.evidence && !current.validDeliveryEvidence(captured.evidence))
+            return discardStalePrompt(data, ctx, startEpoch, '选入的记忆已撤回或被修订，请重新生成。', captured);
+    }
     // Number callbacks before any asynchronous archive reads. A slow earlier
     // read cannot overwrite the receipt of a later pass.
     if (delivery) {
@@ -394,9 +400,16 @@ export async function filterOutgoingArchive(data) {
     if (delivery && captured === promptState.lastInterceptorSnapshot) {
         const original = logCapture.ownMemory ?? captured.storyMemory;
         const moved = haroFollowups && !archiveState.backfillJob && (captured.focusLines?.length || captured.buildHint) && focusFollowups(data.messages, {
-            ownMemory: original, focusLines: captured.focusLines, maxPromptChars: captured.maxPromptChars,
+            ownMemory: original, focusLines: captured.focusLines,
+            // Chronicles already have their own budget. Moving existing rows
+            // may spend only the remaining ordinary memory allowance.
+            maxPromptChars: captured.maxPromptChars + (captured.chronicleChars ? captured.chronicleChars + 1 : 0),
             chat: liveCtx.chat, buildHint: captured.buildHint
         });
+        if (haroFollowups && !isSceneMode && !archiveState.backfillJob) {
+            compactFocusedRecaps(data.messages, (moved || captured.deliveryCopy)?.focus,
+                captured.focusLines, graph, resolvedNpc);
+        }
         if (pass === captured.deliveryPass && captured.recallLogId && captured.recallLogId === promptState.pendingRecallContext?.recallLogId &&
             !promptState.pendingRecallContext.replySettled) {
             captured.deliveryObjects.add(data.messages);
@@ -448,7 +461,7 @@ export async function filterOutgoingArchive(data) {
             const text = outgoingText(msg);
             if (!text) continue;
             if (text.includes(HARO_MEMORY_MARKER) || text.includes('<epistemic_long_term_memory') ||
-                (msg.role === 'system' && text.startsWith('【本轮约定与伏笔】'))) {
+                (msg.role === 'system' && (text.startsWith('【本轮约定与伏笔】') || text.startsWith('【本轮记忆重点】')))) {
                 const chronBlocks = text.match(/<haro_chronicles\b[^>]*>[\s\S]*?<\/haro_chronicles>/g);
                 const chronTok = chronBlocks ? estimateTokens(chronBlocks.join('\n')) : 0;
                 chronicleTokens += chronTok;

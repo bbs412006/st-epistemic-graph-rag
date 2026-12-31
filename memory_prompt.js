@@ -65,45 +65,64 @@ function prepareChronicleDedupContext(graph, recalledChronicles, extraCommitment
         ? recalledChronicles.expandedFloors
         : new Set(selected.map(it => it?.floor).filter(fl => Number.isInteger(fl) && fl >= 0));
     if (!expandedFloors.size) return null;
-    const coveredFactIds = recalledChronicles.coveredFactIds instanceof Set
-        ? recalledChronicles.coveredFactIds
-        : new Set(selected.flatMap(it => Array.isArray(it?.factIdsCovered) ? it.factIdsCovered : []));
-    const publicChronicleFloors = new Set();
-    for (const it of selected) {
-        if (!Number.isInteger(it?.floor)) continue;
-        const segs = Array.isArray(it.visibleSegments) ? it.visibleSegments : null;
-        if (!segs || segs.some(s => s?.visibility !== 'private')) {
-            publicChronicleFloors.add(it.floor);
-        }
+    // factIdsCovered is a retrieval signal, not proof that the prose contains
+    // every ordinary fact on this floor. Compare the actual visible segments.
+    const segments = new Map();
+    for (const item of selected) {
+        const visible = item.visibleSegments || [{text:item.text}];
+        segments.set(item.floor, visible.map(seg => ({
+            text: comparableFactText(seg.text),
+            recipients: seg.visibility === 'private' ? new Set(seg.recipients || []) : null,
+            ids: new Set((seg.factIds || []).map(id => graph.resolveFactRef?.(id)?.id || id))
+        })));
     }
-    const commitmentFactIds = collectActiveCommitmentFactIds(graph, extraCommitments);
-    return { selected, expandedFloors, coveredFactIds, publicChronicleFloors, commitmentFactIds };
+    return { selected, expandedFloors, segments, commitmentFactIds:collectActiveCommitmentFactIds(graph, extraCommitments) };
 }
 
-function shouldSuppressExpandedFloorFact(item, fact, edge, dedupCtx, { isCore = false } = {}) {
-    if (!dedupCtx) return false;
-    const floor = Number.isInteger(fact?.messageId)
-        ? fact.messageId
-        : (Number.isInteger(item?.messageId) ? item.messageId : null);
-    if (floor === null || !dedupCtx.expandedFloors.has(floor)) return false;
+function comparableFactText(value) {
+    return String(value || '').replace(/\s+/gu, '').replace(/[。！.!]+$/u, '');
+}
 
-    // Always preserve core facts, explicit multi-hop focus paths, secrets/sensitive details,
-    // distorted/rumor/inferred beliefs, and commitment-linked facts.
-    if (isCore || item?.isCore || fact?.importance === 'milestone') return false;
-    if (item?.scoreBreakdown?.focusedPath) return false;
-    if (fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length || fact?.inferenceTarget) return false;
-    if (edge?.distortedContent || item?.conflictRumor || edge?.conflictRumor) return false;
-    if (item?.sourceType === 'RUMOR_FALSE' || item?.sourceType === 'INFERRED') return false;
+function chronicleContains(dedup, floor, id, text, owners) {
+    const body = comparableFactText(text);
+    if (!body || !owners.length) return false;
+    return dedup?.segments.get(floor)?.some(seg => {
+        if (seg.recipients && !owners.every(owner => seg.recipients.has(owner))) return false;
+        if (seg.ids.has(id) || seg.text === body) return true;
+        // A substring within a negation, question or longer claim isn't
+        // enough to replace an independent memory.
+        if (body.length < 6) return false;
+        const start = seg.text.indexOf(body);
+        const end = start + body.length;
+        return start >= 0 && (!start || /[，,。！？；;：:]/u.test(seg.text[start - 1])) &&
+            (end === seg.text.length || /[，,。！；;]/u.test(seg.text[end]));
+    });
+}
 
-    const factId = fact?.id || item?.factId || '';
-    if (factId && dedupCtx.commitmentFactIds.has(factId)) return false;
-
-    return dedupCtx.publicChronicleFloors.has(floor) || (Boolean(factId) && dedupCtx.coveredFactIds.has(factId));
+function shouldSuppressExpandedFloorFact(item, fact, edge, dedup, owners, isCore = false) {
+    const floor = fact?.messageId ?? item?.messageId;
+    if (!dedup?.expandedFloors.has(floor)) return false;
+    if (!fact || !item || isCore || item.isCore || ['milestone', 'high'].includes(fact.importance) ||
+        item.isSupersededInNpcMind || item.scoreBreakdown?.focusedPath) return false;
+    if (fact?.isSecret || fact?.subtle || fact?.requiresAbilities?.length || fact?.inferenceTarget ||
+        fact?.narrative || fact?.state || fact?.category === 'relation' || fact?.category === 'state') return false;
+    if (!['ACTOR','WITNESS'].includes(item?.sourceType) || edge?.distortedContent || item.effectiveText !== fact?.content ||
+        item.conflictRumor || edge?.conflictRumor || item.epistemicNote || item.globallyOutdatedButNpcUnaware ||
+        item.drilledDetails?.length || dedup.commitmentFactIds.has(fact.id)) return false;
+    // Shared rows never render second-order notes. Only keep a separate
+    // row when it adds another perspective the reader would otherwise lose.
+    if (item.injectSecondOrder && item.secondOrderAware?.some(a => a.stance || !owners.includes(a.npcId))) return false;
+    return chronicleContains(dedup, floor, fact.id, item.effectiveText, owners);
 }
 
 function writeChronicleTelemetry(outMeta, selected, chronicleBlock, dedupedCount, rawResult = null) {
     if (!outMeta || typeof outMeta !== 'object') return;
     const rows = Array.isArray(selected) ? selected : [];
+    // Never serialize the delivery evidence into logs, score requests or saves.
+    if (rows.length && rawResult?.perspective) Object.defineProperty(outMeta, 'delivery', {
+        value: { perspective:rawResult.perspective, floors:rows.map(it => it.floor), block:chronicleBlock },
+        enumerable:false, configurable:true
+    });
     outMeta.chronicleCount = rows.length;
     outMeta.chronicleChars = chronicleBlock.length;
     outMeta.chronicleFloors = rows.map(it => it.floor);
@@ -128,7 +147,51 @@ function writeChronicleTelemetry(outMeta, selected, chronicleBlock, dedupedCount
     });
 }
 
-function formatRelationBrief(graph, r) {
+// Relationship quotations must be revalidated for delivery, but are not
+// extra search results and must not inflate recall counts or AI scoring.
+function trackRelationQuotes(meta, owner, quotes) {
+    if (!meta || !quotes?.length) return;
+    if (!meta.relationEvidence) Object.defineProperty(meta, 'relationEvidence', {
+        value: [], enumerable: false, configurable: true
+    });
+    meta.relationEvidence.push([owner, quotes]);
+}
+
+// Use only an already verified, outgoing relationship. Never pull in the
+// other person's impression or the objective version behind a retelling.
+function relationBasis(graph, r, {owner, cutoff, shown, chronicles, quoted}) {
+    if (!r.keyFactIds?.length) return '';
+    for (const id of r.keyFactIds.slice().reverse()) {
+        const f = graph.facts.get(id);
+        if (!f || f.isSecret || f.subtle || f.requiresAbilities?.length || f.inferenceTarget ||
+            f.authorOriginalContent || f.evidenceIssue || f.messageId > cutoff || f.sourceDeleted ||
+            graph.isFactSourceDeleted?.(f) || f.authorRevoked?.includes(owner)) continue;
+        const edge = graph._evidenceAt(owner,id,cutoff);
+        if (!edge || edge.forgotten || edge.confidence === 0 || isEdgeLeakQuarantined(edge)) continue;
+        const text = graph._safeRelationText(edge.distortedContent || f.content);
+        if (!text || !text.includes(r.target) || /[<>\r\n]/.test(text)) continue;
+        if (shown.has(id) || chronicleContains(chronicles, f.messageId, id, text, [owner])) continue;
+        if (text.length > 72 || f.narrative || f.state || f.supersededBy || edge.conflictRumor) continue;
+        const label = edge.sourceType === 'INFERRED' ? '本人推测' :
+            (['HEARSAY', 'RUMOR_FALSE'].includes(edge.sourceType) || edge.distortedContent) ? '仅听说，未核实' :
+            ['ACTOR', 'WITNESS'].includes(edge.sourceType) ? '相关经历' : '';
+        if (!label) continue;
+        shown.add(id);
+        quoted.push({factId: id});
+        return label + '：' + text;
+    }
+    return '';
+}
+
+function perspectiveCue(item, fact) {
+    if (item.isSupersededInNpcMind) return ' · 本人已知后有变化';
+    if (item.globallyOutdatedButNpcUnaware || fact?.state || fact?.category === 'state') return ' · 本人最后所知';
+    if (item.sourceType === 'INFERRED' || item.sourceType === 'RUMOR_FALSE') return ' · 不作定论';
+    if (item.sourceType === 'HEARSAY') return ' · 仅知所闻版本';
+    return '';
+}
+
+function formatRelationBrief(graph, r, context) {
     const kind = typeof r?.kind === 'string' ? r.kind.trim() : '';
     const stance = typeof r?.stance === 'string' ? r.stance.trim() : '';
     const trust = typeof r?.trust === 'string' ? r.trust.trim() : '';
@@ -137,7 +200,7 @@ function formatRelationBrief(graph, r) {
     const addressVariants = Array.isArray(r?.addressVariants)
         ? r.addressVariants.map(v => String(v || '').trim()).filter(v => v && v !== addressAs && v !== targetName)
         : [];
-    const note = typeof r?.note === 'string' ? r.note.trim() : '';
+    const note = String(r.note || '').trim() || relationBasis(graph, r, context);
     const polLabel = !stance && r?.polarity && r.polarity !== 'neutral' ? relationPolarityLabel(r.polarity) : '';
     const headParts = [];
     if (kind) headParts.push(kind);
@@ -451,7 +514,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
         const account = f.sourceType === 'RUMOR_FALSE'
             ? `我只听${f.sourceNpc || '别人'}说过：“${f.effectiveText}”我没有亲眼见过，不能确定。`
             : f.effectiveText;
-        return escapeXmlCloseTags(`${prefix}${i + 1}. [${timeLabel} | ${formatSource(f)}${hopTag}${threadHint(f)} | id=${shortId}] ${account}${conflictNote}${evoNote}${tomNote}`);
+        return escapeXmlCloseTags(`${prefix}${i + 1}. [${timeLabel} | ${formatSource(f)}${perspectiveCue(f, fact)}${hopTag}${threadHint(f)} | id=${shortId}] ${account}${conflictNote}${evoNote}${tomNote}`);
     };
 
     const tightBudget = maxPromptChars < 512;
@@ -482,7 +545,7 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     let chronicleExpandedDedupedFacts = 0;
     const sortedActive = chronicleDedupCtx
         ? rawSortedActive.filter(entry => {
-            if (shouldSuppressExpandedFloorFact(entry.item, entry.fact, entry.edge, chronicleDedupCtx)) {
+            if (shouldSuppressExpandedFloorFact(entry.item, entry.fact, entry.edge, chronicleDedupCtx, [resolvedNpc])) {
                 chronicleExpandedDedupedFacts++;
                 return false;
             }
@@ -503,11 +566,14 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
         priorityTargets,
         maxCount: 4
     });
+    const relationQuotes = [];
+    let relationLine = '';
     if (pickedRelations.length) {
-        const relText = pickedRelations
-            .map(r => formatRelationBrief(graph, r))
-            .join('；');
-        rawSupplemental.push(`【${escapeXmlCloseTags(resolvedNpc)} 的单向主观关系印象（仅本人视角）】：${escapeXmlCloseTags(relText)}`);
+        const shown = new Set([...sortedCore, ...sortedActive, ...sortedHist].map(e => e.item.factId));
+        const context = {owner: resolvedNpc, cutoff: retrievalCutoff, shown, chronicles: chronicleDedupCtx, quoted: relationQuotes};
+        const relText = pickedRelations.map(r => formatRelationBrief(graph, r, context)).join('；');
+        relationLine = `【${escapeXmlCloseTags(resolvedNpc)} 的单向主观关系印象（仅本人视角）】：${escapeXmlCloseTags(relText)}`;
+        rawSupplemental.push(relationLine);
     }
     const incomingAddresses = selectIncomingAddressHints(graph, resolvedNpc, retrievalCutoff, {
         presentNpcs: singleAudience,
@@ -591,6 +657,9 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     });
     const { profileLines, picked, budget } = selection;
     let used = selection.used;
+    // A quoted basis goes through the same last-moment evidence validation
+    // as ordinary facts, only when the whole relationship line survived.
+    if (profileLines.includes(relationLine)) trackRelationQuotes(outMeta, resolvedNpc, relationQuotes);
     for (const [i, reminder] of reminders.entries()) {
         if (!profileLines.includes(reminder.line)) continue;
         if (Array.isArray(outCommitmentReminders)) outCommitmentReminders.push(reminder);
@@ -751,6 +820,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
                 querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
                 isSceneMode: true,
                 sceneAudience: null,
+                excludedFloors: chronicleRecall.excludedFloors,
                 visibleFullFloors,
                 cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
                 maxCount: chronicleRecall.maxCount,
@@ -761,7 +831,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             ? formatChronicleInjectionBlock(fallbackChronicles.selected)
             : '';
         if (outMeta && (recalledChronicles || chronicleRecall)) {
-            writeChronicleTelemetry(outMeta, fallbackChronicles?.selected || [], fallbackChronicleBlock, 0);
+            writeChronicleTelemetry(outMeta, fallbackChronicles?.selected || [], fallbackChronicleBlock, 0, fallbackChronicles);
         }
         if (!narratorOnly && !fallbackChronicleBlock) return '';
         const nHeader = [
@@ -833,6 +903,32 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         graph, filteredByNpc, currentMsgId, focusSet, outRecallDetails
     });
 
+    let resolvedChronicles = recalledChronicles;
+    if (!resolvedChronicles && chronicleRecall?.enabled && graph.floorSummaries?.size > 0) {
+        const factScoreByFloor = buildFactScoreByFloor(graph, [
+            sharedEntries,
+            ...privateEntriesByNpc.values(),
+            ...rawByNpc.flatMap(r => [r.activeFacts, r.historicalFacts])
+        ]);
+        const chronicleAudience = Array.isArray(chronicleRecall.sceneAudience) && chronicleRecall.sceneAudience.length
+            ? chronicleRecall.sceneAudience
+            : [...new Set([...npcs, ...observedPresent])];
+        resolvedChronicles = selectFloorChroniclesForRecall(graph, {
+            queryText: safeQueryText,
+            querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
+            activeId: '',
+            sceneAudience: chronicleAudience,
+            excludedFloors: chronicleRecall.excludedFloors,
+            isSceneMode: true,
+            visibleFullFloors,
+            cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
+            factScoreByFloor,
+            maxCount: chronicleRecall.maxCount,
+            maxChars: chronicleRecall.maxChars
+        });
+    }
+    const sceneChronicleDedupCtx = prepareChronicleDedupContext(graph, resolvedChronicles);
+
     const rawPrivateSuppByNpc = new Map();
     const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
     const sceneStoryTime = graph.calendarAt(sceneCutoff,presetCalendar);
@@ -884,10 +980,12 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             maxCount: 3
         });
         if (npcRelPicked.length) {
-            const relSummary = npcRelPicked
-                .map(r => formatRelationBrief(graph, r))
-                .join('；');
-            suppItems.push({ line: escapeXmlCloseTags(`- [单向主观关系印象（仅本人视角）] ${relSummary}`), priority: 0.95 });
+            const row = filteredByNpc.find(r => r.rec.npc === npc);
+            const shown = new Set(row?.filteredActive.map(it => it.factId));
+            const quoted = [];
+            const context = {owner: npc, cutoff: sceneCutoff, shown, chronicles: sceneChronicleDedupCtx, quoted};
+            const relSummary = npcRelPicked.map(r => formatRelationBrief(graph, r, context)).join('；');
+            suppItems.push({ line: escapeXmlCloseTags(`- [单向主观关系印象（仅本人视角）] ${relSummary}`), priority: 0.95, quoted });
         }
         const npcIncomingAddresses = selectIncomingAddressHints(graph, npc, sceneCutoff, {
             presentNpcs: sceneAudience,
@@ -930,35 +1028,11 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         if (suppItems.length) rawPrivateSuppByNpc.set(npc, suppItems);
     }
 
-    let resolvedChronicles = recalledChronicles;
-    if (!resolvedChronicles && chronicleRecall?.enabled && graph.floorSummaries?.size > 0) {
-        const factScoreByFloor = buildFactScoreByFloor(graph, [
-            sharedEntries,
-            ...privateEntriesByNpc.values(),
-            ...rawByNpc.flatMap(r => [r.activeFacts, r.historicalFacts])
-        ]);
-        const chronicleAudience = Array.isArray(chronicleRecall.sceneAudience) && chronicleRecall.sceneAudience.length
-            ? chronicleRecall.sceneAudience
-            : [...new Set([...npcs, ...observedPresent])];
-        resolvedChronicles = selectFloorChroniclesForRecall(graph, {
-            queryText: safeQueryText,
-            querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
-            activeId: '',
-            sceneAudience: chronicleAudience,
-            isSceneMode: true,
-            visibleFullFloors,
-            cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
-            factScoreByFloor,
-            maxCount: chronicleRecall.maxCount,
-            maxChars: chronicleRecall.maxChars
-        });
-    }
-    const sceneChronicleDedupCtx = prepareChronicleDedupContext(graph, resolvedChronicles);
     const chronicleBlock = sceneChronicleDedupCtx ? formatChronicleInjectionBlock(sceneChronicleDedupCtx.selected) : '';
     let chronicleExpandedDedupedFacts = 0;
     const activeSharedEntries = sceneChronicleDedupCtx
         ? sharedEntries.filter(se => {
-            if (shouldSuppressExpandedFloorFact(se.sample, se.fact, se.edge, sceneChronicleDedupCtx, { isCore: se.isCore })) {
+            if (shouldSuppressExpandedFloorFact(se.sample, se.fact, se.edge, sceneChronicleDedupCtx, [...se.holders], se.isCore) && !se.drilledDetails?.length) {
                 chronicleExpandedDedupedFacts++;
                 return false;
             }
@@ -971,7 +1045,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             for (const [npc, entries] of privateEntriesByNpc) {
                 const kept = [];
                 for (const pe of entries) {
-                    if (shouldSuppressExpandedFloorFact(pe.item, pe.fact, pe.edge, sceneChronicleDedupCtx, { isCore: pe.isCore })) {
+                    if (shouldSuppressExpandedFloorFact(pe.item, pe.fact, pe.edge, sceneChronicleDedupCtx, [npc], pe.isCore) && !pe.drilledDetails?.length) {
                         chronicleExpandedDedupedFacts++;
                         continue;
                     }
@@ -1001,7 +1075,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const timeLabel = formatChronologicalLabel(fact, edge, currentStoryTime, currentFloor, presetCalendar);
         const names = [...holders].join('、');
         const coreMark = isCore ? '⭐ ' : '';
-        const line = escapeXmlCloseTags(`- ${coreMark}[${timeLabel} | ${names} 共知${threadLabel} | id=${shortId}] ${sample.effectiveText}`);
+        const line = escapeXmlCloseTags(`- ${coreMark}[${timeLabel} | ${names} 共知${perspectiveCue(sample, fact)}${threadLabel} | id=${shortId}] ${sample.effectiveText}`);
         const limited = isSharedLimited(se);
         return limited ? `<private_memory of="${escapeXmlCloseTags(names)}">\n${line}\n</private_memory>` : line;
     };
@@ -1024,7 +1098,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const conflict = rumor?.distortedContent
             ? `（另有来自${rumor.sourceNpc || '他人'}的冲突传言：“${rumor.distortedContent}”，未核实）` : '';
         const coreMark = isCore ? '⭐ ' : '';
-        return escapeXmlCloseTags(`- ${coreMark}[${timeLabel}${attribution}${threadHint(item)} | id=${shortId}] ${item.effectiveText}${conflict}${evoNote}${tomNote}`);
+        return escapeXmlCloseTags(`- ${coreMark}[${timeLabel}${attribution}${perspectiveCue(item, fact)}${threadHint(item)} | id=${shortId}] ${item.effectiveText}${conflict}${evoNote}${tomNote}`);
     };
 
     const tightBudget = maxPromptChars < 512;
@@ -1101,7 +1175,8 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const sorted = [...entries].sort(compareSceneEntries);
         const clusterMeta = (e) => {
             const fact = e.fact;
-            if (!fact || e.isCore || fact.isEpisode || e.drilledDetails?.length) return null;
+            if (!fact || e.isCore || fact.isEpisode || e.drilledDetails?.length ||
+                perspectiveCue(e.item || e.sample, fact)) return null;
             const loc = sceneLocFor(fact);
             const placeKey = loc || (fact.eventId ? `ev:${fact.eventId}` : '');
             if (!placeKey) return null;
@@ -1341,6 +1416,9 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const tagOpen = `<private_memory of="${escapeXmlCloseTags(npc)}">`;
         const tagClose = `</private_memory>`;
         const lines = [...pickedSupp.map(s => s.line)];
+        for (const {orderIdx} of pickedSupp) {
+            trackRelationQuotes(outMeta, npc, rawPrivateSuppByNpc.get(npc)[orderIdx].quoted);
+        }
         for (const p of picked) {
             lines.push(p.line);
             const dLines = collectDrillLines(p.drilledDetails);
