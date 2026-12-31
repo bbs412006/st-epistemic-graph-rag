@@ -2396,6 +2396,7 @@ export const wandActions = {
                 summary: saved.overview || `${saved.totalChars} 字`
             });
             uiHooks.updateStatus?.();
+            syncHaroBridgeState();
             refreshMemoryPanel('data');
             return saved;
         });
@@ -2419,6 +2420,7 @@ export const wandActions = {
                 });
             }
             uiHooks.updateStatus?.();
+            syncHaroBridgeState();
             refreshMemoryPanel('data');
             return ok;
         });

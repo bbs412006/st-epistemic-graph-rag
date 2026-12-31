@@ -329,9 +329,9 @@ function _wtComposeBuildRulesAndConsolidation({
                 compactLines.push(`- "${activeNpc}" 是卡名，禁止写入 present/grants。`);
             }
             compactLines.push(characterRules({allowBeliefs:s.recallV2?.theoryOfMind!==false}));
-            compactLines.push('- 伤势变化/痊愈、职务任免、物品易手/消耗或跨地离场用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或增量变化的身份、势力、职业职务、外貌穿戴、处境情绪、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
+            compactLines.push('- 伤势变化/痊愈、职务任免、物品易手/消耗或跨地离场用 facts[].state 沿用实体和字段，填新值及 supersedesFactId。profilePatches 填首次明确或增量变化的身份(identity)、势力(affiliation)、职衔(role)、特色自称(selfTitle，普通“我”留空)、外貌穿戴、处境情绪、性格，附具名 quote 原句，值摘原词，未知略。逐人核对亲历、接收和目击，确知者各给 grants，旁人不知情勿合写。回忆、传言、假设勿改现状。');
             if (protagonistName) compactLines.push(`- 主角「${protagonistName}」（可用真名或 user）与其他角色同等建图与授权，持久变化写 profilePatches / facts[].state 并附 quote，主角主动关系据正文或用户原话。`);
-            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（若出现稳定公开昵称可在可选字段 aliases:{"真名":["昵称"]} 中记录，勿填大叔/老板/先生等通用称谓）。`);
+            if (knownNames) compactLines.push(`- 已有角色名（请复用）：${knownNames}（稳定跨场景昵称/外号写进 aliases:{"真名":["昵称"]}；勿填大叔/老板等泛称，师兄/大人/笨蛋等互称改填 relations[].addressAs）。`);
             if (hasArchivedNpcs) compactLines.push('- 非必要勿输出花名册；已移入背景的角色除非本轮明确重新登场，否则不要写入 present/grants。');
             if (excludedNames.length) compactLines.push(`- 排除记录名单（勿建档/授权）：${excludedNames.join('、')}`);
             compactLines.push('- 已有线索的 narrative.key 可填本人获知的前序事实短编号。约定更新沿用提醒编号，quote 引本轮获知原句，履约含交付者、物件与接收者。');
@@ -525,7 +525,7 @@ function _wtRecordTurnReceipt({
     targetFloor, retrievalMsgId, beforeFloorStamp, usedPresentNpcs, queryText, turnText,
     skipOpeningRecall, recallElapsedMs, sceneRecallDetails, sceneMergedItems, injectedFactsByNpc,
     activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders,
-    reunionAnchors = [], guardCalibration = null, chronicleMeta = null
+    reunionAnchors = [], guardCalibration = null, chronicleMeta = null, chronicleTrimmableFloors = null
 }) {
     const postMaskChars = chat.reduce((sum, m) => sum + (typeof m?.mes === 'string' ? m.mes.length : 0), 0);
     const maskedSavedChars = Math.max(0, preMaskChars - postMaskChars);
@@ -535,6 +535,7 @@ function _wtRecordTurnReceipt({
         evidence:graph.captureDeliveryEvidence(chronicleMeta?.relationEvidence
             ? [...injectedFactsByNpc, ...chronicleMeta.relationEvidence] : injectedFactsByNpc, retrievalMsgId),
         chronicleEvidence:chronicleMeta?.delivery,
+        chronicleTrimmedFloors: chronicleTrimmableFloors?.size ? new Set(chronicleTrimmableFloors) : null,
         personaStamp: expectedPersona,
         activeNpc: isSceneMode ? '群像同台' : resolvedNpc,
         epoch: myEpoch,
@@ -1096,6 +1097,6 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         targetFloor, retrievalMsgId, beforeFloorStamp, usedPresentNpcs, queryText, turnText,
         skipOpeningRecall, recallElapsedMs, sceneRecallDetails, sceneMergedItems, injectedFactsByNpc,
         activeFacts, historicalFacts, singleMeta, emittedHistoricalIds, emittedReminders,
-        reunionAnchors, guardCalibration, chronicleMeta
+        reunionAnchors, guardCalibration, chronicleMeta, chronicleTrimmableFloors
     });
 }

@@ -17,7 +17,7 @@ import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { boundedTurnWait, createLinkedAbort } from './turn_lifecycle.js';
 import { currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { graph } from './runtime_session.js';
-import { chronicleState, runtimeBus, storeState, uiHooks } from './runtime_state.js';
+import { chronicleState, runtimeBus, storeState, syncHooks, uiHooks } from './runtime_state.js';
 
 const CHRONICLE_TASK_TIMEOUT_MS = 120000;
 const CHRONICLE_DEFAULT_DEBOUNCE_MS = 600;
@@ -381,6 +381,7 @@ async function chronicleRunSingleFloor(chatId, floor, {
             const chars = writeResult.chronicle?.totalChars || 0;
             traceFlow('chronicleSaved', floor, { output: chars });
             try { uiHooks.updateStatus?.(); } catch { /* ignore */ }
+            try { syncHooks.syncHaroBridgeState?.(); } catch { /* ignore */ }
             try { runtimeBus?.emit?.('ui:dirty', { slice: 'data' }); } catch { /* ignore */ }
             if (!liveOp) {
                 ownLiveOp.finish({

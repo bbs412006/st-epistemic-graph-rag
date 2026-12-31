@@ -4,8 +4,8 @@ import { restoreTransAmLabels, normalizeTransAmTagsAndNotes, GRAPH_OPEN_RE, GRAP
     normalizeGraphMarkup } from './transam_bridge.js';
 import { sourceHash, rowData, missingFoldedOriginal } from './floor_source.js';
 
-export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
-export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
+export const NARRATIVE_STRIP_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|ta_parallel|tw_parallel|ta_pw|tw_pw|thinking|think|thought)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+export const QUERY_NOISE_TAG_RE = /<(ta_graph_delta|graph_op|ta_npc_inner|tw_npc_inner|ta_inner|ta_plan|ta_resolve|ta_parallel|tw_parallel|ta_pw|tw_pw|thinking|think|thought|ta_status|ta_choices|ta_hub|ta_record|UpdateVariable|JSONPatch)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|\[第\d+楼历史隔离：[^\]]*\]|【本角色未注意到该段细节】|【未察觉细节】/gi;
 
 export const DEFAULT_BACKFILL_STORY_FILTER = Object.freeze({
     includeTags: '',
@@ -18,7 +18,9 @@ export const DEFAULT_ASSISTANT_NOISE_TAGS = Object.freeze([
     'ta_graph_delta', 'graph_op', 'thinking', 'think', 'thought', 'cot',
     'Chain_of_Thought', 'Storyboard_Blueprint', 'scene_card', 'scene_note', 'ta_resolve',
     'ta_plan', 'ta_status', 'ta_hub', 'ta_record', 'ta_user_record', 'ta_choices', 'ta_npc_inner', 'ta_inner', 'ta_noise_pad', 'ta_source',
+    'ta_parallel', 'ta_pw',
     'tw_plan', 'tw_status', 'tw_hub', 'tw_record', 'tw_user_record', 'tw_choices', 'tw_npc_inner', 'tw_inner', 'tw_noise_pad', 'tw_source',
+    'tw_parallel', 'tw_pw',
     'ta_dice_settled', 'tw_dice_settled', 'ta_roll_pool', 'tw_roll_pool',
     'ta_mind', 'tw_mind', 'tw_graph_delta', 'tw_resolve', 'OOC', 'ta_ooc', 'tw_ooc',
     'UpdateVariable', 'JSONPatch', 'VariableUpdate', 'style', 'script',

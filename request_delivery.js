@@ -342,7 +342,7 @@ export async function filterOutgoingArchive(data) {
                 m?.content !== sceneOmission || !['assistant', 'user'].includes(m.role));
         }
         if (data.messages.some(m => m?.__taHistoryBackfilled)) {
-            data.messages = scopeHistoryBackfill(data.messages, audience, rawChat, chatId);
+            data.messages = scopeHistoryBackfill(data.messages, audience, rawChat, chatId, snap?.chronicleTrimmedFloors);
         }
     }
 

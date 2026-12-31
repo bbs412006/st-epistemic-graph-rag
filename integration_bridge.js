@@ -25,11 +25,18 @@ export function syncHaroBridgeState() {
     const realtimeBuildMode = ['hybrid', 'background', 'inline'].includes(s.realtimeBuildMode) ? s.realtimeBuildMode : 'hybrid';
     const inlineBuildEnabled = (s.enabled !== false) && !(realtimeBuildMode === 'background' && hasSubApiForBuild);
     const activeNpcCount = () => Array.from(graph.npcs.keys()).filter(id => !graph.isNpcArchived?.(id)).length;
+    const resolveHistoryWindowOwner = (settings = getSettings()) => (
+        settings.enabled !== false &&
+        settings.nativeChronicle?.enabled !== false &&
+        (graph.floorSummaries?.size || 0) > 0
+    ) ? 'haro' : 'auto';
+    const historyWindowOwner = resolveHistoryWindowOwner(s);
     const status = {
         enabled: s.enabled !== false,
         realtimeBuildMode,
         inlineBuildEnabled,
         backgroundFallback: realtimeBuildMode === 'background' && !hasSubApiForBuild,
+        historyWindowOwner,
         busy: turnBusy(currentChatId()),
         chatId: currentChatId(),
         activeNpc: resolveActiveNpc(),
@@ -92,10 +99,11 @@ export function syncHaroBridgeState() {
         historySummary,
         sceneHistorySummary,
         recentNarrativeRows,
-        status: () => ({ ...status, enabled:getSettings().enabled !== false, activeNpc:resolveActiveNpc(),
-            analysisAccess:getSettings().analysisAccess, busy: turnBusy(currentChatId()), chatId: currentChatId(),
-            factCount:graph.facts.size, npcCount:activeNpcCount(), archivedNpcCount:graph.archivedNpcs?.size || 0,
-            coveredFloorCount:graph.coveredFloors.size, chronicleCount:graph.floorSummaries?.size || 0 }),
+        status: () => ({ ...status, enabled:getSettings().enabled !== false, historyWindowOwner:resolveHistoryWindowOwner(),
+            activeNpc:resolveActiveNpc(), analysisAccess:getSettings().analysisAccess, busy: turnBusy(currentChatId()),
+            chatId: currentChatId(), factCount:graph.facts.size, npcCount:activeNpcCount(),
+            archivedNpcCount:graph.archivedNpcs?.size || 0, coveredFloorCount:graph.coveredFloors.size,
+            chronicleCount:graph.floorSummaries?.size || 0 }),
         openCenter: (tab) => {
             try { openMemoryCenter?.(tab); } catch { /* ignore */ }
         }

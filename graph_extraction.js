@@ -27,7 +27,7 @@ import { buildSilentTurnExtractionMessages, collectCharacterLoreEntries, indexed
 import { interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { DEFAULT_CHRONICLE_PROMPT_RULES, buildCombinedChronicleInstruction, parseChronicleOutput } from './floor_chronicles.js';
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
-import { archiveState, buildState, chronicleHooks, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { archiveState, buildState, chronicleHooks, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, syncHooks, uiHooks } from './runtime_state.js';
 import { checkReplyConsistency, invalidateGuardRecords, storeGuardRecord } from './consistency_guard.js';
 import { apiDiagnosticLines, apiFlowFields, beginLiveOp, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
@@ -676,6 +676,7 @@ async function _geCommitSilentExtractResult({
                 traceFlow('chronicleTruncated', messageIndex, report.chronicleChars ? { output: report.chronicleChars } : {}, true);
             } else if (report.chronicleSaved) {
                 traceFlow('chronicleSaved', messageIndex, { output: report.chronicleChars || 0 });
+                try { syncHooks.syncHaroBridgeState?.(); } catch { /* ignore */ }
             }
             const needChronicleRetry = !chronicleCommitted || truncatedCombined;
             if (nc.enabled &&
@@ -1198,7 +1199,10 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 source: 'inline'
             });
             if (inlineChron.chronicle) {
-                targetGraph.setFloorSummary(messageId, inlineChron.chronicle);
+                const savedInlineChron = targetGraph.setFloorSummary(messageId, inlineChron.chronicle);
+                if (savedInlineChron && targetGraph === graph) {
+                    try { syncHooks.syncHaroBridgeState?.(); } catch { /* ignore */ }
+                }
             }
         }
         if (targetGraph === graph && !options.silent && liveMsg) {

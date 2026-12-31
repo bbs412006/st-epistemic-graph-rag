@@ -27,7 +27,7 @@ const right = /(?:>{1,2}|＞{1,2}|&(?:amp;){0,4}(?:gt|#0*62|#x0*3e);)/.source;
 const graphName = `(?:${deltaName}|graph_op)`;
 const startTag = name => String.raw`${left}${name}(?=[\s/]|${right})(?:\s[^<>＜＞\r\n]{0,512}?)?`;
 const endTag = name => String.raw`${left}\/${name}\s*${right}`;
-const boundary = String.raw`${left}(?:${graphName}|${transAmPrefix}(?:zh|source|record|resolve|choices|plan|hub|status|npc_inner|inner)|UpdateVariable|\/(?:${transAmPrefix}(?:plan|inner|npc_inner|record)|think|thinking|thought))(?=[\s/]|${right})`;
+const boundary = String.raw`${left}(?:${graphName}|${transAmPrefix}(?:zh|source|record|resolve|choices|plan|hub|status|npc_inner|inner|parallel|pw)|UpdateVariable|\/(?:${transAmPrefix}(?:plan|inner|npc_inner|record|parallel|pw)|think|thinking|thought))(?=[\s/]|${right})`;
 const jsonString = /"(?:[^"\\\r\n]|\\[^\r\n])*"/.source;
 const brokenQuote = /"(?!(?:[^"\\\r\n]|\\[^\r\n])*")/.source;
 function graphPattern(name) {
@@ -57,7 +57,7 @@ export function normalizeGraphMarkup(text) {
     });
 }
 
-const knownLabel = /<(\/?)tw(?:[a-z0-9]{2,4})?_(plan|zh|source|speech_src|speech_zh|speech_en|time|status|hub|record|user_record|npc_inner|inner|mind|choices|choice|roll_pool|dice_settled|plot|bond|fun|explore|resolve|noise_pad|graph_delta)(?=[\s/>])/gi;
+const knownLabel = /<(\/?)tw(?:[a-z0-9]{2,4})?_(plan|zh|source|speech_src|speech_zh|speech_en|time|status|hub|record|user_record|npc_inner|inner|mind|parallel|pw|choices|choice|roll_pool|dice_settled|plot|bond|fun|explore|resolve|noise_pad|graph_delta)(?=[\s/>])/gi;
 
 export function restoreTransAmLabels(text) {
     if (typeof text !== 'string' || !/<\/?tw/i.test(text)) return text;
@@ -85,7 +85,7 @@ export function stripPrivatePanels(text, checkOwner = false) {
     // Remove complete blocks before parsing private panels. Do not reset an
     // unfinished private panel at a story tag: it may itself contain <ta_zh>.
     text = text.replace(/<((?:ta|tw)_plan|thinking|think|thought|cot|\w+_cot)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-    const tags = /<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record))\b[^>]*>/gi;
+    const tags = /<(\/?)((?:ta|tw)_(?:npc_inner|inner|mind|user_record|parallel|pw))\b[^>]*>/gi;
     const stack = [];
     let start = 0, cursor = 0, simple = true, out = '';
     for (const m of text.matchAll(tags)) {

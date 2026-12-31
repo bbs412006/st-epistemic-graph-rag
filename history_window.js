@@ -98,7 +98,7 @@ export const recapOnly = /^\s*<(?:ta|tw)_record\b[^>]*>\s*【历史摘要】/i;
 export function recentWriterText(text, continuing = false) {
     // Keep normal prose and speech. Do not reintroduce recaps or private panels into the writer window.
     const prepared=prepareWriterMarkup(text);
-    return stripPrivatePanels(continuing ? prepared : prepared.replace(GRAPH_BLOCKS_RE,'')).replace(/<((?:ta|tw)_(?:plan|record|hub|choices|resolve)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
+    return stripPrivatePanels(continuing ? prepared : prepared.replace(GRAPH_BLOCKS_RE,'')).replace(/<((?:ta|tw)_(?:plan|record|hub|choices|resolve|parallel|pw)|ta_graph_delta|graph_op|thinking|think|thought|cot)\b[^>]*>(?:[\s\S]*?<\/\1\s*>|(?:(?!<(?:ta|tw)_(?:zh|source)\b)[\s\S])*)/gi, (block, tag) => {
         if (!continuing || !/^(?:ta_graph_delta|graph_op|(?:ta|tw)_record)$/i.test(tag)) return '';
         // P12 needs the open/closed state to resume generation. Preserve the
         // bracket/quote state of a partial JSON block without replaying facts.
@@ -229,12 +229,12 @@ export function sceneHistoryText(text, floor, audience, rawChat, compacted = fal
         return summary ? '<ta_record>【历史摘要】\n' + summary + '\n</ta_record>' : sceneOmission;
     }
     if (restricted) return summary || sceneOmission;
-    // A public narrative can coexist with an omniscient recap or inner voice.
-    return text.replace(/<((?:ta|tw)_(?:npc_inner|inner|plan|record))\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+    // A public narrative can coexist with an omniscient recap, parallel cutaway or inner voice.
+    return text.replace(/<((?:ta|tw)_(?:npc_inner|inner|plan|record|parallel|pw))\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
         (_, tag) => summary && /_record$/i.test(tag) ? '<' + tag + '>' + summary + '</' + tag + '>' : '').trim() || sceneOmission;
 }
 
-export function scopeHistoryBackfill(messages, audience, rawChat, chatId) {
+export function scopeHistoryBackfill(messages, audience, rawChat, chatId, skipFloors = null) {
     return messages.filter(msg => {
         if (!msg?.__taHistoryBackfilled) return true;
         if (msg.role !== 'system') return false;
@@ -243,7 +243,9 @@ export function scopeHistoryBackfill(messages, audience, rawChat, chatId) {
         // text that could have been cut in the middle during context trimming.
         for (const match of outgoingText(msg).matchAll(/^\[#(\d+) (?:AI|用户)\] ([^\r\n]*)/gm)) {
             const floor = Number(match[1]) - 1;
+            if (skipFloors?.has?.(floor)) continue;
             const row = rawChat[floor];
+            if (!row) continue;
             const line = audience ? graph.sceneFloorVisibility(floor, audience, row).lines.join('；')
                 : historySummary(chatId, floor, match[2]);
             if (line) rows.push('[#' + (floor + 1) + (row.is_user ? ' 用户] ' : ' AI] ') + line);
