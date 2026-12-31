@@ -255,3 +255,107 @@ test('4. TRANS-AM 2.2.1-haro 通信内核 stripHaroMemoryMarkerInPlace 同时剥
     assert.equal(runner.stripHaroMemoryMarkerInPlace(googleBody), true);
     assert.equal(googleBody.systemInstruction.parts[0].text, '原生系统提示');
 });
+
+test('5. 三红关闭小总结(ta-history-window)与大总结时，哈啰原生纪要自动接管近期原文保护、自标 __taFloor、重排记忆与近期正文去重', async () => {
+    const a = '沈星', b = '陈默';
+    const recentFactText = '沈星将青铜钥匙稳稳放进了柜台抽屉。';
+    const chat = [
+        { is_user: false, is_system: false, name: a, mes: '<ta_zh>第0楼开篇，沈星抵达北港老店。</ta_zh>', swipe_id: 0 },
+        { is_user: true, is_system: false, name: '林舟', mes: '第1楼玩家进店询问。', swipe_id: 0 },
+        { is_user: false, is_system: false, name: a, mes: '<ta_zh>第2楼正文，沈星翻出旧船票。</ta_zh>', swipe_id: 0 },
+        { is_user: true, is_system: false, name: '林舟', mes: '第3楼玩家核对船票。', swipe_id: 0 },
+        { is_user: false, is_system: false, name: a, mes: `<ta_zh>${recentFactText}</ta_zh>`, swipe_id: 0 },
+        { is_user: true, is_system: false, name: '林舟', mes: '沈星、陈默，我们现在去查柜台抽屉里的青铜钥匙吧。', swipe_id: 0 }
+    ];
+    const { graph: g, idxSandbox: env, handlers, taBridgeObj } = await bootHarness({ chat, withBridge: true });
+    const prompts = new Map();
+    env.setExtensionPrompt = (key, value) => prompts.set(key, value);
+
+    // 模拟三红已彻底关闭小总结(ta-history-window)与大总结(bigSummary)，也不注册 recentWindowStart
+    taBridgeObj.presetVersion = '2.2.1.0';
+    taBridgeObj.historyFloors = 5;
+    taBridgeObj.modules = {
+        haroMemory: true,
+        timeline: true,
+        historyWindow: false,
+        bigSummary: false,
+        epistemicGate: true,
+        characterContinuity: true,
+        haroFollowups: true
+    };
+    taBridgeObj.capabilities = { floorAnnotation: true };
+    delete env.document[Symbol.for('transam.history.window')];
+
+    g.registerNpc(a);
+    g.registerNpc(b);
+    Object.assign(env.getSettings(), {
+        enabled: true,
+        speakerMode: 'scene',
+        autoSeedProfileFromLore: false,
+        realtimeBuildMode: 'inline',
+        nativeChronicle: { enabled: true, keepRecentRawFloors: 4, recallMaxCount: 6, recallMaxChars: 16000 }
+    });
+
+    // 第0、2楼已生成原生纪要（在最近4楼之外会被裁剪并按需召回）；第4楼只有沈星在场，陈默不在场但本轮同台
+    await g.ingestEvent({
+        event: { id: 'e0', messageId: 0, participants: [a, b] },
+        facts: [{ id: 'f0', content: '沈星抵达北港老店。', entities: ['沈星', '北港老店'] }],
+        epistemicGrants: [a, b].map(npcId => ({ npcId, factId: 'f0', sourceType: 'ACTOR' }))
+    }, { skipEmbedding: true });
+    await g.ingestEvent({
+        event: { id: 'e4', messageId: 4, participants: [a, b] },
+        facts: [{ id: 'f4', content: recentFactText, entities: ['沈星', '青铜钥匙', '柜台抽屉'] }],
+        epistemicGrants: [a, b].map(npcId => ({ npcId, factId: 'f4', sourceType: 'ACTOR' }))
+    }, { skipEmbedding: true });
+    g.setFloorSummary(0, { sourceStamp: floorStamp(chat[0]), segments: [{ visibility: 'public', text: '北港老店初遇纪要：沈星抵达北港老店。' }] });
+
+    const outgoing = structuredClone(chat);
+    await env.epistemicGraphInterceptor(outgoing, 8192, assert.fail, 'normal');
+
+    // 1. 第0楼（超出最近4楼且有有效纪要）被出站裁剪，第4楼（近期原文）完整保留未遭群像遮蔽
+    assert.equal(outgoing.some(r => r.mes.includes('第0楼开篇')), false, '超出最近4楼且有纪要的旧楼应被裁剪');
+    assert.equal(outgoing.some(r => r.mes.includes(recentFactText)), true, '最近4楼内的第4楼原文必须完整保留');
+
+    // 2. 动态建图约束在三红小总结关闭时不再提 <ta_record>
+    const buildPrompt = prompts.get('epistemic_graph_rag_build') || '';
+    assert.match(buildPrompt, /\[HARO TURN CONSTRAINTS\]/);
+    assert.doesNotMatch(buildPrompt, /<ta_record>/, '三红小总结关闭时动态约束不应再提 <ta_record>');
+
+    // 3. 近期正文护栏（writerBoundary + finalTurnCue）照常注入
+    const perspectivePrompt = prompts.get('epistemic_graph_perspective') || '';
+    const memoryPrompt = prompts.get('epistemic_graph_rag') || '';
+    assert.match(perspectivePrompt, /\[TA_DYNAMIC\] 本轮接续/, '关闭三红小总结后仍应注入近期正文接续提示');
+    assert.match(memoryPrompt, /<haro_chronicles/, '原生纪要应正常召回注入');
+
+    // 4. 构造不带任何 __taFloor 的出站请求（模拟三红历史脚本完全跳过），验证哈啰自标 __taFloor + arrangeNarrative + compactRecentMemory 全部生效
+    const data = {
+        type: 'normal',
+        messages: [
+            { role: 'system', content: '基础系统提示' },
+            ...outgoing.slice(0, -1).map(m => ({ role: m.is_user ? 'user' : 'assistant', content: m.mes })),
+            { role: 'system', content: memoryPrompt },
+            { role: 'system', content: perspectivePrompt },
+            { role: 'user', content: '<ta_rule_execution_lock>执行锁</ta_rule_execution_lock>' },
+            { role: 'user', content: outgoing.at(-1).mes }
+        ]
+    };
+    await handlers.get('chat_completion_settings_ready')(data);
+
+    // 哈啰应已自标 __taFloor 到最近楼层（含第4楼与第5楼玩家发言）
+    const floor4Msg = data.messages.find(m => m.role === 'assistant' && m.content.includes(recentFactText));
+    const playerMsg = data.messages.find(m => m.role === 'user' && m.content === chat[5].mes);
+    assert.equal(floor4Msg?.__taFloor, 4, '哈啰应为最近助手楼自标 __taFloor=4');
+    assert.equal(playerMsg?.__taFloor, 5, '哈啰应为当前玩家楼自标 __taFloor=5');
+
+    // arrangeNarrative 应将记忆块排到近期正文窗口之前，并将 finalTurnCue 挪到末尾（执行锁之后）
+    const memIdx = data.messages.findIndex(m => m.role === 'system' && m.content.includes('[HARO CHARACTER KNOWLEDGE]'));
+    const firstRecentIdx = data.messages.findIndex(m => Number.isInteger(m.__taFloor) && m.__taFloor >= 2);
+    const lockIdx = data.messages.findIndex(m => m.role === 'user' && m.content.includes('<ta_rule_execution_lock>'));
+    const cueIdx = data.messages.findIndex(m => m.role === 'system' && m.content.includes('[TA_DYNAMIC] 本轮接续'));
+    assert.ok(memIdx >= 0 && firstRecentIdx > memIdx, 'arrangeNarrative 应把记忆块排在近期正文窗口前');
+    assert.ok(cueIdx > lockIdx, 'arrangeNarrative 应把 finalTurnCue 排到执行锁之后');
+
+    // compactRecentMemory 应能基于自标的 __taFloor=4 将记忆中同楼重复事实精简为「见第4楼正文」
+    const finalMemText = data.messages[memIdx].content;
+    assert.match(finalMemText, /见第4楼正文/, 'compactRecentMemory 应在无三红脚本打标时照常去重最近正文事实');
+});

@@ -11,11 +11,75 @@ import { browsingOpening } from './opening_turn.js';
 import { graphForSend } from './graph_commit.js';
 import { enterGenerationPhase, generationStats, memoryLogStore, nowMs, traceFlow } from './diagnostics.js';
 import { diagnoseUnverifiedMemory, discardStalePrompt, perspectiveChanged, prepareWriterMarkup, samePerspective, writingPerspective } from './writing_context.js';
-import { GRAPH_OPEN_RE, GRAPH_STRIP_RE, HARO_MEMORY_MARKER, detectTransAmPresence, estimateTokens, restoreTransAmLabels, sanitizeTransAmBlocksForNpc, stripPrivatePanels } from './transam_bridge.js';
+import { GRAPH_OPEN_RE, GRAPH_STRIP_RE, HARO_MEMORY_MARKER, detectTransAmPresence, estimateTokens, normalizeTransAmStoryMarkup, restoreTransAmLabels, sanitizeTransAmBlocksForNpc, stripPrivatePanels } from './transam_bridge.js';
 import { personaStamp } from './turn_source.js';
 import { analysisSnapshot } from './analysis_snapshot.js';
 import { recentEvidence, compactRecentMemory, finalizeStoryContext } from './story_context.js';
 import { isOpen as isMemoryCenterOpen, refreshMemoryPanel } from './memory_panel.js';
+
+function matchesNarrativeRow(ctx, row, text, { allowNormalizedStory = false } = {}) {
+    if (typeof text !== 'string') return false;
+    const source = row.content.trim();
+    const value = text.trim();
+    if (source === value) return true;
+    // ST can add a name after the interceptor in both solo and group chats.
+    // Only the exact live name and entire original body are accepted.
+    const name = ctx?.chat?.[row.floor]?.name?.trim();
+    if (name && value.startsWith(name)) {
+        const rest = value.slice(name.length);
+        if (/^[：:]/.test(rest) && rest.slice(1).trim() === source) return true;
+    }
+    if (allowNormalizedStory && row.role === 'assistant') {
+        const normSource = normalizeTransAmStoryMarkup(source).trim();
+        const normValue = normalizeTransAmStoryMarkup(value).trim();
+        if (normSource && normSource === normValue) return true;
+    }
+    return false;
+}
+
+// When TRANS-AM's ta-history-window is off or yields to Haro (historyWindowOwner='haro'),
+// its script skips stamping __taFloor. Annotate verified recent rows conservatively from
+// newest to oldest so arrangeNarrative and compactRecentMemory keep full alignment.
+function stampRecentNarrativeFloors(messages, rows, ctx) {
+    if (!Array.isArray(messages) || !messages.length || !Array.isArray(rows) || !rows.length) return;
+    if (rows.every(row => messages.some(m => m && m.role === row.role && m.__taFloor === row.floor))) return;
+    const isTrailingGate = m => m?.role === 'user' && m.__taFloor == null && !m.__taHistoryBackfilled &&
+        typeof m.content === 'string' &&
+        /^\s*<ta_rule_epistemic_gate>[^<>]*<\/ta_rule_epistemic_gate>\s*$/.test(m.content);
+    let cursor = messages.length - 1;
+    if (isTrailingGate(messages[cursor])) cursor--;
+    const matched = [];
+    for (let r = rows.length - 1; r >= 0; r--) {
+        const row = rows[r];
+        let found = -1;
+        for (let j = cursor; j >= 0; j--) {
+            const m = messages[j];
+            if (!m || m.role !== row.role || m.__taHistoryCompacted || m.__taHistoryBackfilled ||
+                m.tool_calls?.length || m.tool_call_id) continue;
+            if (Number.isInteger(m.__taFloor)) {
+                if (m.__taFloor === row.floor) {
+                    found = j;
+                    break;
+                }
+                continue;
+            }
+            const candidates = [m.content, m.__taRawContentBeforeTransform];
+            if (candidates.some(s => matchesNarrativeRow(ctx, row, s, { allowNormalizedStory: true }))) {
+                found = j;
+                break;
+            }
+        }
+        if (found >= 0) {
+            matched.push([found, row.floor]);
+            cursor = found - 1;
+        }
+    }
+    for (const [idx, floor] of matched) {
+        if (!Number.isInteger(messages[idx].__taFloor)) {
+            messages[idx].__taFloor = floor;
+        }
+    }
+}
 
 // Reorder only known, unmodified blocks from this turn. ST can combine the
 // perspective and memory in one system message. Leave mixed prompts, provider
@@ -27,18 +91,7 @@ function arrangeNarrative(data, chatId) {
     const rows = recentNarrativeRows(chatId);
     const player = rows.at(-1);
     const ctx = getContext();
-    const matchesCopy = (row, text) => {
-        if (typeof text !== 'string') return false;
-        const source = row.content.trim();
-        const value = text.trim();
-        if (source === value) return true;
-        // ST can add a name after the interceptor in both solo and group chats.
-        // Only the exact live name and entire original body are accepted.
-        const name = ctx?.chat?.[row.floor]?.name?.trim();
-        if (!name || !value.startsWith(name)) return false;
-        const rest = value.slice(name.length);
-        return /^[：:]/.test(rest) && rest.slice(1).trim() === source;
-    };
+    const matchesCopy = (row, text) => matchesNarrativeRow(ctx, row, text);
     // Migrated presets may put a standalone gate after the player's floor.
     // Never treat that instruction as player text, or move a real chat floor.
     const tail = messages.at(-1);
@@ -210,6 +263,9 @@ export async function filterOutgoingArchive(data) {
         const writerStart = snap?.recentNarrativeFloors?.size && snap.epoch === startEpoch
             ? recentNarrativeStart(detectTransAmPresence(liveCtx, globalThis), rawChat, snap.historyType, liveSettings)
             : null;
+        if (writerStart !== null && !data.dryRun) {
+            stampRecentNarrativeFloors(data.messages, recentNarrativeRows(chatId), liveCtx);
+        }
         let lastUserIdx = -1;
         for (let i = data.messages.length - 1; i >= 0; i--) {
             if (data.messages[i]?.role === 'user') { lastUserIdx = i; break; }

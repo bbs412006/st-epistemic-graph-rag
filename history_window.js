@@ -11,20 +11,51 @@ import { floorStamp, rowData } from './floor_source.js';
 import { outgoingText, replaceOutgoingText } from './outgoing_text.js';
 import { prepareWriterMarkup, resolveActiveNpc, resolveLatestObservedPresence, resolveSceneNpcs, writingPerspective } from './writing_context.js';
 
+function nativeChronicleRecentStart(rows, count, settings) {
+    const nc = settings?.nativeChronicle;
+    if (!nc || nc.enabled === false) return null;
+    const keepRecentRaw = Math.min(50, Math.max(2, Math.trunc(Number(nc.keepRecentRawFloors)) || 5));
+    let kept = 0;
+    let first = null;
+    for (let i = count - 1; i >= 0; i--) {
+        const row = rows[i];
+        if (!row || row.is_system) continue;
+        first = i;
+        kept++;
+        if (kept >= keepRecentRaw) break;
+    }
+    return first;
+}
+
 // Recent narrative is visible to the writer. It never grants knowledge to an NPC.
 // Count real ST rows, including hidden rows, exactly as the preset does.
+// When TRANS-AM's ta-history-window is off (or yielded to Haro native chronicles),
+// use Haro's keepRecentRawFloors so recent continuity protection stays active.
 export function recentNarrativeStart(presence, rows, type, settings) {
-    if (!Array.isArray(rows) || !presence.historyWindowEnabled || typeof presence.recentWindowStart !== 'function' ||
-        !Number.isInteger(presence.historyFloors) || presence.historyFloors <= 0) return null;
+    if (!Array.isArray(rows) || !presence) return null;
     const tail = rows.at(-1);
     const replacing = (type === 'swipe' || type === 'regenerate') && tail && !tail.is_user && !tail.is_system;
     const count = rows.length - (replacing ? 1 : 0);
     if (count <= 0) return null;
-    try {
-        const first = presence.recentWindowStart(count);
-        if (!Number.isSafeInteger(first) || first < 0 || first >= count) return null;
-        return first;
-    } catch { return null; } // e.g. a preset was unloaded during generation
+    const hasPresetWindow = Boolean(
+        presence.historyWindowEnabled &&
+        typeof presence.recentWindowStart === 'function' &&
+        Number.isInteger(presence.historyFloors) &&
+        presence.historyFloors > 0
+    );
+    const nativeChronicleEnabled = Boolean(settings?.nativeChronicle && settings.nativeChronicle.enabled !== false);
+    const haroOwnsChronicleWindow = nativeChronicleEnabled && (graph?.floorSummaries?.size || 0) > 0;
+    if (hasPresetWindow && !haroOwnsChronicleWindow) {
+        try {
+            const first = presence.recentWindowStart(count);
+            if (!Number.isSafeInteger(first) || first < 0 || first >= count) return null;
+            return first;
+        } catch { return null; } // e.g. a preset was unloaded during generation
+    }
+    if (presence.patched && haroOwnsChronicleWindow && (!presence.historyWindowEnabled || hasPresetWindow)) {
+        return nativeChronicleRecentStart(rows, count, settings);
+    }
+    return null;
 }
 
 export async function releaseRecentGhosts(type, options, dryRun) {
