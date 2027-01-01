@@ -5,6 +5,7 @@
  */
 import { icon } from './ui_art.js';
 import { marks, medal, backdrop, backdropDefs, extractSurname } from './relation_art.js';
+import { NEBULA_BACKDROP_URL, STARFIELD_DUST_URL } from './nebula_assets.js';
 import { CHART_VIEWBOX, FULL_VIEWBOX, SOLO_VIEWBOX, captionY, layout, pageSize, route, sealRadius } from './relation_geometry.js';
 import { RELATION_POLARITIES, inferRelationPolarity, relationPolarityLabel } from './relation_history.js';
 
@@ -399,6 +400,15 @@ const shell = uid => `
     <div class="egm-rc-grid">
         <div class="egm-rc-network">
             <div class="egm-rc-plot">
+                <div class="egm-rc-sky" aria-hidden="true">
+                    <div class="egm-rc-sky-cam">
+                        <div class="egm-rc-sky-breathe">
+                            <img class="egm-rc-nebula-img" src="${NEBULA_BACKDROP_URL}" alt="" decoding="async" draggable="false">
+                        </div>
+                        <img class="egm-rc-sky-dust" src="${STARFIELD_DUST_URL}" alt="" decoding="async" draggable="false">
+                    </div>
+                    <div class="egm-rc-sky-vignette"></div>
+                </div>
                 <div class="egm-rc-stage">
                     <svg viewBox="${FULL_VIEWBOX}" role="group" aria-label="单向关系图。箭头从持有看法的人指向对方。">
                         ${backdropDefs(uid)}
@@ -456,6 +466,8 @@ class Chart {
         this.edgeSeq=0;
         this.zoom={ x: 0, y: 0, k: 1 };
         this.committedZoom={ x: 0, y: 0, k: 1 };
+        this.skyFocus={ x: 0, y: 0, rot: 0 };
+        this.stageFlipAnim=null;
         this.gestureMetrics=null;
         this.previewActive=false;
         this.panRaf=0;
@@ -477,6 +489,7 @@ class Chart {
         const legendPanel = this.q('legend-panel');
         this.els = {
             plot,
+            skyCam: this.q('sky-cam'),
             stage: this.q('stage'),
             svg: plot.querySelector('svg'),
             viewport: this.q('viewport'),
@@ -555,6 +568,29 @@ class Chart {
     }
     q(cls) {return this.el.querySelector('.egm-rc-'+cls)}
     control(action) {return this.el.querySelector(`[data-rc="${action}"]`)}
+    cancelStageFlip() {
+        if (this.stageFlipAnim) {
+            this.stageFlipAnim.cancel();
+            this.stageFlipAnim = null;
+        }
+    }
+    updateSkyCam() {
+        const cam = this.els.skyCam;
+        if (!cam) return;
+        const { x, y, k } = this.zoom;
+        const shiftX = x + (k - 1) * CHART_VIEWBOX.cx;
+        const shiftY = y + (k - 1) * CHART_VIEWBOX.cy;
+        const focus = this.skyFocus || { x: 0, y: 0, rot: 0 };
+        const tx = Math.max(-44, Math.min(44, shiftX * 0.22 + focus.x));
+        const ty = Math.max(-32, Math.min(32, shiftY * 0.22 + focus.y));
+        const scale = Math.max(0.9, Math.min(1.62, 1 + (k - 1) * 0.36));
+        const rot = (k - 1) * 18 + tx * 0.08 + focus.rot;
+        const next = `translate3d(${tx.toFixed(2)}px,${ty.toFixed(2)}px,0) scale3d(${scale.toFixed(4)},${scale.toFixed(4)},1) rotate(${rot.toFixed(2)}deg)`;
+        if (this.lastSkyTransform !== next) {
+            this.lastSkyTransform = next;
+            cam.style.transform = next;
+        }
+    }
     measureSvgMetrics() {
         const rect = this.svg.getBoundingClientRect();
         const vb = this.svg.viewBox?.baseVal;
@@ -604,9 +640,11 @@ class Chart {
         this.stage.style.transform = Math.abs(r - 1) < 1e-5
             ? `translate3d(${tx.toFixed(2)}px,${ty.toFixed(2)}px,0)`
             : `translate3d(${tx.toFixed(2)}px,${ty.toFixed(2)}px,0) scale(${r.toFixed(5)})`;
+        this.updateSkyCam();
         this.syncZoomControls();
     }
     schedulePreview() {
+        this.cancelStageFlip();
         if (!this.previewActive) {
             this.previewActive = true;
             this.els.plot.classList.add('is-panning');
@@ -618,7 +656,8 @@ class Chart {
             else this.flushPreview();
         }
     }
-    commitZoom() {
+    commitZoom({ animate = false } = {}) {
+        this.cancelStageFlip();
         if (this.panRaf) {
             this.doc.defaultView?.cancelAnimationFrame?.(this.panRaf);
             this.panRaf = 0;
@@ -627,7 +666,12 @@ class Chart {
             clearTimeout(this.wheelCommitTimer);
             this.wheelCommitTimer = 0;
         }
+        const prev = this.committedZoom;
         const { x, y, k } = this.zoom;
+        const changed = Math.abs(k - prev.k) > 0.001 || Math.abs(x - prev.x) > 0.5 || Math.abs(y - prev.y) > 0.5;
+        const metrics = animate && this.moving && changed && !this.previewActive
+            ? this.measureSvgMetrics()
+            : null;
         const isDefault = this.syncZoomControls();
         if (isDefault) {
             this.viewport.removeAttribute('transform');
@@ -651,24 +695,44 @@ class Chart {
             this.svg.classList.remove('is-panning');
         }
         this.gestureMetrics = null;
+        this.updateSkyCam();
+        // Smooth GPU FLIP zoom/reset animation for discrete button & dblclick actions
+        // while keeping SVG viewport attributes synchronously updated for instant accuracy.
+        if (metrics && this.stage?.animate) {
+            const next = this.committedZoom;
+            const invR = prev.k / (next.k || 1);
+            const invTx = (1 - invR) * (metrics.offsetX - metrics.vbX * metrics.scale) + (prev.x - invR * next.x) * metrics.scale;
+            const invTy = (1 - invR) * (metrics.offsetY - metrics.vbY * metrics.scale) + (prev.y - invR * next.y) * metrics.scale;
+            const fromTf = Math.abs(invR - 1) < 1e-5
+                ? `translate3d(${invTx.toFixed(2)}px,${invTy.toFixed(2)}px,0)`
+                : `translate3d(${invTx.toFixed(2)}px,${invTy.toFixed(2)}px,0) scale(${invR.toFixed(5)})`;
+            const anim = this.stage.animate(
+                [{ transform: fromTf }, { transform: 'translate3d(0px,0px,0) scale(1)' }],
+                { duration: 290, easing: 'cubic-bezier(.16,1,.3,1)' }
+            );
+            this.stageFlipAnim = anim;
+            anim.onfinish = anim.oncancel = () => {
+                if (this.stageFlipAnim === anim) this.stageFlipAnim = null;
+            };
+        }
     }
     applyZoom() {
         this.commitZoom();
     }
-    zoomAt(factor, cx = CHART_VIEWBOX.cx, cy = CHART_VIEWBOX.cy, preview = false) {
+    zoomAt(factor, cx = CHART_VIEWBOX.cx, cy = CHART_VIEWBOX.cy, preview = false, animate = false) {
         const nextK = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, this.zoom.k * factor));
         const ratio = nextK / this.zoom.k;
         this.zoom.x = cx - (cx - this.zoom.x) * ratio;
         this.zoom.y = cy - (cy - this.zoom.y) * ratio;
         this.zoom.k = nextK;
         if (preview) this.schedulePreview();
-        else this.commitZoom();
+        else this.commitZoom({ animate });
     }
-    resetZoom() {
+    resetZoom({ animate = false } = {}) {
         this.zoom.x = 0;
         this.zoom.y = 0;
         this.zoom.k = 1;
-        this.commitZoom();
+        this.commitZoom({ animate });
     }
     bindViewportInteractions() {
         const win = this.doc.defaultView;
@@ -696,6 +760,7 @@ class Chart {
 
         this.onWheel = (e) => {
             e.preventDefault();
+            this.cancelStageFlip();
             if (!this.gestureMetrics) {
                 if (this.previewActive) this.commitZoom();
                 this.gestureMetrics = this.measureSvgMetrics();
@@ -717,6 +782,7 @@ class Chart {
         this.onPointerDown = (e) => {
             if (e.pointerType === 'mouse' && e.button !== 0) return;
             if (pointers.size === 0) {
+                this.cancelStageFlip();
                 if (this.previewActive) this.commitZoom();
                 this.gestureMetrics = this.measureSvgMetrics();
                 attachDragListeners();
@@ -822,7 +888,7 @@ class Chart {
         this.onDblClick = (e) => {
             if (e.target.closest?.('[data-rc]')) return;
             e.preventDefault();
-            this.resetZoom();
+            this.resetZoom({ animate: true });
         };
 
         plot.addEventListener('wheel', this.onWheel, { passive: false });
@@ -830,6 +896,7 @@ class Chart {
         plot.addEventListener('dblclick', this.onDblClick);
     }
     destroy() {
+        this.cancelStageFlip();
         if (this.panRaf) {
             this.doc.defaultView?.cancelAnimationFrame?.(this.panRaf);
             this.panRaf = 0;
@@ -856,6 +923,7 @@ class Chart {
         btn.setAttribute('aria-label',btn.title);
         btn.setAttribute('aria-pressed',String(enabled));
         if (!enabled) {
+            this.cancelStageFlip();
             for (const anim of this.el.getAnimations?.({subtree:true}) || []) {
                 if (anim.effect?.getTiming?.().iterations!==Infinity) anim.finish();
             }
@@ -997,10 +1065,10 @@ class Chart {
         const m=this.m;
         const box=this.els.filter;
         switch (rc) {
-            case 'zoom-in': return this.zoomAt(1.22);
-            case 'zoom-out': return this.zoomAt(1 / 1.22);
+            case 'zoom-in': return this.zoomAt(1.22, CHART_VIEWBOX.cx, CHART_VIEWBOX.cy, false, true);
+            case 'zoom-out': return this.zoomAt(1 / 1.22, CHART_VIEWBOX.cx, CHART_VIEWBOX.cy, false, true);
             case 'zoom-reset':
-            case 'zoom-fit': return this.resetZoom();
+            case 'zoom-fit': return this.resetZoom({ animate: true });
             case 'expand-islands':
                 this.islandsExpanded = true;
                 this.renderIslands(true);
@@ -1331,6 +1399,16 @@ class Chart {
         plot.classList.toggle('is-muted',!this.selection.every(id=>m.linked.has(id)));
         this.renderMap(positions,visible);
         this.positions=positions;
+        const focusId = this.selection.find(id => id !== m.center && positions.has(id)) || this.selection[0];
+        const focusPt = focusId ? positions.get(focusId) : null;
+        if (focusPt) {
+            const dx = (CHART_VIEWBOX.cx - focusPt[0]) / CHART_VIEWBOX.cx;
+            const dy = (CHART_VIEWBOX.cy - focusPt[1]) / CHART_VIEWBOX.cy;
+            this.skyFocus = { x: dx * 12, y: dy * 9, rot: dx * 3.8 };
+        } else {
+            this.skyFocus = { x: 0, y: 0, rot: 0 };
+        }
+        this.updateSkyCam();
         this.renderIslands(false);
         this.updateLegendUI();
         this.showDetails();

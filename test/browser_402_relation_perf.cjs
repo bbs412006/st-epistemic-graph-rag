@@ -51,18 +51,29 @@ async function verify(browser, width) {
         const graphBox = root.locator('[data-state="relationGraph"]');
         await root.locator('[data-action="showRelations"]').click();
         await graphBox.locator('.egm-rc-node[data-id="萧既白"]').waitFor({ state: 'visible' });
-        await page.waitForTimeout(350);
+        await page.waitForTimeout(450);
 
-        // 0. Verify all continuous chart & header animations run 100% on GPU compositor
-        //    (zero LayoutCount & zero RecalcStyleCount over 400ms while animations run).
-        const runningChartAnims = await graphBox.evaluate(box =>
-            box.getAnimations({ subtree: true })
+        // 0. Verify real nebula WebP & starfield decoded locally and all continuous chart
+        //    animations run 100% on GPU compositor (0 LayoutCount & 0 RecalcStyleCount over 400ms).
+        const skyState = await graphBox.evaluate(box => {
+            const neb = box.querySelector('.egm-rc-nebula-img');
+            const dust = box.querySelector('.egm-rc-sky-dust');
+            const cam = box.querySelector('.egm-rc-sky-cam');
+            const anims = box.getAnimations({ subtree: true })
                 .filter(a => a.playState === 'running' && a.effect?.getTiming().iterations === Infinity)
-                .map(a => a.animationName)
-        );
-        assert.ok(runningChartAnims.includes('egm-rc-breathe'), `${width}px: center breathing GPU anim running`);
-        assert.ok(runningChartAnims.includes('egm-rc-orbit'), `${width}px: compass orbit GPU anim running`);
-        assert.ok(runningChartAnims.includes('egm-rc-travel'), `${width}px: aurora beam GPU anim running`);
+                .map(a => a.animationName);
+            return {
+                nebLoaded: Boolean(neb?.complete && neb.naturalWidth === 768 && neb.naturalHeight === 768),
+                dustLoaded: Boolean(dust?.complete && dust.naturalWidth > 0),
+                camTransform: cam?.style.transform || '',
+                anims
+            };
+        });
+        assert.equal(skyState.nebLoaded, true, `${width}px: 768x768 real nebula WebP decoded`);
+        assert.equal(skyState.dustLoaded, true, `${width}px: parallax starfield decoded`);
+        for (const animName of ['egm-rc-nebula-spin', 'egm-rc-nebula-breathe', 'egm-rc-dust-spin', 'egm-rc-breathe', 'egm-rc-orbit', 'egm-rc-travel']) {
+            assert.ok(skyState.anims.includes(animName), `${width}px: GPU anim ${animName} running`);
+        }
 
         const cdp = await page.context().newCDPSession(page);
         await cdp.send('Performance.enable');
@@ -71,8 +82,18 @@ async function verify(browser, width) {
         const perfAfter = Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
         const idleLayouts = perfAfter.LayoutCount - perfBefore.LayoutCount;
         const idleRecalcs = perfAfter.RecalcStyleCount - perfBefore.RecalcStyleCount;
-        assert.equal(idleLayouts, 0, `${width}px idle GPU anims: 0 Layouts over 400ms (got ${idleLayouts})`);
-        assert.equal(idleRecalcs, 0, `${width}px idle GPU anims: 0 RecalcStyles over 400ms (got ${idleRecalcs})`);
+        assert.equal(idleLayouts, 0, `${width}px idle GPU nebula+chart anims: 0 Layouts over 400ms (got ${idleLayouts})`);
+        assert.equal(idleRecalcs, 0, `${width}px idle GPU nebula+chart anims: 0 RecalcStyles over 400ms (got ${idleRecalcs})`);
+
+        // Verify zoom reactively scales & rotates .egm-rc-sky-cam
+        const camBeforeZoom = await graphBox.locator('.egm-rc-sky-cam').evaluate(el => el.style.transform);
+        await graphBox.locator('[data-rc="zoom-in"]').click();
+        const camAfterZoom = await graphBox.locator('.egm-rc-sky-cam').evaluate(el => el.style.transform);
+        assert.notEqual(camAfterZoom, camBeforeZoom, `${width}px: skyCam reacts to zoom`);
+        assert.match(camAfterZoom, /scale3d\(1\.0[78]\d*,/, `${width}px: skyCam depth-scales on zoom`);
+        assert.match(camAfterZoom, /rotate\(-?\d+\.\d+deg\)/, `${width}px: skyCam swirls on zoom`);
+        await graphBox.locator('[data-rc="zoom-fit"]').click();
+        await page.waitForTimeout(320);
 
         // Helper: run an instrumented drag inside the browser and measure reflows,
         // SVG attribute writes, panning state, and exact preview -> commit pixel jump.
