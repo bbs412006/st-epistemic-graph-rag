@@ -329,7 +329,7 @@ async function extractTurnParts({floor, assistantText, userText, gaps, raw, sett
         );
         if (wantCombinedChronicle) {
             const chronicleRules = resolveCustomPrompt(settings?.customPrompts, 'floorChronicle', DEFAULT_CHRONICLE_PROMPT_RULES);
-            rules.push(buildCombinedChronicleInstruction(chronicleRules, { targetMinChars: nc.targetMinChars || 500 }));
+            rules.push(buildCombinedChronicleInstruction(chronicleRules, { targetMinChars: nc.targetMinChars || 350 }));
         }
         const systemPrompt = buildBackfillSystemPrompt(rules.join('\n'), {
             mode:settings.summaryApi?.mode || 'tavern',customSystemPrefix:settings.summaryApi?.customSystemPrefix || ''

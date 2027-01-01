@@ -405,10 +405,13 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
         enabled: true,
         writeMode: 'combined',
         keepRecentRawFloors: 5,
-        recallMaxCount: 6,
+        recallMaxCount: 10,
         recallMaxChars: 16000,
-        targetMinChars: 500,
-        autoRetryMissing: true
+        targetMinChars: 350,
+        recentBridgeCount: 1,
+        llmRerank: false,
+        autoRetryMissing: true,
+        settingsVersion: 2
     });
 
     // 2. normalizeNativeChronicleSettings clamping, fallbacks, boolean coercions, and immutability
@@ -425,15 +428,21 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
         recallMaxCount: 99,
         recallMaxChars: 500,
         targetMinChars: 9999,
-        autoRetryMissing: 0
+        recentBridgeCount: 99,
+        llmRerank: 'true',
+        autoRetryMissing: 0,
+        settingsVersion: 3
     }), {
         enabled: false,
         writeMode: 'relay',
         keepRecentRawFloors: 2,
-        recallMaxCount: 20,
+        recallMaxCount: 30,
         recallMaxChars: 1500,
-        targetMinChars: 1500,
-        autoRetryMissing: false
+        targetMinChars: 1000,
+        recentBridgeCount: 5,
+        llmRerank: true,
+        autoRetryMissing: false,
+        settingsVersion: 3
     });
 
     assert.deepEqual(normalizeNativeChronicleSettings({
@@ -443,6 +452,8 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
         recallMaxCount: 0,
         recallMaxChars: 90000,
         targetMinChars: 10,
+        recentBridgeCount: -3,
+        llmRerank: '0',
         autoRetryMissing: 'true'
     }), {
         enabled: true,
@@ -450,15 +461,21 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
         keepRecentRawFloors: 50,
         recallMaxCount: 1,
         recallMaxChars: 40000,
-        targetMinChars: 200,
-        autoRetryMissing: true
+        targetMinChars: 150,
+        recentBridgeCount: 0,
+        llmRerank: false,
+        autoRetryMissing: true,
+        settingsVersion: 2
     });
 
     assert.deepEqual(normalizeNativeChronicleSettings({
         keepRecentRawFloors: '',
         recallMaxCount: NaN,
         recallMaxChars: null,
-        targetMinChars: 'bad'
+        targetMinChars: 'bad',
+        recentBridgeCount: '',
+        llmRerank: 'invalid',
+        settingsVersion: 'bad'
     }), DEFAULT_NATIVE_CHRONICLE_SETTINGS);
 
     // 3. normalizeRecentWindowSize allows 2..64 while preserving default 16
@@ -472,12 +489,51 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
     assert.equal(normalizeRecentWindowSize(undefined), 16);
     assert.equal(normalizeRecentWindowSize('bad'), 16);
 
-    // 4. getSettings() initializes & normalizes nativeChronicle and recentWindowSize cleanly
+    // 4. getSettings() initializes, migrates v1 defaults once, and preserves custom & v2 manual choices
     delete hostStub.extension_settings[EXTENSION_NAME];
     const fresh = getSettings();
     assert.equal(fresh.recentWindowSize, 16, '默认 recentWindowSize 必须保持 16 向后兼容');
     assert.deepEqual(fresh.nativeChronicle, DEFAULT_NATIVE_CHRONICLE_SETTINGS);
 
+    // Legacy v1 defaults (6 / 500 without settingsVersion) upgrade once to 10 / 350 and stamp settingsVersion=2
+    hostStub.extension_settings[EXTENSION_NAME] = {
+        nativeChronicle: {
+            enabled: true,
+            writeMode: 'combined',
+            keepRecentRawFloors: 5,
+            recallMaxCount: 6,
+            recallMaxChars: 16000,
+            targetMinChars: 500,
+            autoRetryMissing: true
+        }
+    };
+    const migratedLegacy = getSettings();
+    assert.deepEqual(migratedLegacy.nativeChronicle, {
+        enabled: true,
+        writeMode: 'combined',
+        keepRecentRawFloors: 5,
+        recallMaxCount: 10,
+        recallMaxChars: 16000,
+        targetMinChars: 350,
+        recentBridgeCount: 1,
+        llmRerank: false,
+        autoRetryMissing: true,
+        settingsVersion: 2
+    });
+
+    // Once stamped with settingsVersion=2, manual choices of 6 / 500 must NOT be overwritten
+    migratedLegacy.nativeChronicle.recallMaxCount = 6;
+    migratedLegacy.nativeChronicle.targetMinChars = 500;
+    migratedLegacy.nativeChronicle.recentBridgeCount = 0;
+    migratedLegacy.nativeChronicle.llmRerank = true;
+    const preservedManual = getSettings();
+    assert.equal(preservedManual.nativeChronicle.recallMaxCount, 6, 'settingsVersion=2 时手动设回 6 不得被再次覆盖');
+    assert.equal(preservedManual.nativeChronicle.targetMinChars, 500, 'settingsVersion=2 时手动设回 500 不得被再次覆盖');
+    assert.equal(preservedManual.nativeChronicle.recentBridgeCount, 0);
+    assert.equal(preservedManual.nativeChronicle.llmRerank, true);
+    assert.equal(preservedManual.nativeChronicle.settingsVersion, 2);
+
+    // Custom pre-v2 user choices (12 / 650) are never overwritten during migration
     hostStub.extension_settings[EXTENSION_NAME] = {
         recentWindowSize: 2,
         nativeChronicle: {
@@ -499,7 +555,10 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
         recallMaxCount: 12,
         recallMaxChars: 24000,
         targetMinChars: 650,
-        autoRetryMissing: false
+        recentBridgeCount: 1,
+        llmRerank: false,
+        autoRetryMissing: false,
+        settingsVersion: 2
     });
     assert.equal(DEFAULT_NATIVE_CHRONICLE_SETTINGS.enabled, true, '默认常量不得被运行时设置污染');
 
@@ -515,7 +574,7 @@ test('4.0.5: runtime_config.js nativeChronicle 默认值/归一化、recentWindo
     assert.match(DEFAULT_FLOOR_CHRONICLE_RULES, /overview:/);
     assert.match(DEFAULT_FLOOR_CHRONICLE_RULES, /---public---/);
     assert.match(DEFAULT_FLOOR_CHRONICLE_RULES, /---private/);
-    assert.match(DEFAULT_FLOOR_CHRONICLE_RULES, /500/);
+    assert.match(DEFAULT_FLOOR_CHRONICLE_RULES, /\{\{targetMinChars\}\}/);
     assert.match(DEFAULT_FLOOR_CHRONICLE_RULES, /30字/);
 
     const normPrompts = normalizeCustomPrompts({ floorChronicle: '  自定义纪要规则 {{targetMinChars}}  ' });

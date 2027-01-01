@@ -744,9 +744,14 @@ export function buildPersistedDataSnapshot({
     const nc = settings?.nativeChronicle && typeof settings.nativeChronicle === 'object'
         ? settings.nativeChronicle
         : {};
+    const ncNum = (v, fallback) => (v !== '' && v != null && typeof v !== 'boolean' && Number.isFinite(Number(v)))
+        ? Number(v)
+        : fallback;
     const ncEnabled = nc.enabled !== false;
-    const ncKeep = Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5;
-    const ncMax = Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6;
+    const ncKeep = ncNum(nc.keepRecentRawFloors, 5);
+    const ncMax = ncNum(nc.recallMaxCount, 10);
+    const ncBridge = Math.min(5, Math.max(0, Math.round(ncNum(nc.recentBridgeCount, 1))));
+    const ncLlmRerank = nc.llmRerank === true;
     const settingsSnapshot = {
         enabled: settings?.enabled !== false,
         realtimeBuildMode: settings?.realtimeBuildMode || 'hybrid',
@@ -764,8 +769,10 @@ export function buildPersistedDataSnapshot({
             writeMode: nc.writeMode === 'relay' ? 'relay' : 'combined',
             keepRecentRawFloors: ncKeep,
             recallMaxCount: ncMax,
-            recallMaxChars: Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000,
-            targetMinChars: Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500,
+            recallMaxChars: ncNum(nc.recallMaxChars, 16000),
+            targetMinChars: ncNum(nc.targetMinChars, 350),
+            recentBridgeCount: ncBridge,
+            llmRerank: ncLlmRerank,
             autoRetryMissing: nc.autoRetryMissing !== false
         },
         providerProfilesCount: Array.isArray(settings?.providerProfiles) ? settings.providerProfiles.length : 0,

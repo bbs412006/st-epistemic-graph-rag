@@ -11,7 +11,7 @@ import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 import { relationPolarityLabel } from './relation_history.js';
 
-const PANEL_VERSION = '4.0.1';
+const PANEL_VERSION = '4.0.2';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -70,15 +70,15 @@ const apiShortNames = {
 };
 const apiScopes = {
     summary: '后台/混合建图 · 合体每楼纪要 · 开场白提取 · 旧楼补缺/回填 · 授权/关系复核 · 单人物补缺 · 副接口复用兜底',
-    analysis: '独立每楼纪要（单配优先：接力/补齐/重跑）· 世界书建档与阶段同步 · 回填补档 · 主观阶段结晶 · 召回 AI 评分 · 精排兜底',
+    analysis: '独立每楼纪要（单配优先：接力/补齐/重跑）· 世界书建档与阶段同步 · 回填补档 · 主观阶段结晶 · 召回 AI 评分 · 事实/纪要精排兜底',
     vector: '新记忆/大事件/回填向量化 · 每轮语义召回（含 RRF 融合）· 旧记忆批量补向量 · 向量空间校验与测速',
-    rerank: '每轮正文前在场角色召回候选精排 · 支持专业 /v1/rerank 或独立 LLM · 需开启上方「副 API 精排」'
+    rerank: '每轮正文前在场角色事实/远期纪要候选精排 · 支持专业 /v1/rerank 或独立 LLM · 需开启「副 API 精排」或「纪要轻量 API 精排」'
 };
 const apiScopeDetails = {
     summary: '核心提取与回填主通道。作用于：① 后台静默建图与混合兜底补抽（含开场白提取、局部补抽、失败重试）；② 「合体单次」模式同轮顺带生成每楼原生纪要；③ 历史旧楼智能补缺、世界书回填及知情授权/关系复核；④ 单人物智能与全量补缺；⑤ 下方「建档、纪要与分析接口」保持复用或未单配副模型时，兼任独立每楼纪要（接力/自动补齐/单楼重跑/批量补齐）与分析任务连接。',
-    analysis: '默认复用「建图与纪要主接口」的连接与模型，思考与输出上限可独立设置。作用于：① 独立每楼纪要（单配非复用副模型后优先接管：建图后接力、缺纪要自动静默补齐、单楼重跑与批量补齐）；② 角色世界书建档、分阶段同步与回填智能补档；③ 角色「结晶旧记忆」主观阶段压缩；④ 回复后自动与日志页手动召回 AI 评分；⑤ 开启「副 API 精排」且未单配下方精排接口时兼任精排。若沿用酒馆主模型，建档与结晶改由本地处理、评分仅限手动且无法后台生成独立纪要。',
+    analysis: '默认复用「建图与纪要主接口」的连接与模型，思考与输出上限可独立设置。作用于：① 独立每楼纪要（单配非复用副模型后优先接管：建图后接力、缺纪要自动静默补齐、单楼重跑与批量补齐）；② 角色世界书建档、分阶段同步与回填智能补档；③ 角色「结晶旧记忆」主观阶段压缩；④ 回复后自动与日志页手动召回 AI 评分；⑤ 开启「副 API 精排」或「纪要轻量 API 精排」且未单配下方精排接口时兼任精排。若沿用酒馆主模型，建档与结晶改由本地处理、评分仅限手动且无法后台生成独立纪要。',
     vector: '可选语义增强，默认关闭（仅靠本地词法、实体与图谱召回即可正常运行）。开启后作用于：① 新建图事实、大事件折叠与回填记录的文本向量化；② 每轮正文生成前的查询向量化与语义召回补充（开启「RRF 排名融合」时参与倒数排名融合）；③ 旧记忆批量补齐向量、向量空间探针校验、旧向量认领与模拟召回测速。',
-    rerank: '可选排序增强，需在上方「长篇精准召回 → 高级召回选项」开启「精准模式 · 副 API 精排」后才会生效。作用于每轮正文生成前，对各在场角色的可见召回候选重新打分重排（超时自动回退本地排序）。支持专业精排模型（/v1/rerank，通常 <1 秒）或独立快速 LLM；清空地址与模型并保存后，恢复沿用「建档、纪要与分析接口」。'
+    rerank: '可选排序增强，需在上方开启「长篇精准召回 → 精准模式 · 副 API 精排」（事实召回）或「每楼原生纪要 → 纪要轻量 API 精排（可选）」后才会生效。作用于每轮正文生成前，对各在场角色的可见事实候选或远期纪要候选重新打分重排（超时自动回退本地排序）。支持专业精排模型（/v1/rerank，通常 <1 秒）或独立快速 LLM；清空地址与模型并保存后，恢复沿用「建档、纪要与分析接口」。'
 };
 const thinkingLevels = {default:'跟随模型', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'极高'};
 
@@ -2096,12 +2096,17 @@ function settingsTabHtml(state = {}) {
     const autoHideFabWithTransam = s.autoHideFabWithTransam !== false;
     const pluginHiddenCount = Number(state.inspector?.pluginHiddenCount) || 0;
     const ncRaw = s.nativeChronicle && typeof s.nativeChronicle === 'object' ? s.nativeChronicle : {};
+    const clampNc = (v, min, max, fallback) => (v !== '' && v != null && typeof v !== 'boolean' && Number.isFinite(Number(v)))
+        ? Math.min(max, Math.max(min, Math.round(Number(v))))
+        : fallback;
     const ncEnabled = ncRaw.enabled !== false;
     const ncWriteMode = ncRaw.writeMode === 'relay' ? 'relay' : 'combined';
-    const ncKeepRecentRawFloors = Number.isFinite(Number(ncRaw.keepRecentRawFloors)) ? Math.min(50, Math.max(2, Math.round(Number(ncRaw.keepRecentRawFloors)))) : 5;
-    const ncRecallMaxCount = Number.isFinite(Number(ncRaw.recallMaxCount)) ? Math.min(20, Math.max(1, Math.round(Number(ncRaw.recallMaxCount)))) : 6;
-    const ncRecallMaxChars = Number.isFinite(Number(ncRaw.recallMaxChars)) ? Math.min(40000, Math.max(1500, Math.round(Number(ncRaw.recallMaxChars)))) : 16000;
-    const ncTargetMinChars = Number.isFinite(Number(ncRaw.targetMinChars)) ? Math.min(1500, Math.max(200, Math.round(Number(ncRaw.targetMinChars)))) : 500;
+    const ncKeepRecentRawFloors = clampNc(ncRaw.keepRecentRawFloors, 2, 50, 5);
+    const ncRecallMaxCount = clampNc(ncRaw.recallMaxCount, 1, 30, 10);
+    const ncRecallMaxChars = clampNc(ncRaw.recallMaxChars, 1500, 40000, 16000);
+    const ncTargetMinChars = clampNc(ncRaw.targetMinChars, 150, 1000, 350);
+    const ncRecentBridgeCount = clampNc(ncRaw.recentBridgeCount, 0, 5, 1);
+    const ncLlmRerank = ncRaw.llmRerank === true;
     const ncAutoRetryMissing = ncRaw.autoRetryMissing !== false;
 
     return `<section class="egm-tabpanel" data-tabpanel="settings" role="tabpanel" hidden>
@@ -2223,7 +2228,7 @@ function settingsTabHtml(state = {}) {
         </details>
       </section>
 
-      ${settingsHeading('每楼原生纪要（4.0）', 'book', helpDotHtml('为每楼生成带公开/私密分段的详尽剧情纪要，远期对话按需精准召回且绝不隐藏原聊天楼层；合体模式随「建图与纪要主接口」产出，接力与补齐优先走单配的「建档、纪要与分析接口」（未单配时回退主接口），无需新增 API。', '每楼原生纪要（4.0）'))}
+      ${settingsHeading('每楼原生纪要（4.0）', 'book', helpDotHtml('为每楼生成带公开/私密分段的高密度剧情纪要，远期对话按需精准召回且绝不隐藏原聊天楼层；合体模式随「建图与纪要主接口」产出，接力与补齐优先走单配的「建档、纪要与分析接口」（未单配时回退主接口），可选纪要精排复用精排/分析接口，无需新增 API。', '每楼原生纪要（4.0）'))}
       <section class="egm-settings-card egm-pref-list egm-chronicle-settings-card" data-state="nativeChronicleCard">
         <label class="egm-pref-row">
           <span>启用每楼原生纪要${helpDotHtml('开启后为每楼沉淀原生纪要，并将超过保留窗口的旧楼按需召回注入，零剧透且不隐藏原聊天楼层。', '启用每楼原生纪要')}</span>
@@ -2241,17 +2246,25 @@ function settingsTabHtml(state = {}) {
           ${configStepper('ncKeepRecentRawFloors', '保留最近原文楼数', ncKeepRecentRawFloors, 2, 50, 1)}
         </div>
         <div class="egm-pref-row" data-config="ncRecallMaxCount" ${ncEnabled ? '' : 'hidden'}>
-          <span>远期纪要召回条数${helpDotHtml('每轮最多召回的历史每楼纪要条数（1–20，默认 6），始终按时间顺序注入；符合条件条数不超过上限时直接直通。', '远期纪要召回条数')}</span>
-          ${configStepper('ncRecallMaxCount', '远期纪要召回条数', ncRecallMaxCount, 1, 20, 1)}
+          <span>远期纪要召回条数${helpDotHtml('每轮最多召回的历史每楼纪要条数（1–30，默认 10），始终按时间顺序注入；精简高密度纪要可在独立预算内稳定召回更多历史楼层，符合条件条数不超过上限时直接直通。', '远期纪要召回条数')}</span>
+          ${configStepper('ncRecallMaxCount', '远期纪要召回条数', ncRecallMaxCount, 1, 30, 1)}
+        </div>
+        <div class="egm-pref-row" data-config="ncRecentBridgeCount" ${ncEnabled ? '' : 'hidden'}>
+          <span>近期纪要保底桥${helpDotHtml('在保留原文窗口之外，固定钉选紧邻的最近 N 条历史纪要作为连续性保底（0–5，默认 1，0 = 关闭），避免刚滑出原文窗口的上一幕出现衔接断层。', '近期纪要保底桥')}</span>
+          ${configStepper('ncRecentBridgeCount', '近期纪要保底桥', ncRecentBridgeCount, 0, 5, 1)}
         </div>
         <div class="egm-pref-row" data-config="ncRecallMaxChars" ${ncEnabled ? '' : 'hidden'}>
           <span>纪要独立字数上限${helpDotHtml('每楼纪要专属注入字数预算（1500–40000，默认 16000），独立于「注入字数上限」，绝不挤占角色档案、关系或秘密记忆。', '纪要独立字数上限')}</span>
           ${configStepper('ncRecallMaxChars', '纪要独立字数上限', ncRecallMaxChars, 1500, 40000, 500)}
         </div>
         <div class="egm-pref-row" data-config="ncTargetMinChars" ${ncEnabled ? '' : 'hidden'}>
-          <span>单楼目标字数${helpDotHtml('常规长楼纪要的详尽度目标下限（200–1500，默认 500）；若本楼原文较短则按实记录、绝不脑补凑字。', '单楼目标字数')}</span>
-          ${configStepper('ncTargetMinChars', '单楼目标字数', ncTargetMinChars, 200, 1500, 50)}
+          <span>单楼参考字数上限${helpDotHtml('自适应高密度纪要的参考上限（150–1000，默认 350）：轻量楼 80–180 字，常规推进楼 180–上限字数；去修辞不凑字，写到本楼最后实发动作即开放收尾。', '单楼参考字数上限')}</span>
+          ${configStepper('ncTargetMinChars', '单楼参考字数上限', ncTargetMinChars, 150, 1000, 50)}
         </div>
+        <label class="egm-pref-row" data-config="ncLlmRerank" ${ncEnabled ? '' : 'hidden'}>
+          <span>纪要轻量 API 精排（可选）${helpDotHtml('默认关闭。开启后将本地初筛前约 28 条候选纪要的紧凑摘要发往已配置的「召回候选精排（可选）」或「建档、纪要与分析接口」重新打分，补足间接线索与隐喻召回；超时或异常时自动平滑回退本地排序。', '纪要轻量 API 精排')}</span>
+          <input type="checkbox" data-config-field="ncLlmRerank" ${ncLlmRerank ? 'checked' : ''}>
+        </label>
         <label class="egm-pref-row" data-config="ncAutoRetryMissing" ${ncEnabled ? '' : 'hidden'}>
           <span>缺纪要自动静默补齐${helpDotHtml('当合体输出遗漏/截断纪要块，或内联建图完成后，自动用已配置的副接口后台静默补齐该楼纪要，不重复建图。', '缺纪要自动静默补齐')}</span>
           <input type="checkbox" data-config-field="ncAutoRetryMissing" ${ncAutoRetryMissing ? 'checked' : ''}>
@@ -4325,10 +4338,12 @@ async function saveSettingsFromPanel(sourceEl = null) {
     const ncWriteModeEl = panel.querySelector('[data-config-field="ncWriteMode"]');
     const ncKeepEl = panel.querySelector('[data-config-field="ncKeepRecentRawFloors"]');
     const ncMaxCountEl = panel.querySelector('[data-config-field="ncRecallMaxCount"]');
+    const ncRecentBridgeEl = panel.querySelector('[data-config-field="ncRecentBridgeCount"]');
     const ncMaxCharsEl = panel.querySelector('[data-config-field="ncRecallMaxChars"]');
     const ncTargetMinEl = panel.querySelector('[data-config-field="ncTargetMinChars"]');
+    const ncLlmRerankEl = panel.querySelector('[data-config-field="ncLlmRerank"]');
     const ncAutoRetryEl = panel.querySelector('[data-config-field="ncAutoRetryMissing"]');
-    if (ncEnabledEl || ncWriteModeEl || ncKeepEl || ncMaxCountEl || ncMaxCharsEl || ncTargetMinEl || ncAutoRetryEl) {
+    if (ncEnabledEl || ncWriteModeEl || ncKeepEl || ncMaxCountEl || ncRecentBridgeEl || ncMaxCharsEl || ncTargetMinEl || ncLlmRerankEl || ncAutoRetryEl) {
         const clampNcInt = (el, min, max, fallback) => {
             const raw = String(el?.value ?? '').trim();
             const n = raw === '' ? NaN : Number(raw);
@@ -4337,15 +4352,18 @@ async function saveSettingsFromPanel(sourceEl = null) {
         const ncEnabled = ncEnabledEl ? Boolean(ncEnabledEl.checked) : true;
         const ncWriteMode = ncWriteModeEl?.value === 'relay' ? 'relay' : 'combined';
         const ncKeepRecentRawFloors = clampNcInt(ncKeepEl, 2, 50, 5);
-        const ncRecallMaxCount = clampNcInt(ncMaxCountEl, 1, 20, 6);
+        const ncRecallMaxCount = clampNcInt(ncMaxCountEl, 1, 30, 10);
+        const ncRecentBridgeCount = clampNcInt(ncRecentBridgeEl, 0, 5, 1);
         const ncRecallMaxChars = clampNcInt(ncMaxCharsEl, 1500, 40000, 16000);
-        const ncTargetMinChars = clampNcInt(ncTargetMinEl, 200, 1500, 500);
+        const ncTargetMinChars = clampNcInt(ncTargetMinEl, 150, 1000, 350);
+        const ncLlmRerank = ncLlmRerankEl ? Boolean(ncLlmRerankEl.checked) : false;
         const ncAutoRetryMissing = ncAutoRetryEl ? Boolean(ncAutoRetryEl.checked) : true;
         if (ncKeepEl) ncKeepEl.value = String(ncKeepRecentRawFloors);
         if (ncMaxCountEl) ncMaxCountEl.value = String(ncRecallMaxCount);
+        if (ncRecentBridgeEl) ncRecentBridgeEl.value = String(ncRecentBridgeCount);
         if (ncMaxCharsEl) ncMaxCharsEl.value = String(ncRecallMaxChars);
         if (ncTargetMinEl) ncTargetMinEl.value = String(ncTargetMinChars);
-        for (const key of ['ncWriteMode', 'ncKeepRecentRawFloors', 'ncRecallMaxCount', 'ncRecallMaxChars', 'ncTargetMinChars', 'ncAutoRetryMissing']) {
+        for (const key of ['ncWriteMode', 'ncKeepRecentRawFloors', 'ncRecallMaxCount', 'ncRecentBridgeCount', 'ncRecallMaxChars', 'ncTargetMinChars', 'ncLlmRerank', 'ncAutoRetryMissing']) {
             const row = panel.querySelector(`[data-config="${key}"]`);
             if (row) row.hidden = !ncEnabled;
         }
@@ -4354,8 +4372,10 @@ async function saveSettingsFromPanel(sourceEl = null) {
             writeMode: ncWriteMode,
             keepRecentRawFloors: ncKeepRecentRawFloors,
             recallMaxCount: ncRecallMaxCount,
+            recentBridgeCount: ncRecentBridgeCount,
             recallMaxChars: ncRecallMaxChars,
             targetMinChars: ncTargetMinChars,
+            llmRerank: ncLlmRerank,
             autoRetryMissing: ncAutoRetryMissing
         };
     }
@@ -7517,7 +7537,7 @@ function renderOverviewTab(panel, state) {
             ['当前发言角色', inspector.activeSpeaker || '群像 / 未锁定'],
             ['时钟', inspector.timeAnchor?.currentLabel || '未建立'],
             ['原生纪要窗口', nc.enabled !== false
-                ? `留近 ${nc.keepRecentRawFloors ?? 5} 楼原文 · 远期最多 ${nc.recallMaxCount ?? 6} 条`
+                ? `留近 ${nc.keepRecentRawFloors ?? 5} 楼原文 · 远期最多 ${nc.recallMaxCount ?? 10} 条`
                 : '已关闭（保留全量原文）']
         ];
         if ((Number(inspector.pluginHiddenCount) || 0) > 0) {
@@ -7860,7 +7880,8 @@ function renderDataAllSection(snap, q) {
         <span class="egm-ta-pill">一致性守卫：${st.consistencyGuard ? '开' : '关'}</span>
         <span class="egm-ta-pill">AI 召回评分：${st.autoJudgeRecall ? '开' : '关'}</span>
         <span class="egm-ta-pill">LLM 精排：${st.llmRerank ? '开' : '关'}</span>
-        <span class="egm-ta-pill ${st.nativeChronicle?.enabled !== false ? 'is-ok' : ''}">每楼纪要：${st.nativeChronicle?.enabled !== false ? `${st.nativeChronicle?.writeMode === 'relay' ? '接力' : '合体'} · 留${st.nativeChronicle?.keepRecentRawFloors || 5}楼` : '关'}</span>
+        <span class="egm-ta-pill ${st.nativeChronicle?.enabled !== false ? 'is-ok' : ''}">每楼纪要：${st.nativeChronicle?.enabled !== false ? `${st.nativeChronicle?.writeMode === 'relay' ? '接力' : '合体'} · 留${st.nativeChronicle?.keepRecentRawFloors ?? 5}楼 · 召回${st.nativeChronicle?.recallMaxCount ?? 10}条 · 保底桥${st.nativeChronicle?.recentBridgeCount ?? 1}` : '关'}</span>
+        ${st.nativeChronicle?.enabled !== false ? `<span class="egm-ta-pill">纪要精排：${st.nativeChronicle?.llmRerank ? '开' : '关'}</span>` : ''}
       </div>
       <div class="egm-data-api-grid">
         ${(st.apis || []).map(a => `
@@ -9706,13 +9727,20 @@ function renderLogBody(entry, judgeBusy) {
         if (Number(entry.chronicleTotalEligible) > chCount) metaParts[0] = `${chCount} / ${entry.chronicleTotalEligible} 楼`;
         if (entry.chronicleChars > 0) metaParts.push(`${entry.chronicleChars} 字`);
         if (entry.chronicleBelowThreshold) metaParts.push('全量直通');
+        if (Number(entry.chronicleBridgeCount) > 0) metaParts.push(`保底桥 ${entry.chronicleBridgeCount}`);
+        if (entry.chronicleRerankUsed) metaParts.push(entry.chronicleRerankCached ? '精排（缓存）' : '精排');
+        else if (entry.chronicleRerankFallback) metaParts.push('精排回退');
         if (entry.chronicleExpandedDedupedFacts > 0) metaParts.push(`去重普通事实 ${entry.chronicleExpandedDedupedFacts} 条`);
         const listHtml = chItems.length
             ? chItems.map(c => {
                 const locBits = [c.storyTime, c.location].filter(Boolean).join(' · ');
                 const scoreLabel = c.reason === 'below_threshold_all'
                     ? '直通'
-                    : (Number.isFinite(Number(c.score)) && c.score > 0 ? `相关度 ${Number(c.score).toFixed(3)}` : '');
+                    : c.reason === 'recent_bridge'
+                        ? '保底桥'
+                        : c.reason === 'llm_rerank'
+                            ? (Number.isFinite(Number(c.score)) && c.score > 0 ? `精排 ${Number(c.score).toFixed(3)}` : '精排')
+                            : (Number.isFinite(Number(c.score)) && c.score > 0 ? `相关度 ${Number(c.score).toFixed(3)}` : '');
                 return `<div class="egm-log-chron-item">
                   <div class="egm-log-chron-head">
                     <div class="egm-log-fact-meta">
@@ -10251,15 +10279,18 @@ function syncPanelConfigFields(panel, state, ta, s) {
     const delay = panel.querySelector('[data-state="commitmentDelay"]');
     if (delay) delay.hidden = s.autoCommitments === false;
     const nc = s.nativeChronicle && typeof s.nativeChronicle === 'object' ? s.nativeChronicle : {};
+    const ncNum = (v, fallback) => (v !== '' && v != null && typeof v !== 'boolean' && Number.isFinite(Number(v))) ? Number(v) : fallback;
     const ncEnabled = nc.enabled !== false;
     syncField('ncEnabled', ncEnabled, true);
     syncField('ncWriteMode', nc.writeMode === 'relay' ? 'relay' : 'combined');
-    syncField('ncKeepRecentRawFloors', Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5);
-    syncField('ncRecallMaxCount', Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6);
-    syncField('ncRecallMaxChars', Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000);
-    syncField('ncTargetMinChars', Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500);
+    syncField('ncKeepRecentRawFloors', ncNum(nc.keepRecentRawFloors, 5));
+    syncField('ncRecallMaxCount', ncNum(nc.recallMaxCount, 10));
+    syncField('ncRecentBridgeCount', ncNum(nc.recentBridgeCount, 1));
+    syncField('ncRecallMaxChars', ncNum(nc.recallMaxChars, 16000));
+    syncField('ncTargetMinChars', ncNum(nc.targetMinChars, 350));
+    syncField('ncLlmRerank', nc.llmRerank === true, true);
     syncField('ncAutoRetryMissing', nc.autoRetryMissing !== false, true);
-    for (const key of ['ncWriteMode', 'ncKeepRecentRawFloors', 'ncRecallMaxCount', 'ncRecallMaxChars', 'ncTargetMinChars', 'ncAutoRetryMissing']) {
+    for (const key of ['ncWriteMode', 'ncKeepRecentRawFloors', 'ncRecallMaxCount', 'ncRecentBridgeCount', 'ncRecallMaxChars', 'ncTargetMinChars', 'ncLlmRerank', 'ncAutoRetryMissing']) {
         const row = panel.querySelector(`[data-config="${key}"]`);
         if (row) row.hidden = !ncEnabled;
     }

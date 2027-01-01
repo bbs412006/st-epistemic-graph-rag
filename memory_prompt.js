@@ -16,30 +16,146 @@ import { computeReunionAnchor } from './reunion_anchor.js';
 import { DEFAULT_RECALL_SINGLE_RULES, DEFAULT_RECALL_SCENE_RULES, interpolatePromptTemplate, resolveCustomPrompt } from './prompt_registry.js';
 import { relationPolarityLabel } from './relation_history.js';
 import { computeAddressUsage, formatAddressWithVariants } from './address_usage.js';
-import { formatChronicleInjectionBlock, selectFloorChroniclesForRecall } from './floor_chronicles.js';
+import { applyChronicleRerankSelection, formatChronicleInjectionBlock, selectFloorChroniclesForRecall } from './floor_chronicles.js';
 
-export function buildFactScoreByFloor(graph, factGroups = []) {
+function parseFloorKey(rawFloor) {
+    if (typeof rawFloor === 'number') return Number.isInteger(rawFloor) && rawFloor >= 0 ? rawFloor : -1;
+    if (typeof rawFloor === 'string' && /^\d+$/.test(rawFloor.trim())) {
+        const n = Number(rawFloor.trim());
+        return Number.isInteger(n) && n >= 0 ? n : -1;
+    }
+    return -1;
+}
+
+export function buildFactScoreByFloor(graph, factGroups = [], wideCandidateFloorMaps = []) {
     const scoreByFloor = new Map();
-    if (!Array.isArray(factGroups)) return scoreByFloor;
-    for (const group of factGroups) {
-        if (!group) continue;
-        for (const raw of group) {
-            if (!raw || typeof raw !== 'object') continue;
-            const item = raw.sample || raw.item || raw;
-            const factId = item.factId || raw.factId || '';
-            const fact = raw.fact || (factId ? graph?.facts?.get?.(factId) : null);
-            const floor = Number.isInteger(fact?.messageId)
-                ? fact.messageId
-                : (Number.isInteger(item.messageId) ? item.messageId : null);
-            if (floor === null || floor < 0) continue;
-            const rawScore = Number(raw.score ?? item.score);
+    if (Array.isArray(factGroups)) {
+        for (const group of factGroups) {
+            if (!group) continue;
+            for (const raw of group) {
+                if (!raw || typeof raw !== 'object') continue;
+                const item = raw.sample || raw.item || raw;
+                const factId = item.factId || raw.factId || '';
+                const fact = raw.fact || (factId ? graph?.facts?.get?.(factId) : null);
+                const floor = Number.isInteger(fact?.messageId)
+                    ? fact.messageId
+                    : (Number.isInteger(item.messageId) ? item.messageId : null);
+                if (floor === null || floor < 0) continue;
+                const rawScore = Number(raw.score ?? item.score);
+                if (!Number.isFinite(rawScore) || rawScore <= 0) continue;
+                const score = Math.min(1, rawScore);
+                const prev = scoreByFloor.get(floor) || 0;
+                if (score > prev) scoreByFloor.set(floor, score);
+            }
+        }
+    }
+    const wideList = Array.isArray(wideCandidateFloorMaps)
+        ? wideCandidateFloorMaps
+        : (wideCandidateFloorMaps ? [wideCandidateFloorMaps] : []);
+    for (const mapLike of wideList) {
+        if (!mapLike || typeof mapLike !== 'object') continue;
+        const entries = mapLike instanceof Map ? mapLike.entries() : Object.entries(mapLike);
+        for (const [rawFloor, rawVal] of entries) {
+            const floor = parseFloorKey(rawFloor);
+            if (floor < 0) continue;
+            const rawScore = Number(rawVal);
             if (!Number.isFinite(rawScore) || rawScore <= 0) continue;
-            const score = Math.min(1, rawScore);
+            const damped = Math.min(1, rawScore * 0.85);
             const prev = scoreByFloor.get(floor) || 0;
-            if (score > prev) scoreByFloor.set(floor, score);
+            if (damped > prev) scoreByFloor.set(floor, damped);
         }
     }
     return scoreByFloor;
+}
+
+export function buildCommitmentHookBoostByFloor(graph, wokenEntries = [], cutoff = Infinity, baseHookMap = null) {
+    const hookBoostByFloor = new Map();
+    if (baseHookMap && typeof baseHookMap === 'object') {
+        const baseEntries = baseHookMap instanceof Map ? baseHookMap.entries() : Object.entries(baseHookMap);
+        for (const [rawFloor, rawBoost] of baseEntries) {
+            const floor = parseFloorKey(rawFloor);
+            if (floor < 0) continue;
+            if (Number.isFinite(cutoff) && floor > cutoff) continue;
+            const b = Number(rawBoost);
+            if (!Number.isFinite(b) || b <= 0) continue;
+            const clamped = Math.min(0.25, b);
+            if (clamped > (hookBoostByFloor.get(floor) || 0)) hookBoostByFloor.set(floor, clamped);
+        }
+    }
+    if (!graph || !Array.isArray(wokenEntries) || !wokenEntries.length) return hookBoostByFloor;
+    for (const entry of wokenEntries) {
+        const hit = entry?.hit || entry;
+        const viewerId = entry?.npcId || '';
+        const cmt = hit?.commitment || hit;
+        const rawFid = cmt?.factId;
+        if (!rawFid) continue;
+        const fact = graph.facts?.get?.(rawFid) || graph.resolveFactRef?.(rawFid) || null;
+        if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact)) continue;
+        const floor = fact.messageId;
+        if (!Number.isInteger(floor) || floor < 0) continue;
+        if (Number.isFinite(cutoff) && floor > cutoff) continue;
+        const isRestrictedFact = Boolean(fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget);
+        if (viewerId) {
+            if (fact.authorRevoked?.includes?.(viewerId)) continue;
+            const edge = graph._evidenceAt?.(viewerId, fact.id, cutoff);
+            if (edge && (edge.forgotten || edge.confidence === 0 || edge.conflictRumor || isEdgeLeakQuarantined(edge))) continue;
+            if (isRestrictedFact && (!edge || edge.distortedContent || edge.sourceType === 'RUMOR_FALSE' || edge.sourceType === 'INFERRED')) continue;
+        }
+        const rawScore = Number(hit?.score);
+        const boost = Number.isFinite(rawScore) && rawScore > 0
+            ? Math.min(0.22, Math.max(0.18, Math.round((0.18 + Math.min(1, rawScore / 10) * 0.04) * 1000) / 1000))
+            : 0.18;
+        if (boost > (hookBoostByFloor.get(floor) || 0)) hookBoostByFloor.set(floor, boost);
+    }
+    return hookBoostByFloor;
+}
+
+async function maybeRerankChronicles(chronicles, chronicleRecall, { queryText, querySegments, activeLabel, signal }) {
+    if (
+        typeof chronicleRecall?.rerankChronicles !== 'function' ||
+        !chronicles ||
+        chronicles.belowThreshold ||
+        !(chronicles.shortlist?.length > 1) ||
+        signal?.aborted
+    ) {
+        return chronicles;
+    }
+    let rr;
+    try {
+        rr = await chronicleRecall.rerankChronicles({
+            queryText,
+            querySegments,
+            activeLabel,
+            shortlist: chronicles.shortlist,
+            maxSelect: chronicleRecall.maxCount,
+            isAuthorized: () => !signal?.aborted
+        });
+    } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        return {
+            ...chronicles,
+            rerank: { used: false, fallback: true, reason: err?.message || 'error' }
+        };
+    }
+    if (signal?.aborted) {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+    if (rr?.ok && rr.scoresByFloor && !rr.skipped) {
+        return applyChronicleRerankSelection(chronicles, rr, {
+            maxCount: chronicleRecall.maxCount,
+            maxChars: chronicleRecall.maxChars,
+            minRerankScore: chronicleRecall.minRerankScore
+        });
+    }
+    if (rr?.fallback) {
+        return {
+            ...chronicles,
+            rerank: { used: false, fallback: true, reason: rr.reason || '' }
+        };
+    }
+    return chronicles;
 }
 
 function collectActiveCommitmentFactIds(graph, extraCommitments = []) {
@@ -130,7 +246,19 @@ function writeChronicleTelemetry(outMeta, selected, chronicleBlock, dedupedCount
     const totalEligible = Number(rawResult?.totalEligible);
     outMeta.chronicleTotalEligible = Number.isFinite(totalEligible) && totalEligible >= rows.length ? Math.trunc(totalEligible) : rows.length;
     outMeta.chronicleBelowThreshold = Boolean(rawResult?.belowThreshold);
-    outMeta.chronicleItems = rows.slice(0, 20).map(it => {
+    const bridgeCount = rawResult?.bridgeFloors instanceof Set
+        ? rawResult.bridgeFloors.size
+        : (Number.isFinite(Number(rawResult?.meta?.bridgeCount))
+            ? Math.max(0, Math.trunc(Number(rawResult.meta.bridgeCount)))
+            : rows.filter(it => it?.reason === 'recent_bridge').length);
+    outMeta.chronicleBridgeCount = bridgeCount;
+    outMeta.chronicleRerankUsed = Boolean(rawResult?.rerank?.used);
+    outMeta.chronicleRerankCached = Boolean(rawResult?.rerank?.cached);
+    outMeta.chronicleRerankFallback = Boolean(rawResult?.rerank?.fallback);
+    outMeta.chronicleHookBoostedCount = Math.max(0, Math.trunc(Number(rawResult?.meta?.hookBoostedCount) || 0));
+    outMeta.chronicleCoreferenceBoosted = Boolean(rawResult?.meta?.coreferenceBoosted);
+    outMeta.chronicleRareCharHits = Math.max(0, Math.trunc(Number(rawResult?.meta?.rareCharHits) || 0));
+    outMeta.chronicleItems = rows.slice(0, 30).map(it => {
         const segs = Array.isArray(it.visibleSegments) ? it.visibleSegments : [];
         return {
             floor: it.floor,
@@ -454,7 +582,7 @@ export function _liveRecall(graph, npc, item, floor) {
 /**
  * 将检索结果格式化为注入模型的双界认知边界 XML 提示词块
  */
-export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, outReunionAnchors = null, outMeta = null, recalledChronicles = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
+export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=false, activeFacts = [], coreFacts = [], historicalFacts = [], maxPromptChars = 3200, recallOptions = null, customPrompts = null, outEmittedFacts = null, outHistoricalFactIds = null, outEmittedHistorical = null, outCommitmentReminders = null, outFocusLines = null, outReunionAnchors = null, outMeta = null, recalledChronicles = null, wokenCommitments: precomputedWokenCommitments = null, compactRules = false, queryContext = null, presetCalendar = false, visibleFullFloors = null, hiddenFloorCeiling = null, queryText = '' }) {
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (graph.archivedNpcs.has(resolvedNpc)) return '';
@@ -529,14 +657,16 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     if (profInfo.publicText) cardLines.push(`【当前角色固有档案】：${escapeXmlCloseTags(profInfo.publicText)}`);
     if (profInfo.privateText) cardLines.push(`【当前角色内在底细（仅本人可见）】：${escapeXmlCloseTags(profInfo.privateText)}`);
     rawSupplemental.push(...cardLines);
-    const wokenCommitments = graph.getProactiveCommitmentsForNpc(resolvedNpc, {
-        autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
-        currentMsgId: retrievalCutoff,
-        queryText: queryContext?.queryText || '',
-        presentNpcs: queryContext?.presentNpcs || [],
-        currentLocation: queryContext?.currentLocation || '',
-        currentStoryTime: graph.calendarAt(retrievalCutoff,presetCalendar)
-    });
+    const wokenCommitments = Array.isArray(precomputedWokenCommitments)
+        ? precomputedWokenCommitments
+        : graph.getProactiveCommitmentsForNpc(resolvedNpc, {
+            autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
+            currentMsgId: retrievalCutoff,
+            queryText: queryContext?.queryText || '',
+            presentNpcs: queryContext?.presentNpcs || [],
+            currentLocation: queryContext?.currentLocation || '',
+            currentStoryTime: graph.calendarAt(retrievalCutoff,presetCalendar)
+        });
     const reminders = wokenCommitments.map(hit=>graph._commitmentHint(resolvedNpc,hit));
     rawSupplemental.unshift(...reminders.map(r=>r.line));
 
@@ -815,16 +945,26 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         const narratorOnly = graph.buildNarratorBlock(safeQueryText, currentMsgId ?? Infinity, Math.max(0, maxPromptChars - 220), { presetCalendar, visibleFullFloors });
         let fallbackChronicles = recalledChronicles;
         if (!fallbackChronicles && chronicleRecall?.enabled && graph.floorSummaries?.size > 0) {
+            const fallbackQuerySegments = chronicleRecall.querySegments ?? options.querySegments ?? null;
             fallbackChronicles = selectFloorChroniclesForRecall(graph, {
                 queryText: safeQueryText,
-                querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
+                querySegments: fallbackQuerySegments,
                 isSceneMode: true,
                 sceneAudience: null,
                 excludedFloors: chronicleRecall.excludedFloors,
                 visibleFullFloors,
                 cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
                 maxCount: chronicleRecall.maxCount,
-                maxChars: chronicleRecall.maxChars
+                maxChars: chronicleRecall.maxChars,
+                recentBridgeCount: chronicleRecall.recentBridgeCount,
+                locationHint: options.currentLocation || chronicleRecall.locationHint || '',
+                hookBoostByFloor: chronicleRecall.hookBoostByFloor ?? null
+            });
+            fallbackChronicles = await maybeRerankChronicles(fallbackChronicles, chronicleRecall, {
+                queryText: safeQueryText,
+                querySegments: fallbackQuerySegments,
+                activeLabel: '场景视角',
+                signal
             });
         }
         const fallbackChronicleBlock = fallbackChronicles?.selected?.length
@@ -894,6 +1034,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             isCompanion,
             activeFacts: mergedActive,
             historicalFacts: Array.isArray(res?.historicalFacts) ? res.historicalFacts : [],
+            candidateFloorScores: res?.candidateFloorScores || npcMeta?.candidateFloorScores || null,
             meta: npcMeta
         };
     }));
@@ -903,35 +1044,93 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
         graph, filteredByNpc, currentMsgId, focusSet, outRecallDetails
     });
 
+    const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
+    const sceneStoryTime = graph.calendarAt(sceneCutoff, presetCalendar);
+    const wokenCommitmentsByNpc = new Map();
+    const allWokenCommitments = [];
+    for (const npc of npcs) {
+        const { queryText: npcQueryText, presentNpcs: npcPresentNpcs } = queries.get(npc);
+        const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
+        const npcCmts = graph.getProactiveCommitmentsForNpc(npc, {
+            autoCommitments: recallOptions?.autoCommitments,
+            commitmentCooldown: recallOptions?.commitmentCooldown,
+            currentMsgId: sceneCutoff,
+            queryText: npcQueryText,
+            presentNpcs: npcPresentNpcs,
+            currentLocation,
+            currentStoryTime: sceneStoryTime
+        });
+        wokenCommitmentsByNpc.set(npc, npcCmts);
+        if (npcCmts.length) allWokenCommitments.push(...npcCmts);
+    }
+
     let resolvedChronicles = recalledChronicles;
     if (!resolvedChronicles && chronicleRecall?.enabled && graph.floorSummaries?.size > 0) {
-        const factScoreByFloor = buildFactScoreByFloor(graph, [
-            sharedEntries,
-            ...privateEntriesByNpc.values(),
-            ...rawByNpc.flatMap(r => [r.activeFacts, r.historicalFacts])
-        ]);
         const chronicleAudience = Array.isArray(chronicleRecall.sceneAudience) && chronicleRecall.sceneAudience.length
             ? chronicleRecall.sceneAudience
             : [...new Set([...npcs, ...observedPresent])];
+        const audienceSet = new Set(chronicleAudience.map(id => graph.resolveNpcId?.(id) || id));
+        const audienceSharedEntries = sharedEntries.filter(se => {
+            if (!se?.holders) return false;
+            for (const h of se.holders) {
+                if (audienceSet.has(h)) return true;
+            }
+            return false;
+        });
+        const audiencePrivateGroups = [];
+        for (const [npc, entries] of privateEntriesByNpc) {
+            if (audienceSet.has(npc)) audiencePrivateGroups.push(entries);
+        }
+        const audienceRawByNpc = rawByNpc.filter(r => audienceSet.has(r.npc));
+        const factScoreByFloor = buildFactScoreByFloor(
+            graph,
+            [
+                audienceSharedEntries,
+                ...audiencePrivateGroups,
+                ...audienceRawByNpc.flatMap(r => [r.activeFacts, r.historicalFacts])
+            ],
+            audienceRawByNpc.map(r => r.candidateFloorScores || r.meta?.candidateFloorScores)
+        );
+        const chronicleCutoff = chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity);
+        const hookCutoff = Math.min(sceneCutoff, Number.isFinite(chronicleCutoff) ? chronicleCutoff - 1 : Infinity);
+        const wokenHookEntries = [];
+        for (const [npc, hits] of wokenCommitmentsByNpc) {
+            if (!audienceSet.has(npc) || !hits.length) continue;
+            for (const hit of hits) wokenHookEntries.push({ npcId: npc, hit });
+        }
+        const hookBoostByFloor = buildCommitmentHookBoostByFloor(
+            graph,
+            wokenHookEntries,
+            hookCutoff,
+            chronicleRecall.hookBoostByFloor
+        );
+        const chronicleQuerySegments = chronicleRecall.querySegments ?? options.querySegments ?? null;
         resolvedChronicles = selectFloorChroniclesForRecall(graph, {
             queryText: safeQueryText,
-            querySegments: chronicleRecall.querySegments ?? options.querySegments ?? null,
+            querySegments: chronicleQuerySegments,
             activeId: '',
             sceneAudience: chronicleAudience,
             excludedFloors: chronicleRecall.excludedFloors,
             isSceneMode: true,
             visibleFullFloors,
-            cutoff: chronicleRecall.cutoff ?? (Number.isFinite(currentMsgId) ? currentMsgId + 1 : Infinity),
+            cutoff: chronicleCutoff,
             factScoreByFloor,
             maxCount: chronicleRecall.maxCount,
-            maxChars: chronicleRecall.maxChars
+            maxChars: chronicleRecall.maxChars,
+            recentBridgeCount: chronicleRecall.recentBridgeCount,
+            locationHint: options.currentLocation || chronicleRecall.locationHint || '',
+            hookBoostByFloor
+        });
+        resolvedChronicles = await maybeRerankChronicles(resolvedChronicles, chronicleRecall, {
+            queryText: safeQueryText,
+            querySegments: chronicleQuerySegments,
+            activeLabel: chronicleAudience.join('、') || '场景视角',
+            signal
         });
     }
-    const sceneChronicleDedupCtx = prepareChronicleDedupContext(graph, resolvedChronicles);
+    const sceneChronicleDedupCtx = prepareChronicleDedupContext(graph, resolvedChronicles, allWokenCommitments);
 
     const rawPrivateSuppByNpc = new Map();
-    const sceneCutoff = Number.isFinite(currentMsgId) ? currentMsgId : Infinity;
-    const sceneStoryTime = graph.calendarAt(sceneCutoff,presetCalendar);
     const rOpts = normalizeRecallV2Options(recallOptions ?? graph.recallOptions);
     for (const npc of npcs) {
         // The owner may know their profession, injuries and location; an
@@ -957,15 +1156,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
                 if (Array.isArray(outReunionAnchors)) outReunionAnchors.push(reunion);
             }
         }
-        const currentLocation = observedPresent.includes(npc) ? options.currentLocation || '' : '';
-        const npcCmts = graph.getProactiveCommitmentsForNpc(npc, {
-            autoCommitments:recallOptions?.autoCommitments, commitmentCooldown:recallOptions?.commitmentCooldown,
-            currentMsgId: sceneCutoff,
-            queryText,
-            presentNpcs,
-            currentLocation,
-            currentStoryTime: sceneStoryTime
-        });
+        const npcCmts = wokenCommitmentsByNpc.get(npc) || [];
         for (const hit of npcCmts) {
             const reminder = graph._commitmentHint(npc,hit,true);
             suppItems.push({line:reminder.line,reminder,commitment:hit.commitment,priority:1.10+Math.min(hit.score,10)*0.04});

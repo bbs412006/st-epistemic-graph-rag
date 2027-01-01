@@ -881,8 +881,11 @@ export function createMemoryLogStore({
                     runnerUpCandidates: Array.isArray(item.runnerUpCandidates)
                         ? item.runnerUpCandidates.map(normalizeRunnerUpCandidate).filter(Boolean).slice(0, 17)
                         : [],
+                    ...(Array.isArray(item.chronicleFloors) ? {
+                        chronicleFloors: item.chronicleFloors.filter(fl => Number.isInteger(fl) && fl >= 0).slice(0, 30)
+                    } : {}),
                     ...(Array.isArray(item.chronicleItems) ? {
-                        chronicleItems: item.chronicleItems.map(normalizeChronicleLogItem).filter(Boolean).slice(0, 20)
+                        chronicleItems: item.chronicleItems.map(normalizeChronicleLogItem).filter(Boolean).slice(0, 30)
                     } : {}),
                     replyExcerpt: clipHeadTail(item.replyExcerpt || '', MAX_REPLY_EXCERPT_CHARS),
                     aiEval: normalizeAiEval(item.aiEval, item.ts || now())
@@ -1238,11 +1241,22 @@ export function createMemoryLogStore({
                         ? `群像召回（${sceneNpcs.join('、') || '自动'}）`
                         : `${speaker || '未指定角色'} 召回`));
             const chronicleCountNum = Number(payload.chronicleCount) > 0 ? Math.trunc(Number(payload.chronicleCount)) : 0;
+            const chronicleBridgeCountNum = Number(payload.chronicleBridgeCount) > 0 ? Math.trunc(Number(payload.chronicleBridgeCount)) : 0;
+            const chronicleRerankUsed = Boolean(payload.chronicleRerankUsed);
+            const chronicleRerankCached = Boolean(payload.chronicleRerankCached);
+            const chronicleRerankFallback = Boolean(payload.chronicleRerankFallback);
+            const chronicleHookBoostedCountNum = Number(payload.chronicleHookBoostedCount) > 0 ? Math.trunc(Number(payload.chronicleHookBoostedCount)) : 0;
+            const chronicleCoreferenceBoosted = Boolean(payload.chronicleCoreferenceBoosted);
+            const chronicleRareCharHitsNum = Number(payload.chronicleRareCharHits) > 0 ? Math.trunc(Number(payload.chronicleRareCharHits)) : 0;
+            const chTags = [];
+            if (chronicleBridgeCountNum > 0) chTags.push(`保底桥 ${chronicleBridgeCountNum}`);
+            if (chronicleRerankUsed) chTags.push(chronicleRerankCached ? '精排(缓存)' : '精排');
+            else if (chronicleRerankFallback) chTags.push('精排回退');
             const summary = payload.summary
                 ? clipText(payload.summary, 320)
                 : (recallSkipped
                     ? '首轮跳过召回（待回复后补建开场），仅做请求核对'
-                    : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${chronicleCountNum ? ` · 纪要 ${chronicleCountNum} 楼` : ''}${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`);
+                    : `召回 ${recalledCount} 条 / 预算选入 ${emittedCount} 条${chronicleCountNum ? ` · 纪要 ${chronicleCountNum} 楼${chTags.length ? `（${chTags.join('·')}）` : ''}` : ''}${payload.promptChars ? ` · ${payload.promptChars} 字` : ''}`);
 
             const entry = {
                 id: makeId('rec', ts),
@@ -1286,14 +1300,21 @@ export function createMemoryLogStore({
                     chronicleCount: chronicleCountNum,
                     chronicleChars: Math.max(0, Math.trunc(Number(payload.chronicleChars) || 0)),
                     chronicleFloors: Array.isArray(payload.chronicleFloors)
-                        ? payload.chronicleFloors.filter(fl => Number.isInteger(fl) && fl >= 0).slice(0, 20)
+                        ? payload.chronicleFloors.filter(fl => Number.isInteger(fl) && fl >= 0).slice(0, 30)
                         : [],
                     chronicleExpandedDedupedFacts: Math.max(0, Math.trunc(Number(payload.chronicleExpandedDedupedFacts) || 0)),
                     ...(Number.isFinite(Number(payload.chronicleTotalEligible)) && Number(payload.chronicleTotalEligible) >= chronicleCountNum
                         ? { chronicleTotalEligible: Math.trunc(Number(payload.chronicleTotalEligible)) } : {}),
                     ...(payload.chronicleBelowThreshold ? { chronicleBelowThreshold: true } : {}),
+                    ...(chronicleBridgeCountNum > 0 ? { chronicleBridgeCount: chronicleBridgeCountNum } : {}),
+                    ...(chronicleRerankUsed ? { chronicleRerankUsed: true } : {}),
+                    ...(chronicleRerankCached ? { chronicleRerankCached: true } : {}),
+                    ...(chronicleRerankFallback ? { chronicleRerankFallback: true } : {}),
+                    ...(chronicleHookBoostedCountNum > 0 ? { chronicleHookBoostedCount: chronicleHookBoostedCountNum } : {}),
+                    ...(chronicleCoreferenceBoosted ? { chronicleCoreferenceBoosted: true } : {}),
+                    ...(chronicleRareCharHitsNum > 0 ? { chronicleRareCharHits: chronicleRareCharHitsNum } : {}),
                     ...(Array.isArray(payload.chronicleItems) && payload.chronicleItems.length
-                        ? { chronicleItems: payload.chronicleItems.map(normalizeChronicleLogItem).filter(Boolean).slice(0, 20) } : {})
+                        ? { chronicleItems: payload.chronicleItems.map(normalizeChronicleLogItem).filter(Boolean).slice(0, 30) } : {})
                 } : {}),
                 aiEval: null
             };

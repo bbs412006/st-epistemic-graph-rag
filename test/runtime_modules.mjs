@@ -5,6 +5,7 @@ export * from '../graph_ingest.js';
 export * from '../recall_pipeline.js';
 export * from '../judge_tasks.js';
 export * from '../recall_reranker.js';
+export { CHRONICLE_RERANK_SYSTEM_RULES, parseChronicleRerankResponse, rerankChronicleShortlistWithLlm } from '../chronicle_reranker.js';
 export {characterSheet} from '../character_sheet.js';
 export {identityTimeline} from '../character_identity.js';
 export {applyStoryBeliefs} from '../perspective_beliefs.js';

@@ -346,6 +346,8 @@ async function runViewport(browser, width, theme) {
         await page.waitForTimeout(70);
         assert.equal(await ncCard.locator('[data-config="ncWriteMode"]').isHidden(), true, `${tag}: ncWriteMode row must hide when ncEnabled=false`);
         assert.equal(await ncCard.locator('[data-config="ncKeepRecentRawFloors"]').isHidden(), true, `${tag}: ncKeepRecentRawFloors row must hide when ncEnabled=false`);
+        assert.equal(await ncCard.locator('[data-config="ncRecentBridgeCount"]').isHidden(), true, `${tag}: ncRecentBridgeCount row must hide when ncEnabled=false`);
+        assert.equal(await ncCard.locator('[data-config="ncLlmRerank"]').isHidden(), true, `${tag}: ncLlmRerank row must hide when ncEnabled=false`);
         let persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
         assert.equal(persistedNc.enabled, false, `${tag}: ncEnabled=false must persist`);
 
@@ -353,6 +355,8 @@ async function runViewport(browser, width, theme) {
         await ncEnabledBox.check();
         await page.waitForTimeout(70);
         assert.equal(await ncCard.locator('[data-config="ncWriteMode"]').isVisible(), true, `${tag}: ncWriteMode row must reappear when ncEnabled=true`);
+        assert.equal(await ncCard.locator('[data-config="ncRecentBridgeCount"]').isVisible(), true, `${tag}: ncRecentBridgeCount row must reappear when ncEnabled=true`);
+        assert.equal(await ncCard.locator('[data-config="ncLlmRerank"]').isVisible(), true, `${tag}: ncLlmRerank row must reappear when ncEnabled=true`);
 
         // Switch ncWriteMode: combined -> relay -> combined via real custom choice trigger
         await selectCustomChoice(page, panel, 'ncWriteMode', '建图后接力');
@@ -373,23 +377,38 @@ async function runViewport(browser, width, theme) {
         persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
         assert.equal(persistedNc.keepRecentRawFloors, 5, `${tag}: ncKeepRecentRawFloors=5 must persist`);
 
-        // Set ncRecallMaxCount: verify max 20 works (and clamp above 20 -> 20)
-        await setNumberConfigField(panel, 'ncRecallMaxCount', 25);
+        // Set ncRecallMaxCount: verify max 30 works (and clamp above 30 -> 30)
+        await setNumberConfigField(panel, 'ncRecallMaxCount', 35);
         persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
-        assert.equal(persistedNc.recallMaxCount, 20, `${tag}: ncRecallMaxCount must clamp max to 20`);
-        await setNumberConfigField(panel, 'ncRecallMaxCount', 20);
+        assert.equal(persistedNc.recallMaxCount, 30, `${tag}: ncRecallMaxCount must clamp max to 30`);
+        await setNumberConfigField(panel, 'ncRecallMaxCount', 30);
         persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
-        assert.equal(persistedNc.recallMaxCount, 20, `${tag}: ncRecallMaxCount=20 must work and persist`);
+        assert.equal(persistedNc.recallMaxCount, 30, `${tag}: ncRecallMaxCount=30 must work and persist`);
 
-        // Adjust ncRecallMaxChars, ncTargetMinChars, ncAutoRetryMissing
+        // Set ncRecentBridgeCount: verify clamp above 5 -> 5, 0 works, and 2 persists
+        await setNumberConfigField(panel, 'ncRecentBridgeCount', 9);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.recentBridgeCount, 5, `${tag}: ncRecentBridgeCount must clamp max to 5`);
+        await setNumberConfigField(panel, 'ncRecentBridgeCount', 0);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.recentBridgeCount, 0, `${tag}: ncRecentBridgeCount=0 must work and persist`);
+        await setNumberConfigField(panel, 'ncRecentBridgeCount', 2);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.recentBridgeCount, 2, `${tag}: ncRecentBridgeCount=2 must persist`);
+
+        // Adjust ncRecallMaxChars, ncTargetMinChars, ncLlmRerank, ncAutoRetryMissing
         await setNumberConfigField(panel, 'ncRecallMaxChars', 18500);
         await setNumberConfigField(panel, 'ncTargetMinChars', 600);
+        const ncLlmRerankBox = ncCard.locator('[data-config-field="ncLlmRerank"]');
+        await ncLlmRerankBox.check();
+        await page.waitForTimeout(70);
         const autoRetryBox = ncCard.locator('[data-config-field="ncAutoRetryMissing"]');
         await autoRetryBox.uncheck();
         await page.waitForTimeout(70);
         persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
         assert.equal(persistedNc.recallMaxChars, 18500, `${tag}: ncRecallMaxChars=18500 must persist`);
         assert.equal(persistedNc.targetMinChars, 600, `${tag}: ncTargetMinChars=600 must persist`);
+        assert.equal(persistedNc.llmRerank, true, `${tag}: ncLlmRerank=true must persist`);
         assert.equal(persistedNc.autoRetryMissing, false, `${tag}: ncAutoRetryMissing=false must persist`);
         await autoRetryBox.check();
         await page.waitForTimeout(70);
@@ -401,10 +420,17 @@ async function runViewport(browser, width, theme) {
         await panel.waitFor({ state: 'visible' });
         await page.waitForTimeout(80);
         assert.equal(await panel.locator('[data-config-field="ncKeepRecentRawFloors"]').inputValue(), '5', `${tag}: ncKeepRecentRawFloors=5 must persist across reopen`);
-        assert.equal(await panel.locator('[data-config-field="ncRecallMaxCount"]').inputValue(), '20', `${tag}: ncRecallMaxCount=20 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncRecallMaxCount"]').inputValue(), '30', `${tag}: ncRecallMaxCount=30 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncRecentBridgeCount"]').inputValue(), '2', `${tag}: ncRecentBridgeCount=2 must persist across reopen`);
         assert.equal(await panel.locator('[data-config-field="ncRecallMaxChars"]').inputValue(), '18500', `${tag}: ncRecallMaxChars=18500 must persist across reopen`);
         assert.equal(await panel.locator('[data-config-field="ncTargetMinChars"]').inputValue(), '600', `${tag}: ncTargetMinChars=600 must persist across reopen`);
+        assert.equal(await panel.locator('[data-config-field="ncLlmRerank"]').isChecked(), true, `${tag}: ncLlmRerank=true must persist across reopen`);
         assert.equal(await panel.locator('[data-config-field="ncAutoRetryMissing"]').isChecked(), true, `${tag}: ncAutoRetryMissing=true must persist across reopen`);
+        // Turn ncLlmRerank back off before interceptor pass so local-only E2E stays deterministic
+        await panel.locator('[data-config-field="ncLlmRerank"]').uncheck();
+        await page.waitForTimeout(70);
+        persistedNc = await page.evaluate(() => window.host.extension_settings['st-epistemic-graph-rag'].nativeChronicle);
+        assert.equal(persistedNc.llmRerank, false, `${tag}: ncLlmRerank=false must persist`);
         await checkNoOverflow(page, `${tag}/settings-reopened`);
 
         // =========================================================================

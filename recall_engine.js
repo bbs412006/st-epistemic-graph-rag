@@ -31,14 +31,14 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
     const resolvedNpc = graph.resolveNpcId(npcId);
     if (!resolvedNpc || graph.archivedNpcs.has(resolvedNpc)) {
         if (outMeta && typeof outMeta === 'object') {
-            Object.assign(outMeta, { npcId: resolvedNpc || '', visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false, runnerUpCandidates: [] });
+            Object.assign(outMeta, { npcId: resolvedNpc || '', visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false, runnerUpCandidates: [], candidateFloorScores: {} });
         }
         return { activeFacts: [], historicalFacts: [] };
     }
     const npcEdges = graph.knowledgeEdges.get(resolvedNpc);
     if (!npcEdges || npcEdges.size === 0) {
         if (outMeta && typeof outMeta === 'object') {
-            Object.assign(outMeta, { npcId: resolvedNpc, visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false, runnerUpCandidates: [] });
+            Object.assign(outMeta, { npcId: resolvedNpc, visibleCount: 0, isAnaphora: false, expandedTerms: [], presentNpcs: presentList, usedVector: false, runnerUpCandidates: [], candidateFloorScores: {} });
         }
         return { activeFacts: [], historicalFacts: [] };
     }
@@ -236,6 +236,31 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
         historicalFacts.sort((a, b) => (a.messageId - b.messageId) || ((a.orderIndex ?? 0) - (b.orderIndex ?? 0)));
     }
 
+    // Pre-truncation wide graph floor scores from the already-perspective-authorized
+    // activePoolSorted (up to top 32 scored candidates, respecting chitchat and relevance gates).
+    const candidateFloorScores = {};
+    if (hasNonEmptyQuery && Array.isArray(activePoolSorted) && activePoolSorted.length > 0) {
+        let taken = 0;
+        for (const c of activePoolSorted) {
+            if (taken >= 32) break;
+            if (!c || !visible.has(c.factId)) continue;
+            if (effectiveIsChitchat) {
+                if (!c.scoreBreakdown?.currentTurnLearnedTriggerHit) continue;
+            } else if (!querySignals.isAnaphora && !isTemporalRetrospective && !passesDirectRelevanceGate(c)) {
+                continue;
+            }
+            const fl = c.messageId;
+            const rawScore = Number(c.score);
+            if (!Number.isInteger(fl) || fl < 0 || !Number.isFinite(rawScore) || rawScore <= 0) continue;
+            const clamped = Math.round(Math.min(1, Math.max(0, rawScore)) * 10000) / 10000;
+            if (clamped <= 0) continue;
+            taken++;
+            if (!(fl in candidateFloorScores) || clamped > candidateFloorScores[fl]) {
+                candidateFloorScores[fl] = clamped;
+            }
+        }
+    }
+
     if (outMeta && typeof outMeta === 'object') {
         const finalActiveIds = new Set(activeFacts.map(f => f.factId));
         const runnerUpCandidates = activePoolSorted
@@ -269,8 +294,9 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
             usedVector: vectorComparisons > 0,
             vectorComparisons, dimensionMismatch,
             ...(Number.isFinite(latestHiddenFloor) ? { latestHiddenFloor } : {}),
-            runnerUpCandidates
+            runnerUpCandidates,
+            candidateFloorScores
         });
     }
-    return { activeFacts, coreFacts, historicalFacts };
+    return { activeFacts, coreFacts, historicalFacts, candidateFloorScores };
 }

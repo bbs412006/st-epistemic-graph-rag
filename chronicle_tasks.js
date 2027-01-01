@@ -275,7 +275,7 @@ async function chronicleRunSingleFloor(chatId, floor, {
         facts: input.facts,
         participants: input.participants,
         customRules,
-        targetMinChars: nc.targetMinChars || 500
+        targetMinChars: nc.targetMinChars || 350
     });
     const systemPrompt = buildBackfillSystemPrompt(rawSystemPrompt, {
         mode: provider.config.mode,

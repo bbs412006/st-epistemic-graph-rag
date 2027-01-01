@@ -1,6 +1,6 @@
 // Haro runtime · Prepare the generation from committed evidence.
 import { turnVectorLookup } from './vector_recall.js';
-import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, toast } from './runtime_config.js';
+import { ASSISTANT_GENERATION_TYPES, BUILD_PROMPT_TAG, MODULE, PERSPECTIVE_TAG, PROMPT_TAG, analysisRoute, clearGenerationPrompts, currentChatId, currentStoryFilter, getSettings, log, normalizeNativeChronicleSettings, toast } from './runtime_config.js';
 import { abortActiveRerank, buildState, guardState, jobState, promptState, storeState } from './runtime_state.js';
 import { collectPendingGuardCalibration } from './consistency_guard.js';
 import { createRerankTurn } from './rerank_turn.js';
@@ -29,17 +29,23 @@ import { applyGhostHideToFloors, computeSteppedHideTargets } from './ghost_hide.
 import { setDomMessageGhost } from './ghost_tasks.js';
 import { recallWindow, dedupSceneRunnerUps } from './recall_pipeline.js';
 import { refreshMemoryPanel } from './memory_panel.js';
-import { selectFloorChroniclesForRecall } from './floor_chronicles.js';
+import { applyChronicleRerankSelection, selectFloorChroniclesForRecall } from './floor_chronicles.js';
 
 function _wtNativeChronicleState(graph, s) {
-    const nc = s?.nativeChronicle;
-    const enabled = Boolean(nc && nc.enabled !== false);
+    const nc = normalizeNativeChronicleSettings(s?.nativeChronicle);
+    const enabled = Boolean(nc.enabled);
     const hasChronicles = Boolean(graph?.floorSummaries instanceof Map && graph.floorSummaries.size > 0);
     const active = enabled && hasChronicles;
-    const keepRecentRaw = Math.min(50, Math.max(2, Math.trunc(Number(nc?.keepRecentRawFloors)) || 5));
-    const recallMaxCount = Math.min(20, Math.max(1, Math.trunc(Number(nc?.recallMaxCount)) || 6));
-    const recallMaxChars = Math.min(40000, Math.max(1500, Math.trunc(Number(nc?.recallMaxChars)) || 16000));
-    return { active, enabled, hasChronicles, keepRecentRaw, recallMaxCount, recallMaxChars };
+    return {
+        active,
+        enabled,
+        hasChronicles,
+        keepRecentRaw: nc.keepRecentRawFloors,
+        recallMaxCount: nc.recallMaxCount,
+        recallMaxChars: nc.recallMaxChars,
+        recentBridgeCount: nc.recentBridgeCount,
+        llmRerank: nc.llmRerank
+    };
 }
 
 // Exclude stale, hidden or missing sources even outside the preset's window.
@@ -92,24 +98,78 @@ function _wtComputeChronicleTrimmableFloors(chat, precomputedFloors, rawChat, gr
     return trimmable;
 }
 
-function _wtBuildFactScoreByFloor(graph, groups = []) {
+function _wtParseFloorKey(rawFloor) {
+    if (typeof rawFloor === 'number') return Number.isInteger(rawFloor) && rawFloor >= 0 ? rawFloor : -1;
+    if (typeof rawFloor === 'string' && /^\d+$/.test(rawFloor.trim())) {
+        const n = Number(rawFloor.trim());
+        return Number.isInteger(n) && n >= 0 ? n : -1;
+    }
+    return -1;
+}
+
+function _wtBuildFactScoreByFloor(graph, groups = [], wideCandidateFloorMaps = []) {
     const map = new Map();
-    for (const group of groups) {
-        if (!Array.isArray(group)) continue;
-        for (const item of group) {
-            if (!item || typeof item !== 'object') continue;
-            const fact = item.factId ? graph?.facts?.get?.(item.factId) : null;
-            const fl = Number.isInteger(fact?.messageId)
-                ? fact.messageId
-                : (Number.isInteger(item.messageId) ? item.messageId : null);
-            if (fl === null || fl < 0) continue;
-            const score = Number(item.score);
+    if (Array.isArray(groups)) {
+        for (const group of groups) {
+            if (!Array.isArray(group)) continue;
+            for (const item of group) {
+                if (!item || typeof item !== 'object') continue;
+                const fact = item.factId ? graph?.facts?.get?.(item.factId) : null;
+                const fl = Number.isInteger(fact?.messageId)
+                    ? fact.messageId
+                    : (Number.isInteger(item.messageId) ? item.messageId : null);
+                if (fl === null || fl < 0) continue;
+                const score = Number(item.score);
+                if (!Number.isFinite(score) || score <= 0) continue;
+                const clamped = Math.min(1, score);
+                if (clamped > (map.get(fl) || 0)) map.set(fl, clamped);
+            }
+        }
+    }
+    const wideList = Array.isArray(wideCandidateFloorMaps)
+        ? wideCandidateFloorMaps
+        : (wideCandidateFloorMaps ? [wideCandidateFloorMaps] : []);
+    for (const mapLike of wideList) {
+        if (!mapLike || typeof mapLike !== 'object') continue;
+        const entries = mapLike instanceof Map ? mapLike.entries() : Object.entries(mapLike);
+        for (const [rawFl, rawSc] of entries) {
+            const fl = _wtParseFloorKey(rawFl);
+            if (fl < 0) continue;
+            const score = Number(rawSc);
             if (!Number.isFinite(score) || score <= 0) continue;
-            const clamped = Math.min(1, score);
-            if (clamped > (map.get(fl) || 0)) map.set(fl, clamped);
+            const damped = Math.min(1, score * 0.85);
+            if (damped > (map.get(fl) || 0)) map.set(fl, damped);
         }
     }
     return map;
+}
+
+function _wtBuildHookBoostByFloor(graph, viewerId, wokenHits = [], cutoff = Infinity) {
+    const hookBoostByFloor = new Map();
+    if (!graph || !Array.isArray(wokenHits) || !wokenHits.length) return hookBoostByFloor;
+    for (const hit of wokenHits) {
+        const cmt = hit?.commitment || hit;
+        const rawFid = cmt?.factId;
+        if (!rawFid) continue;
+        const fact = graph.facts?.get?.(rawFid) || graph.resolveFactRef?.(rawFid) || null;
+        if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact)) continue;
+        const fl = fact.messageId;
+        if (!Number.isInteger(fl) || fl < 0) continue;
+        if (Number.isFinite(cutoff) && fl > cutoff) continue;
+        const isRestrictedFact = Boolean(fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget);
+        if (viewerId) {
+            if (fact.authorRevoked?.includes?.(viewerId)) continue;
+            const edge = graph._evidenceAt?.(viewerId, fact.id, cutoff);
+            if (edge && (edge.forgotten || edge.confidence === 0 || edge.conflictRumor || (edge.leakFlag && (!edge.leakFlag.status || edge.leakFlag.status === 'quarantined')))) continue;
+            if (isRestrictedFact && (!edge || edge.distortedContent || edge.sourceType === 'RUMOR_FALSE' || edge.sourceType === 'INFERRED')) continue;
+        }
+        const rawScore = Number(hit?.score);
+        const boost = Number.isFinite(rawScore) && rawScore > 0
+            ? Math.min(0.22, Math.max(0.18, Math.round((0.18 + Math.min(1, rawScore / 10) * 0.04) * 1000) / 1000))
+            : 0.18;
+        if (boost > (hookBoostByFloor.get(fl) || 0)) hookBoostByFloor.set(fl, boost);
+    }
+    return hookBoostByFloor;
 }
 
 function _wtApplySceneProjectionAndMasking({
@@ -391,7 +451,8 @@ function _wtInjectMemoryAndTrimHistory({
     compactRules, visibleFullFloors, hiddenFloorCeiling, queryText, usedPresentNpcs,
     currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors,
     startChatId, sceneAudience, outReunionAnchors, outGuardCalibration,
-    recalledChronicles = null, chronicleMeta = null, nativeChronicleActive = false, chronicleTrimmableFloors = null
+    recalledChronicles = null, chronicleMeta = null, nativeChronicleActive = false, chronicleTrimmableFloors = null,
+    wokenCommitments = null
 }) {
     let injectedMemoryText = '';
     if (skipOpeningRecall) {
@@ -416,6 +477,7 @@ function _wtInjectMemoryAndTrimHistory({
             outFocusLines: focusLines,
             outMeta: chronicleMeta,
             recalledChronicles,
+            wokenCommitments,
             presetCalendar,
             compactRules,
             customPrompts: s.customPrompts,
@@ -564,8 +626,15 @@ function _wtRecordTurnReceipt({
             chronicleChars: chronicleMeta.chronicleChars,
             chronicleTokens: Math.ceil((Number(chronicleMeta.chronicleChars) || 0) * 0.65),
             chronicleFloors: chronicleMeta.chronicleFloors,
-            chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0
+            chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0,
+            ...(chronicleMeta.chronicleBridgeCount > 0 ? { chronicleBridgeCount: chronicleMeta.chronicleBridgeCount } : {}),
+            ...(chronicleMeta.chronicleHookBoostedCount > 0 ? { chronicleHookBoostedCount: chronicleMeta.chronicleHookBoostedCount } : {}),
+            ...(chronicleMeta.chronicleCoreferenceBoosted ? { chronicleCoreferenceBoosted: true } : {}),
+            ...(chronicleMeta.chronicleRareCharHits > 0 ? { chronicleRareCharHits: chronicleMeta.chronicleRareCharHits } : {})
         } : {}),
+        ...(chronicleMeta?.chronicleRerankUsed ? { chronicleRerankUsed: true } : {}),
+        ...(chronicleMeta?.chronicleRerankCached ? { chronicleRerankCached: true } : {}),
+        ...(chronicleMeta?.chronicleRerankFallback ? { chronicleRerankFallback: true } : {}),
         updatedAt: Date.now()
     };
     let recordedRecallLogId = '';
@@ -678,6 +747,13 @@ function _wtRecordTurnReceipt({
                 chronicleExpandedDedupedFacts: chronicleMeta.chronicleExpandedDedupedFacts || 0,
                 chronicleTotalEligible: chronicleMeta.chronicleTotalEligible ?? chronicleMeta.chronicleCount,
                 chronicleBelowThreshold: Boolean(chronicleMeta.chronicleBelowThreshold),
+                ...(chronicleMeta.chronicleBridgeCount > 0 ? { chronicleBridgeCount: chronicleMeta.chronicleBridgeCount } : {}),
+                ...(chronicleMeta.chronicleRerankUsed ? { chronicleRerankUsed: true } : {}),
+                ...(chronicleMeta.chronicleRerankCached ? { chronicleRerankCached: true } : {}),
+                ...(chronicleMeta.chronicleRerankFallback ? { chronicleRerankFallback: true } : {}),
+                ...(chronicleMeta.chronicleHookBoostedCount > 0 ? { chronicleHookBoostedCount: chronicleMeta.chronicleHookBoostedCount } : {}),
+                ...(chronicleMeta.chronicleCoreferenceBoosted ? { chronicleCoreferenceBoosted: true } : {}),
+                ...(chronicleMeta.chronicleRareCharHits > 0 ? { chronicleRareCharHits: chronicleMeta.chronicleRareCharHits } : {}),
                 chronicleItems: Array.isArray(chronicleMeta.chronicleItems) ? chronicleMeta.chronicleItems : []
             } : {})
         });
@@ -917,6 +993,7 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         ? targetFloor
         : (Number.isFinite(retrievalMsgId) ? retrievalMsgId + 1 : Infinity);
     let recalledChronicles = null;
+    let singleWokenCommitments = null;
     const chronicleMeta = {};
 
     const hasNarratorFacts = graph.hasEnabledNarration();
@@ -927,14 +1004,16 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
     let invalidated = false;
     const viewCurrent = () => !invalidated && graph.graphVersion === viewVersion && storeState.published === published &&
         storeState.activeGraphRevision === revision;
-    const sourceStamps = s.llmRerank === true ? queryRows.filter(row => rawChat[row.floor]).map(({ floor }) => [floor, floorStamp(rawChat[floor])]) : [];
+    const needsRerankSourceGuard = s.llmRerank === true || (ncState.active && ncState.llmRerank === true);
+    const sourceStamps = needsRerankSourceGuard ? queryRows.filter(row => rawChat[row.floor]).map(({ floor }) => [floor, floorStamp(rawChat[floor])]) : [];
     const sourcesCurrent = () => sourceStamps.every(([floor, stamp]) => getContext()?.chat?.[floor] && floorStamp(getContext().chat[floor]) === stamp);
     const reranking = createRerankTurn({
         chatId: startChatId, epoch: myEpoch, floor: trace?.floor, settings: s, context, background: background || localRetry, maxPromptChars,
         isCurrent: () => viewCurrent() && sourcesCurrent() &&
             samePerspective({ activeNpc: resolvedNpc, isSceneMode, personaStamp: expectedPersona }, getContext())
     });
-    const { callback: llmRerankCb, signal: rerankSignal, active: isGenerationStillActive } = reranking;
+    const { callback: llmRerankCb, chronicleCallback, signal: rerankSignal, active: isGenerationStillActive } = reranking;
+    const chronicleMinRerankScore = Math.max(0.8, Math.round(((Number(s.llmRerankMinScore) || 1.5) * 0.8) * 10) / 10);
     const lookup = turnVectorLookup(s, trace, startChatId,
         () => isGenerationStillActive() && graph.embedder?.spaceId, rerankSignal);
     const recallOpts = {
@@ -984,7 +1063,10 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                         querySegments,
                         cutoff: chronicleCutoff, excludedFloors,
                         maxCount: ncState.recallMaxCount,
-                        maxChars: ncState.recallMaxChars
+                        maxChars: ncState.recallMaxChars,
+                        recentBridgeCount: ncState.recentBridgeCount,
+                        rerankChronicles: ncState.llmRerank ? chronicleCallback : null,
+                        minRerankScore: chronicleMinRerankScore
                     } : null,
                     presetCalendar,
                     compactRules,
@@ -1015,7 +1097,25 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                 coreFacts = Array.isArray(res.coreFacts) ? res.coreFacts : [];
                 historicalFacts = res.historicalFacts;
                 if (ncState.active) {
-                    const factScoreByFloor = _wtBuildFactScoreByFloor(graph, [activeFacts, coreFacts, historicalFacts]);
+                    const factScoreByFloor = _wtBuildFactScoreByFloor(
+                        graph,
+                        [activeFacts, coreFacts, historicalFacts],
+                        [res.candidateFloorScores || singleMeta?.candidateFloorScores]
+                    );
+                    const cmtNpc = graph.resolveNpcId?.(resolvedNpc) || resolvedNpc;
+                    singleWokenCommitments = typeof graph.getProactiveCommitmentsForNpc === 'function'
+                        ? graph.getProactiveCommitmentsForNpc(cmtNpc, {
+                            autoCommitments: recallOpts?.autoCommitments,
+                            commitmentCooldown: recallOpts?.commitmentCooldown,
+                            currentMsgId: retrievalMsgId,
+                            queryText,
+                            presentNpcs: usedPresentNpcs,
+                            currentLocation: currentSceneLocation || '',
+                            currentStoryTime: graph.calendarAt?.(retrievalMsgId, presetCalendar) || ''
+                        })
+                        : [];
+                    const singleHookCutoff = Math.min(retrievalMsgId, Number.isFinite(chronicleCutoff) ? chronicleCutoff - 1 : Infinity);
+                    const hookBoostByFloor = _wtBuildHookBoostByFloor(graph, cmtNpc, singleWokenCommitments, singleHookCutoff);
                     recalledChronicles = selectFloorChroniclesForRecall(graph, {
                         queryText,
                         querySegments,
@@ -1026,8 +1126,51 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
                         cutoff: chronicleCutoff, excludedFloors,
                         factScoreByFloor,
                         maxCount: ncState.recallMaxCount,
-                        maxChars: ncState.recallMaxChars
+                        maxChars: ncState.recallMaxChars,
+                        recentBridgeCount: ncState.recentBridgeCount,
+                        locationHint: currentSceneLocation || '',
+                        hookBoostByFloor
                     });
+                    if (
+                        ncState.llmRerank &&
+                        typeof chronicleCallback === 'function' &&
+                        recalledChronicles &&
+                        !recalledChronicles.belowThreshold &&
+                        recalledChronicles.shortlist?.length > 1 &&
+                        !rerankSignal?.aborted
+                    ) {
+                        let rr;
+                        try {
+                            rr = await chronicleCallback({
+                                queryText,
+                                querySegments,
+                                activeLabel: resolvedNpc,
+                                shortlist: recalledChronicles.shortlist,
+                                maxSelect: ncState.recallMaxCount,
+                                isAuthorized: () => viewCurrent() && isGenerationStillActive()
+                            });
+                        } catch (err) {
+                            if (err?.name === 'AbortError' || rerankSignal?.aborted) throw err;
+                            rr = { ok: false, fallback: true, reason: err?.message || 'error' };
+                        }
+                        if (rerankSignal?.aborted) {
+                            const abortErr = new Error('Aborted');
+                            abortErr.name = 'AbortError';
+                            throw abortErr;
+                        }
+                        if (rr?.ok && rr.scoresByFloor && !rr.skipped) {
+                            recalledChronicles = applyChronicleRerankSelection(recalledChronicles, rr, {
+                                maxCount: ncState.recallMaxCount,
+                                maxChars: ncState.recallMaxChars,
+                                minRerankScore: chronicleMinRerankScore
+                            });
+                        } else if (rr?.fallback) {
+                            recalledChronicles = {
+                                ...recalledChronicles,
+                                rerank: { used: false, fallback: true, reason: rr.reason || '' }
+                            };
+                        }
+                    }
                 }
             }
             enterGenerationPhase(trace, 'compose');
@@ -1085,9 +1228,10 @@ async function prepareWritingTurn(chat, abort, type, s, prior, trace, localRetry
         compactRules, visibleFullFloors, hiddenFloorCeiling, queryText, usedPresentNpcs,
         currentSceneLocation, taPresence, coordinated, cutoff, beforeProjection, recentNarrativeFloors,
         startChatId, sceneAudience, outReunionAnchors: reunionAnchors, outGuardCalibration: guardCalibration,
-        recalledChronicles, chronicleMeta, nativeChronicleActive: ncState.active, chronicleTrimmableFloors
+        recalledChronicles, chronicleMeta, nativeChronicleActive: ncState.active, chronicleTrimmableFloors,
+        wokenCommitments: singleWokenCommitments
     });
-    if (singleMeta && chronicleMeta.chronicleCount > 0) {
+    if (singleMeta && (chronicleMeta.chronicleCount > 0 || chronicleMeta.chronicleRerankUsed || chronicleMeta.chronicleRerankFallback)) {
         Object.assign(singleMeta, chronicleMeta);
     }
 

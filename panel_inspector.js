@@ -5,7 +5,7 @@ import { taskRegistry, archiveState, buildState, chronicleState, jobState, panel
 import { bindCurrentPersona, relationStamp, silentFailureMatches } from './turn_source.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
 import { buildLiveActivities, recordMemoryOp } from './diagnostics.js';
-import { currentChatId, getSettings } from './runtime_config.js';
+import { currentChatId, getSettings, normalizeNativeChronicleSettings } from './runtime_config.js';
 import { countGhostHiddenFloors } from './ghost_hide.js';
 import { detectTransAmPresence } from './transam_bridge.js';
 import { resolveActiveNpc } from './writing_context.js';
@@ -26,9 +26,7 @@ export function historyInspector(presence) {
 }
 
 function summarizeChroniclesInspector(rawChat, settings) {
-    const nc = settings?.nativeChronicle && typeof settings.nativeChronicle === 'object'
-        ? settings.nativeChronicle
-        : {};
+    const nc = normalizeNativeChronicleSettings(settings?.nativeChronicle);
     const summaries = graph?.floorSummaries instanceof Map ? graph.floorSummaries : new Map();
     let totalChars = 0;
     let manualEditedCount = 0;
@@ -54,12 +52,14 @@ function summarizeChroniclesInspector(rawChat, settings) {
         }
     }
     return {
-        enabled: nc.enabled !== false,
-        writeMode: nc.writeMode === 'relay' ? 'relay' : 'combined',
-        keepRecentRawFloors: Number.isFinite(Number(nc.keepRecentRawFloors)) ? Number(nc.keepRecentRawFloors) : 5,
-        recallMaxCount: Number.isFinite(Number(nc.recallMaxCount)) ? Number(nc.recallMaxCount) : 6,
-        recallMaxChars: Number.isFinite(Number(nc.recallMaxChars)) ? Number(nc.recallMaxChars) : 16000,
-        targetMinChars: Number.isFinite(Number(nc.targetMinChars)) ? Number(nc.targetMinChars) : 500,
+        enabled: nc.enabled,
+        writeMode: nc.writeMode,
+        keepRecentRawFloors: nc.keepRecentRawFloors,
+        recallMaxCount: nc.recallMaxCount,
+        recallMaxChars: nc.recallMaxChars,
+        targetMinChars: nc.targetMinChars,
+        recentBridgeCount: nc.recentBridgeCount,
+        llmRerank: nc.llmRerank,
         total: summaries.size,
         totalChars,
         manualEditedCount,

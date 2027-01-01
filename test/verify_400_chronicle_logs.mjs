@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createMemoryLogStore, filterLogEntries, isChronicleLogEntry, summarizeLogs } from '../memory_logs.js';
 import { LongTermEpistemicGraph } from '../long_term_graph_rag.js';
-import { normalizeFloorChronicle, selectFloorChroniclesForRecall } from '../floor_chronicles.js';
+import { applyChronicleRerankSelection, clearChronicleRecallCache, normalizeFloorChronicle, selectFloorChroniclesForRecall } from '../floor_chronicles.js';
 
 function createMemStorage() {
     const map = new Map();
@@ -174,3 +174,143 @@ test('4.0L.3: 所有运行时 opType 均在 memory_panel.js 的 opTypeMeta 中�
     const missing = [...used].filter(k => !mapped.has(k));
     assert.deepEqual(missing, [], `发现未映射中文标签的 opType: ${missing.join(', ')}`);
 });
+
+test('4.0L.4: writeChronicleTelemetry 填充保底桥、精排/回退、伏笔加权、指代提升与生僻字遥测字段且日志保留 reason 标记', async () => {
+    clearChronicleRecallCache();
+    const g = new LongTermEpistemicGraph();
+    g.registerNpc('沈星', '沈星', []);
+    g.registerNpc('林晚', '林晚', []);
+
+    await g.ingestEvent({
+        event: { id: 'ev_l3', messageId: 3, participants: ['沈星', '林晚'], location: '古钟楼' },
+        facts: [
+            { id: 'f_l3', shortId: 'f03', content: '沈星与林晚约定在古钟楼检验翡翠螭龙玉佩。', entities: ['沈星', '林晚', '古钟楼'], isSecret: false }
+        ],
+        epistemicGrants: [
+            { npcId: '沈星', factId: 'f_l3', sourceType: 'ACTOR', learnedAtMsg: 3 },
+            { npcId: '林晚', factId: 'f_l3', sourceType: 'WITNESS', learnedAtMsg: 3 }
+        ]
+    }, { skipEmbedding: true });
+    g.addCommitment({
+        id: 'cmt_l3',
+        content: '在古钟楼检验玉佩并核对账册',
+        knowers: ['沈星', '林晚'],
+        withNpcs: ['林晚'],
+        triggerLocation: '古钟楼',
+        factId: 'f_l3',
+        createdAtMsg: 3
+    });
+
+    // Seed 14 chronicles so totalEligible (14) > maxCount (4), enabling bridge, hook boost, rare char, coreference & rerank.
+    for (let fl = 1; fl <= 14; fl++) {
+        g.setFloorSummary(fl, normalizeFloorChronicle({
+            floor: fl,
+            storyTime: `第${fl}天`,
+            location: fl === 3 ? '古钟楼' : (fl === 6 ? '典当行' : `茶馆${fl}`),
+            overview: fl === 3 ? '古钟楼检验翡翠螭龙玉佩' : (fl === 6 ? '典当行查验鎏金饕餮铜匣' : `第${fl}楼普通日常`),
+            segments: [{
+                visibility: 'public',
+                text: fl === 3
+                    ? '沈星与林晚在古钟楼检验翡翠螭龙玉佩并约定次日复核。'
+                    : (fl === 6
+                        ? '沈星在典当行发现鎏金饕餮铜匣的暗锁与账单编号。'
+                        : `第${fl}楼众人在茶馆闲聊天气、饮茶并休整行程${fl}。`)
+            }]
+        }));
+    }
+
+    // 1. Single-NPC buildEpistemicPrompt after select + applyChronicleRerankSelection
+    const localSel = selectFloorChroniclesForRecall(g, {
+        queryText: '那件事怎么样了？鎏金饕餮匣子有下文吗？',
+        querySegments: {
+            currentText: '那件事怎么样了？饕餮纹呢？',
+            recentTexts: ['沈星在典当行查验鎏金铜匣并前往古钟楼。']
+        },
+        activeId: '沈星',
+        isSceneMode: false,
+        cutoff: 20,
+        maxCount: 4,
+        maxChars: 12000,
+        recentBridgeCount: 1,
+        locationHint: '古钟楼',
+        hookBoostByFloor: new Map([[3, 0.2]])
+    });
+    const rerankedSel = applyChronicleRerankSelection(localSel, {
+        ok: true,
+        cached: true,
+        submittedCount: localSel.shortlist.length,
+        scoresByFloor: new Map(localSel.shortlist.map(it => [it.floor, it.floor === 6 ? 3.0 : (it.floor === 3 ? 2.4 : 0.3)]))
+    }, { maxCount: 4, maxChars: 12000, minRerankScore: 1.2 });
+
+    const singleMeta = {};
+    g.buildEpistemicPrompt({
+        npcId: '沈星',
+        activeFacts: [],
+        coreFacts: [],
+        historicalFacts: [],
+        recalledChronicles: rerankedSel,
+        outMeta: singleMeta
+    });
+    assert.equal(singleMeta.chronicleBridgeCount, 1);
+    assert.equal(singleMeta.chronicleRerankUsed, true);
+    assert.equal(singleMeta.chronicleRerankCached, true);
+    assert.equal(singleMeta.chronicleRerankFallback, false);
+    assert.ok(singleMeta.chronicleHookBoostedCount >= 1);
+    assert.equal(singleMeta.chronicleCoreferenceBoosted, true);
+    assert.ok(singleMeta.chronicleRareCharHits >= 1);
+    assert.ok(singleMeta.chronicleItems.some(it => it.reason === 'recent_bridge'));
+    assert.ok(singleMeta.chronicleItems.some(it => it.reason === 'llm_rerank'));
+
+    // 2. Scene buildSceneEpistemicPrompt with rerank fallback records chronicleRerankFallback=true
+    const sceneFallbackMeta = {};
+    await g.buildSceneEpistemicPrompt(['沈星', '林晚'], 20, '我们终于来到古钟楼，那件事查清了吗？', {
+        presentNpcs: ['沈星', '林晚'],
+        currentLocation: '古钟楼',
+        querySegments: {
+            currentText: '那件事查清了吗？',
+            recentTexts: ['沈星与林晚在典当行提到鎏金饕餮铜匣。']
+        },
+        outMeta: sceneFallbackMeta,
+        chronicleRecall: {
+            enabled: true,
+            cutoff: 20,
+            maxCount: 4,
+            maxChars: 12000,
+            recentBridgeCount: 1,
+            rerankChronicles: async () => ({ ok: false, fallback: true, reason: 'timeout' })
+        }
+    });
+    assert.equal(sceneFallbackMeta.chronicleBridgeCount, 1);
+    assert.equal(sceneFallbackMeta.chronicleRerankUsed, false);
+    assert.equal(sceneFallbackMeta.chronicleRerankCached, false);
+    assert.equal(sceneFallbackMeta.chronicleRerankFallback, true);
+    assert.ok(sceneFallbackMeta.chronicleHookBoostedCount >= 1);
+    assert.equal(sceneFallbackMeta.chronicleCoreferenceBoosted, true);
+
+    // 3. memory_logs preserves recent_bridge & llm_rerank reasons across persistence round-trip
+    const storage = createMemStorage();
+    const store1 = createMemoryLogStore({ storage, now: () => 1735560000000 });
+    store1.appendRecall('chat-log-403', {
+        floor: 20,
+        speaker: '沈星',
+        queryText: '饕餮纹铜匣',
+        recalledCount: 1,
+        emittedCount: 1,
+        promptChars: 1200,
+        items: [],
+        chronicleCount: singleMeta.chronicleCount,
+        chronicleChars: singleMeta.chronicleChars,
+        chronicleFloors: singleMeta.chronicleFloors,
+        chronicleTotalEligible: singleMeta.chronicleTotalEligible,
+        chronicleBridgeCount: singleMeta.chronicleBridgeCount,
+        chronicleRerankUsed: singleMeta.chronicleRerankUsed,
+        chronicleRerankCached: singleMeta.chronicleRerankCached,
+        chronicleItems: singleMeta.chronicleItems
+    });
+    const store2 = createMemoryLogStore({ storage, now: () => 1735560001000 });
+    const reloaded = store2.getLogs('chat-log-403').find(e => e.kind === 'recall');
+    assert.ok(reloaded);
+    assert.ok(reloaded.chronicleItems.some(it => it.reason === 'recent_bridge'), 'reloaded log preserves recent_bridge reason');
+    assert.ok(reloaded.chronicleItems.some(it => it.reason === 'llm_rerank'), 'reloaded log preserves llm_rerank reason');
+});
+

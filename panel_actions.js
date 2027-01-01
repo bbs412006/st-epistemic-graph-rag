@@ -189,15 +189,20 @@ export const wandActions = {
                 chatId: '', activeSpeaker: '', npcs: [], factCount: 0, eventCount: 0, legacyVectorCount: 0,
                 coveredFloorCount: 0, pluginHiddenCount: 0, totalHiddenCount: 0,
                 autoHideCoveredFloors: Boolean(s.autoHideCoveredFloors),
-                chronicles: {
-                    enabled: s.nativeChronicle?.enabled !== false,
-                    writeMode: s.nativeChronicle?.writeMode === 'relay' ? 'relay' : 'combined',
-                    keepRecentRawFloors: Number.isFinite(Number(s.nativeChronicle?.keepRecentRawFloors)) ? Number(s.nativeChronicle.keepRecentRawFloors) : 5,
-                    recallMaxCount: Number.isFinite(Number(s.nativeChronicle?.recallMaxCount)) ? Number(s.nativeChronicle.recallMaxCount) : 6,
-                    recallMaxChars: Number.isFinite(Number(s.nativeChronicle?.recallMaxChars)) ? Number(s.nativeChronicle.recallMaxChars) : 16000,
-                    targetMinChars: Number.isFinite(Number(s.nativeChronicle?.targetMinChars)) ? Number(s.nativeChronicle.targetMinChars) : 500,
-                    total: 0, totalChars: 0, manualEditedCount: 0, privateFloorCount: 0, missingCount: 0, missingFloors: [], running: false, lastError: ''
-                },
+                chronicles: (() => {
+                    const nc = normalizeNativeChronicleSettings(s.nativeChronicle);
+                    return {
+                        enabled: nc.enabled,
+                        writeMode: nc.writeMode,
+                        keepRecentRawFloors: nc.keepRecentRawFloors,
+                        recallMaxCount: nc.recallMaxCount,
+                        recallMaxChars: nc.recallMaxChars,
+                        targetMinChars: nc.targetMinChars,
+                        recentBridgeCount: nc.recentBridgeCount,
+                        llmRerank: nc.llmRerank,
+                        total: 0, totalChars: 0, manualEditedCount: 0, privateFloorCount: 0, missingCount: 0, missingFloors: [], running: false, lastError: ''
+                    };
+                })(),
                 transam: historyInspector(detectTransAmPresence(ctx, globalThis)),
                 backendSyncStatus: storeState.blockedGraphChat===ctx?.chatId?'error':'idle', backendSyncBytes: 0,
                 backendSyncError: storeState.blockedGraphChat===ctx?.chatId ? storeState.backendSyncError : '',
@@ -995,7 +1000,9 @@ export const wandActions = {
                         querySegments: playgroundSegments,
                         cutoff: rawChat.length,
                         maxCount: nc.recallMaxCount,
-                        maxChars: nc.recallMaxChars
+                        maxChars: nc.recallMaxChars,
+                        recentBridgeCount: nc.recentBridgeCount,
+                        ...(currentLocation ? { locationHint: currentLocation } : {})
                     }
                 } : {}),
                 customPrompts: s.customPrompts
@@ -1050,6 +1057,20 @@ export const wandActions = {
                     if (sc > (factScoreByFloor.get(fl) || 0)) factScoreByFloor.set(fl, sc);
                 }
             }
+            const candidateScores = res?.candidateFloorScores || meta?.candidateFloorScores;
+            if (candidateScores && typeof candidateScores === 'object') {
+                const entries = candidateScores instanceof Map ? candidateScores.entries() : Object.entries(candidateScores);
+                for (const [rawFl, rawSc] of entries) {
+                    const fl = typeof rawFl === 'number'
+                        ? rawFl
+                        : (typeof rawFl === 'string' && /^\d+$/.test(rawFl.trim()) ? Number(rawFl.trim()) : NaN);
+                    if (!Number.isInteger(fl) || fl < 0) continue;
+                    const rawScore = Number(rawSc);
+                    if (!Number.isFinite(rawScore) || rawScore <= 0) continue;
+                    const damped = Math.min(1, rawScore * 0.85);
+                    if (damped > (factScoreByFloor.get(fl) || 0)) factScoreByFloor.set(fl, damped);
+                }
+            }
             recalledChronicles = selectFloorChroniclesForRecall(graph, {
                 queryText,
                 querySegments: playgroundSegments,
@@ -1060,7 +1081,9 @@ export const wandActions = {
                 cutoff: rawChat.length,
                 factScoreByFloor,
                 maxCount: nc.recallMaxCount,
-                maxChars: nc.recallMaxChars
+                maxChars: nc.recallMaxChars,
+                recentBridgeCount: nc.recentBridgeCount,
+                ...(currentLocation ? { locationHint: currentLocation } : {})
             });
         }
         const emitted = [];

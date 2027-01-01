@@ -17,10 +17,13 @@ export const DEFAULT_NATIVE_CHRONICLE_SETTINGS = Object.freeze({
     enabled: true,
     writeMode: 'combined', // 'combined' | 'relay'
     keepRecentRawFloors: 5, // 2..50: number of recent raw prose floors kept when older floors have valid chronicles
-    recallMaxCount: 6,      // 1..20: max recalled historical floor chronicles
+    recallMaxCount: 10,     // 1..30: max recalled historical floor chronicles
     recallMaxChars: 16000,  // 1500..40000: independent char budget for recalled chronicles
-    targetMinChars: 500,    // 200..1500: target detail length for normal narrative floors
-    autoRetryMissing: true  // auto retry missing chronicle without re-running graph extraction
+    targetMinChars: 350,    // 150..1000: reference ceiling length for normal narrative floors (key kept for backward compatibility)
+    recentBridgeCount: 1,   // 0..5: fixed recent chronicle continuity bridge right outside raw window
+    llmRerank: false,       // optional lightweight API reranking for recalled chronicles
+    autoRetryMissing: true, // auto retry missing chronicle without re-running graph extraction
+    settingsVersion: 2      // schema version for one-time default migration
 });
 
 const defaultSettings = {
@@ -195,14 +198,24 @@ export function normalizeNativeChronicleSettings(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         return { ...DEFAULT_NATIVE_CHRONICLE_SETTINGS };
     }
+    const rawVer = raw.settingsVersion;
+    const parsedVer = (typeof rawVer === 'number' || (typeof rawVer === 'string' && /^\d+$/.test(rawVer.trim())))
+        ? Number(rawVer)
+        : NaN;
+    const settingsVersion = Number.isInteger(parsedVer) && parsedVer >= 1
+        ? parsedVer
+        : DEFAULT_NATIVE_CHRONICLE_SETTINGS.settingsVersion;
     return {
         enabled: normalizeChronicleBool(raw.enabled, DEFAULT_NATIVE_CHRONICLE_SETTINGS.enabled),
         writeMode: ['combined', 'relay'].includes(raw.writeMode) ? raw.writeMode : DEFAULT_NATIVE_CHRONICLE_SETTINGS.writeMode,
         keepRecentRawFloors: normalizeChronicleInt(raw.keepRecentRawFloors, 2, 50, DEFAULT_NATIVE_CHRONICLE_SETTINGS.keepRecentRawFloors),
-        recallMaxCount: normalizeChronicleInt(raw.recallMaxCount, 1, 20, DEFAULT_NATIVE_CHRONICLE_SETTINGS.recallMaxCount),
+        recallMaxCount: normalizeChronicleInt(raw.recallMaxCount, 1, 30, DEFAULT_NATIVE_CHRONICLE_SETTINGS.recallMaxCount),
         recallMaxChars: normalizeChronicleInt(raw.recallMaxChars, 1500, 40000, DEFAULT_NATIVE_CHRONICLE_SETTINGS.recallMaxChars),
-        targetMinChars: normalizeChronicleInt(raw.targetMinChars, 200, 1500, DEFAULT_NATIVE_CHRONICLE_SETTINGS.targetMinChars),
-        autoRetryMissing: normalizeChronicleBool(raw.autoRetryMissing, DEFAULT_NATIVE_CHRONICLE_SETTINGS.autoRetryMissing)
+        targetMinChars: normalizeChronicleInt(raw.targetMinChars, 150, 1000, DEFAULT_NATIVE_CHRONICLE_SETTINGS.targetMinChars),
+        recentBridgeCount: normalizeChronicleInt(raw.recentBridgeCount, 0, 5, DEFAULT_NATIVE_CHRONICLE_SETTINGS.recentBridgeCount),
+        llmRerank: normalizeChronicleBool(raw.llmRerank, DEFAULT_NATIVE_CHRONICLE_SETTINGS.llmRerank),
+        autoRetryMissing: normalizeChronicleBool(raw.autoRetryMissing, DEFAULT_NATIVE_CHRONICLE_SETTINGS.autoRetryMissing),
+        settingsVersion
     };
 }
 
@@ -271,6 +284,19 @@ export function getSettings() {
     settings.backfillBatchTokens = normalizeBackfillBatchTokens(settings.backfillBatchTokens);
     settings.vectorTimeoutMs = normalizeVectorTimeoutMs(settings.vectorTimeoutMs);
     settings.customPrompts = normalizeCustomPrompts(settings.customPrompts);
+    // 6 and 500 were shipped v4.0 chronicle defaults. Upgrade only those
+    // legacy defaults once for saved configs before settingsVersion 2; never
+    // overwrite custom user choices.
+    if (settings.nativeChronicle && typeof settings.nativeChronicle === 'object' && !Array.isArray(settings.nativeChronicle)) {
+        const ncVer = Number(settings.nativeChronicle.settingsVersion) || 0;
+        if (ncVer < 2) {
+            const migrated = { ...settings.nativeChronicle };
+            if (Number(migrated.recallMaxCount) === 6) migrated.recallMaxCount = DEFAULT_NATIVE_CHRONICLE_SETTINGS.recallMaxCount;
+            if (Number(migrated.targetMinChars) === 500) migrated.targetMinChars = DEFAULT_NATIVE_CHRONICLE_SETTINGS.targetMinChars;
+            migrated.settingsVersion = 2;
+            settings.nativeChronicle = migrated;
+        }
+    }
     settings.nativeChronicle = normalizeNativeChronicleSettings(settings.nativeChronicle);
     return settings;
 }

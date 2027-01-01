@@ -170,7 +170,7 @@ test('constants and DEFAULT_CHRONICLE_SETTINGS match Haro v4.0 contract', () => 
     assert.equal(CHRONICLE_SCHEMA_VERSION, 1);
     assert.equal(CHRONICLE_OPEN_TAG, '<haro_chronicle>');
     assert.equal(CHRONICLE_CLOSE_TAG, '</haro_chronicle>');
-    assert.equal(MAX_CHRONICLE_RECALL_COUNT, 20);
+    assert.equal(MAX_CHRONICLE_RECALL_COUNT, 30);
     assert.equal(MIN_CHRONICLE_RECALL_COUNT, 1);
     assert.equal(MIN_KEEP_RECENT_RAW_FLOORS, 2);
     assert.equal(MAX_KEEP_RECENT_RAW_FLOORS, 50);
@@ -180,9 +180,11 @@ test('constants and DEFAULT_CHRONICLE_SETTINGS match Haro v4.0 contract', () => 
         enabled: true,
         writeMode: 'combined',
         keepRecentRawFloors: 5,
-        recallMaxCount: 6,
+        recallMaxCount: 10,
         recallMaxChars: 16000,
-        targetMinChars: 500,
+        targetMinChars: 350,
+        recentBridgeCount: 1,
+        llmRerank: false,
         autoRetryMissing: true
     });
 
@@ -191,8 +193,11 @@ test('constants and DEFAULT_CHRONICLE_SETTINGS match Haro v4.0 contract', () => 
     assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /身体状态/);
     assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /谁看见什么/);
     assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /玩家/);
-    assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /500–800 字/);
+    assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /80–180 字/);
+    assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /180–\{\{targetMinChars\}\} 字/);
     assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /严禁为凑字数脑补心理/);
+    assert.match(DEFAULT_CHRONICLE_PROMPT_RULES, /开放收尾/);
+    assert.doesNotMatch(DEFAULT_CHRONICLE_PROMPT_RULES, /不低于\s*500\s*字|500–800\s*字/);
     assert.ok(DEFAULT_CHRONICLE_PROMPT_RULES.includes(CHRONICLE_OPEN_TAG));
     assert.ok(DEFAULT_CHRONICLE_PROMPT_RULES.includes(CHRONICLE_CLOSE_TAG));
     assert.ok(DEFAULT_CHRONICLE_PROMPT_RULES.includes('---public---'));
@@ -250,7 +255,9 @@ test('buildCombinedChronicleInstruction and buildStandaloneChronicleMessages', (
     const combinedDefault = buildCombinedChronicleInstruction();
     assert.ok(combinedDefault.includes(CHRONICLE_OPEN_TAG));
     assert.ok(combinedDefault.includes(CHRONICLE_CLOSE_TAG));
-    assert.ok(combinedDefault.includes('500–800 字'));
+    assert.ok(combinedDefault.includes('180–350 字'));
+    assert.ok(combinedDefault.includes('不超过 455 字'));
+    assert.ok(!/不低于\s*500\s*字|500–800\s*字/.test(combinedDefault));
 
     const combinedCustom = buildCombinedChronicleInstruction('自定义极简风格，着重人物神态与道具流向。', { targetMinChars: 650 });
     assert.ok(combinedCustom.includes('自定义极简风格'));
@@ -631,6 +638,7 @@ test('selectFloorChroniclesForRecall: BM25F field weights (overview > location >
     const res = selectFloorChroniclesForRecall(graph, {
         queryText: '钟楼',
         maxCount: 4,
+        recentBridgeCount: 0,
         factScoreByFloor
     });
 
@@ -646,7 +654,8 @@ test('selectFloorChroniclesForRecall: BM25F field weights (overview > location >
     // Alias query "九叔" resolves via graph.npcs to canonical "陆九渊" without duplicated recall_tags; newer floor 11 gets higher recencyMult
     const aliasRes = selectFloorChroniclesForRecall(graph, {
         queryText: '九叔留下的东西',
-        maxCount: 2
+        maxCount: 2,
+        recentBridgeCount: 0
     });
     assert.deepEqual(aliasRes.selected.map(s => s.floor), [3, 11]);
     const c3 = aliasRes.candidates.find(c => c.floor === 3);
@@ -778,7 +787,8 @@ test('selectFloorChroniclesForRecall: MMR Soft Dedup (0.78x on jaccard >= 0.55) 
     const graph = makeMockGraph({ chronicles });
     const res = selectFloorChroniclesForRecall(graph, {
         queryText: '铁匠铺查验玄铁断剑铭文与北境遗物军械档案',
-        maxCount: 2
+        maxCount: 2,
+        recentBridgeCount: 0
     });
 
     assert.equal(res.selected.length, 2);
@@ -788,7 +798,7 @@ test('selectFloorChroniclesForRecall: MMR Soft Dedup (0.78x on jaccard >= 0.55) 
     assert.deepEqual(res.selected.map(s => s.floor), [4, 7], 'diverse floor 7 selected ahead of decayed duplicate floor 3, sorted chronologically');
 });
 
-test('selectFloorChroniclesForRecall: zero-spoiler side-channel check & maxCount clamping [1, 20]', () => {
+test('selectFloorChroniclesForRecall: zero-spoiler side-channel check & maxCount clamping [1, 30]', () => {
     clearChronicleRecallCache();
     const scenes = [
         '城南古书铺修补宋版残卷并发现夹层批注',
@@ -820,7 +830,12 @@ test('selectFloorChroniclesForRecall: zero-spoiler side-channel check & maxCount
         '镖局点验押镖车队并规划绕行山匪路线',
         '染坊晾晒靛青布匹并解决污水排渠纠纷',
         '炭行囤积过冬银霜炭并平抑坊间炭价',
-        '观星台校准浑天仪并记录冬至星象异动'
+        '观星台校准浑天仪并记录冬至星象异动',
+        '城南瓷窑烧制青花瓷瓶并检视釉面成色',
+        '西市香料铺盘点西域沉香并核对海关路引',
+        '府衙鼓楼检修更鼓木架并安排值夜轮班',
+        '城东水车坊疏通渠口淤泥并测量灌溉水位',
+        '北郊猎场校准牛角长弓并统计秋狝箭靶'
     ];
     const chronicles = scenes.map((desc, idx) => makeChronicle(idx + 1, {
         overview: desc.slice(0, 14),
@@ -867,16 +882,17 @@ test('selectFloorChroniclesForRecall: zero-spoiler side-channel check & maxCount
     assert.ok(insiderRes.expandedFloors.has(5));
     assert.ok(insiderRes.selected.find(s => s.floor === 5).text.includes('赤鸦'));
 
-    // Clamp maxCount to [1, 20] across 25 distinct eligible floors scored via factScoreByFloor
+    // Clamp maxCount to [1, 30] across 35 distinct eligible floors scored via factScoreByFloor
     const allScores = new Map();
-    for (let fl = 1; fl <= 25; fl++) allScores.set(fl, 0.75);
+    for (let fl = 1; fl <= 35; fl++) allScores.set(fl, 0.75);
     const clampedHigh = selectFloorChroniclesForRecall(graph, {
         queryText: '回顾全案线索',
         factScoreByFloor: allScores,
         maxCount: 99,
         maxChars: 100000
     });
-    assert.equal(clampedHigh.selected.length, 20);
+    assert.equal(clampedHigh.belowThreshold, false);
+    assert.equal(clampedHigh.selected.length, 30);
     const clampedLow = selectFloorChroniclesForRecall(graph, {
         queryText: '回顾全案线索',
         factScoreByFloor: allScores,
