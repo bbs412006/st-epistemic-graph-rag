@@ -13,7 +13,7 @@ let chartId = 0;
 const SVG = 'http://www.w3.org/2000/svg';
 const MIN_ZOOM = 0.55;
 const MAX_ZOOM = 2.8;
-const PAN_DRAG_PX = 4;
+const PAN_DRAG_PX = 3;
 const ISLAND_INITIAL_LIMIT = 24;
 const WHEEL_COMMIT_MS = 140;
 
@@ -250,19 +250,17 @@ function arc(gradId, a, b, coords, mark, label, polarity = 'neutral', inlineText
     </g>`;
 }
 
-// Animate a subtle aurora light pulse along focused straight edges only.
-function highlight(el, coords, outgoing) {
-    const { d } = coords;
-    const layers = [[4.5, .105, .16], [2.4, .068, .52], [1.5, .026, .95]];
-    const light = el.ownerDocument.createElementNS(SVG, 'g');
-    light.setAttribute('class', 'egm-rc-highlight');
-    light.style.setProperty('--egm-start-time', outgoing ? '-.58s' : '-1.9s');
-    light.innerHTML = layers.map(([w, l, o], i) =>
-        `<path class="egm-rc-glide" d="${d}" pathLength="1" stroke-width="${w}" stroke="${i === 2 ? 'var(--rc-gleam)' : 'currentColor'}" opacity="${o}" stroke-dasharray="${l} 1.2"/>`
-    ).join('');
-    const tag = el.querySelector('.egm-rc-tag');
-    if (tag) el.insertBefore(light, tag);
-    else el.append(light);
+// Render a 100% GPU-composited straight-line light pulse in the HTML overlay layer
+// (avoids per-frame CPU SVG stroke-dashoffset repaints and layout invalidation).
+function beamHtml(coords, pol, outgoing, vbY, vbH) {
+    const { start, end, angle } = coords;
+    const len = Math.hypot(end[0] - start[0], end[1] - start[1]);
+    if (len < 12) return '';
+    const leftPct = (start[0] / CHART_VIEWBOX.width) * 100;
+    const topPct = ((start[1] - vbY) / vbH) * 100;
+    const widthPct = (len / CHART_VIEWBOX.width) * 100;
+    const delay = outgoing ? '-.58s' : '-1.9s';
+    return `<span class="egm-rc-beam" data-polarity="${esc(pol)}" style="left:${leftPct.toFixed(3)}%;top:${topPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%;transform:translate3d(0,-50%,0) rotate(${angle}deg)"><i class="egm-rc-glide" style="--egm-start-time:${delay}"></i></span>`;
 }
 
 function record(m, a, b, editable, mark) {
@@ -410,6 +408,13 @@ const shell = uid => `
                             <g class="egm-rc-nodes"></g>
                         </g>
                     </svg>
+                    <div class="egm-rc-fx" aria-hidden="true">
+                        <div class="egm-rc-fx-viewport">
+                            <span class="egm-rc-aura-fx"></span>
+                            <span class="egm-rc-drift"><i class="egm-rc-drift-dot"></i></span>
+                            <div class="egm-rc-beams"></div>
+                        </div>
+                    </div>
                 </div>
             </div>
             <div class="egm-rc-canvas-bar">
@@ -465,6 +470,7 @@ class Chart {
         this.lastCenterId=null;
         this.pairCache=null;
         this.lastIslandSelectionKey='';
+        this.lastBeamsKey='';
         this.el.innerHTML=shell(this.uid);
         root.replaceChildren(this.el);
         const plot = this.q('plot');
@@ -474,6 +480,8 @@ class Chart {
             stage: this.q('stage'),
             svg: plot.querySelector('svg'),
             viewport: this.q('viewport'),
+            fxViewport: this.q('fx-viewport'),
+            beams: this.q('beams'),
             wires: this.q('wires'),
             nodes: this.q('nodes'),
             count: this.q('count'),
@@ -623,9 +631,17 @@ class Chart {
         const isDefault = this.syncZoomControls();
         if (isDefault) {
             this.viewport.removeAttribute('transform');
+            if (this.els.fxViewport) this.els.fxViewport.style.transform = '';
             this.committedZoom = { x: 0, y: 0, k: 1 };
         } else {
             this.viewport.setAttribute('transform', `translate(${x.toFixed(2)},${y.toFixed(2)}) scale(${k.toFixed(4)})`);
+            if (this.els.fxViewport) {
+                const vbY = this.solo ? 120 : 0;
+                const vbH = this.solo ? 180 : 420;
+                const txPct = (x / CHART_VIEWBOX.width) * 100;
+                const tyPct = ((y + (k - 1) * vbY) / vbH) * 100;
+                this.els.fxViewport.style.transform = `translate3d(${txPct.toFixed(4)}%,${tyPct.toFixed(4)}%,0) scale(${k.toFixed(5)})`;
+            }
             this.committedZoom = { x, y, k };
         }
         if (this.previewActive || this.stage.style.transform) {
@@ -656,6 +672,7 @@ class Chart {
     }
     bindViewportInteractions() {
         const win = this.doc.defaultView;
+        const plot = this.els.plot;
         const pointers = new Map();
         let panOrigin = null;
         let pinchState = null;
@@ -720,7 +737,7 @@ class Chart {
                 panOrigin = null;
                 dragged = true;
                 for (const pid of pointers.keys()) {
-                    try { this.svg.setPointerCapture?.(pid); } catch {}
+                    try { plot.setPointerCapture?.(pid); } catch {}
                 }
                 const pts = [...pointers.values()];
                 const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
@@ -737,7 +754,18 @@ class Chart {
                     const movePx = Math.hypot(e.clientX - panOrigin.clientX, e.clientY - panOrigin.clientY);
                     if (movePx <= PAN_DRAG_PX) return;
                     dragged = true;
-                    try { this.svg.setPointerCapture?.(e.pointerId); } catch {}
+                    if (movePx < 16) {
+                        const anchor = this.clientToSvg(e.clientX, e.clientY, this.gestureMetrics);
+                        panOrigin = {
+                            clientX: e.clientX,
+                            clientY: e.clientY,
+                            svgX: anchor.x,
+                            svgY: anchor.y,
+                            vx: this.zoom.x,
+                            vy: this.zoom.y
+                        };
+                    }
+                    try { plot.setPointerCapture?.(e.pointerId); } catch {}
                 }
                 const pt = this.clientToSvg(e.clientX, e.clientY, this.gestureMetrics);
                 this.zoom.x = panOrigin.vx + (pt.x - panOrigin.svgX);
@@ -759,7 +787,7 @@ class Chart {
             if (!pointers.has(e.pointerId)) return;
             pointers.delete(e.pointerId);
             try {
-                if (this.svg.hasPointerCapture?.(e.pointerId)) this.svg.releasePointerCapture(e.pointerId);
+                if (plot.hasPointerCapture?.(e.pointerId)) plot.releasePointerCapture(e.pointerId);
             } catch {}
             if (pointers.size < 2) {
                 const wasPinching = Boolean(pinchState);
@@ -797,9 +825,9 @@ class Chart {
             this.resetZoom();
         };
 
-        this.svg.addEventListener('wheel', this.onWheel, { passive: false });
-        this.svg.addEventListener('pointerdown', this.onPointerDown);
-        this.svg.addEventListener('dblclick', this.onDblClick);
+        plot.addEventListener('wheel', this.onWheel, { passive: false });
+        plot.addEventListener('pointerdown', this.onPointerDown);
+        plot.addEventListener('dblclick', this.onDblClick);
     }
     destroy() {
         if (this.panRaf) {
@@ -810,9 +838,9 @@ class Chart {
             clearTimeout(this.wheelCommitTimer);
             this.wheelCommitTimer = 0;
         }
-        this.svg?.removeEventListener('wheel', this.onWheel);
-        this.svg?.removeEventListener('pointerdown', this.onPointerDown);
-        this.svg?.removeEventListener('dblclick', this.onDblClick);
+        this.els.plot?.removeEventListener('wheel', this.onWheel);
+        this.els.plot?.removeEventListener('pointerdown', this.onPointerDown);
+        this.els.plot?.removeEventListener('dblclick', this.onDblClick);
         this.detachDragListeners?.();
         this.observer?.disconnect();
         this.doc.removeEventListener('visibilitychange',this.visibility);
@@ -834,33 +862,39 @@ class Chart {
         }
     }
     updateLegendUI() {
-        const panel = this.els.legendPanel;
-        const toggle = this.els.legendToggle;
-        const activeWrap = this.els.activePol;
-        const clearBtn = this.els.polarityClear;
-        if (panel) panel.hidden = !this.legendOpen;
-        if (toggle) toggle.setAttribute('aria-expanded', String(this.legendOpen));
-        for (const chip of this.els.polarityChips) {
-            const active = this.polarityFilter === chip.dataset.polarity;
-            chip.setAttribute('aria-pressed', String(active));
-        }
-        if (clearBtn) clearBtn.hidden = !this.polarityFilter;
-        if (activeWrap) {
-            if (this.polarityFilter) {
-                const label = relationPolarityLabel(this.polarityFilter, { short: true });
-                activeWrap.hidden = false;
-                activeWrap.dataset.polarity = this.polarityFilter;
-                activeWrap.innerHTML = `<span class="egm-rc-pol-dot" aria-hidden="true"></span><span>${esc(label)}</span>${button('polarity-clear', '×', '清除关系色彩筛选', 'class="egm-rc-active-clear"')}`;
-            } else {
-                activeWrap.hidden = true;
-                activeWrap.removeAttribute('data-polarity');
-                activeWrap.innerHTML = '';
+        const key = `${this.legendOpen ? 1 : 0}|${this.polarityFilter || ''}`;
+        if (this.lastLegendUiKey !== key) {
+            this.lastLegendUiKey = key;
+            const panel = this.els.legendPanel;
+            const toggle = this.els.legendToggle;
+            const activeWrap = this.els.activePol;
+            const clearBtn = this.els.polarityClear;
+            if (panel) panel.hidden = !this.legendOpen;
+            if (toggle) toggle.setAttribute('aria-expanded', String(this.legendOpen));
+            for (const chip of this.els.polarityChips) {
+                const active = this.polarityFilter === chip.dataset.polarity;
+                chip.setAttribute('aria-pressed', String(active));
+            }
+            if (clearBtn) clearBtn.hidden = !this.polarityFilter;
+            if (activeWrap) {
+                if (this.polarityFilter) {
+                    const label = relationPolarityLabel(this.polarityFilter, { short: true });
+                    activeWrap.hidden = false;
+                    activeWrap.dataset.polarity = this.polarityFilter;
+                    activeWrap.innerHTML = `<span class="egm-rc-pol-dot" aria-hidden="true"></span><span>${esc(label)}</span>${button('polarity-clear', '×', '清除关系色彩筛选', 'class="egm-rc-active-clear"')}`;
+                } else {
+                    activeWrap.hidden = true;
+                    activeWrap.removeAttribute('data-polarity');
+                    if (activeWrap.innerHTML) activeWrap.innerHTML = '';
+                }
             }
         }
         this.applyPolarityFilter();
     }
     applyPolarityFilter() {
         const pol = this.polarityFilter;
+        if (!pol && !this.hadPolFilter) return;
+        this.hadPolFilter = Boolean(pol);
         this.els.plot.classList.toggle('has-pol-filter', Boolean(pol));
         const activeNodes = new Set();
         for (const edge of this.edges.values()) {
@@ -874,6 +908,11 @@ class Chart {
         }
         for (const [id, nodeEl] of this.nodes) {
             nodeEl.classList.toggle('is-pol-dim', Boolean(pol) && !activeNodes.has(id));
+        }
+        if (this.els.beams) {
+            for (const beam of this.els.beams.children) {
+                beam.classList.toggle('is-pol-dim', Boolean(pol) && beam.dataset.polarity !== pol);
+            }
         }
     }
     update(data, actions) {
@@ -1284,7 +1323,9 @@ class Chart {
         const plot=this.els.plot, solo=positions.size===1;
         if (solo!==this.solo) {
             this.svg.setAttribute('viewBox', solo ? SOLO_VIEWBOX : FULL_VIEWBOX);
+            plot.classList.toggle('is-solo', solo);
             this.solo=solo;
+            this.lastBeamsKey='';
             this.resetZoom();
         }
         plot.classList.toggle('is-muted',!this.selection.every(id=>m.linked.has(id)));
@@ -1298,11 +1339,10 @@ class Chart {
     renderMap(positions, visible) {
         const m=this.m, selected=this.selection;
         const nodes=this.els.nodes, wires=this.els.wires;
-        const newNodes=new Map(), newEdges=new Map(), foreground=[];
+        const newNodes=new Map(), newEdges=new Map(), foreground=[], litBeams=[];
         const fragment=this.doc.createElementNS(SVG,'g');
 
         const pendingNodes=[];
-        let nodeIdx=0;
         for (const [id,point] of positions) {
             const active=selected.includes(id) || (!selected.length && id===m.center);
             const indirect=id!==m.center && !m.adjacent.get(m.center).has(id);
@@ -1314,15 +1354,12 @@ class Chart {
                 el.classList.contains('is-indirect')!==indirect || el.classList.contains('is-center')!==(id===m.center)) {
                 el?.remove();
                 pendingNodes.push({
-                    id, point, nameStr, captionStr, staggerIdx: nodeIdx,
+                    id, point, nameStr, captionStr,
                     html: node(this.uid,m,id,point,this.marks.get(id),active,indirect)
                 });
                 newNodes.set(id, null);
             } else {
                 if (active!==el.classList.contains('is-lit')) {
-                    if (active) this.animate(el.querySelector('.egm-rc-plate'),[
-                        {transform:'scale(.94)'},{transform:'scale(1.07)',offset:.56},{transform:'scale(1)'}
-                    ],320);
                     el.classList.toggle('is-lit',active);
                     el.setAttribute('aria-pressed',String(active));
                 }
@@ -1334,13 +1371,11 @@ class Chart {
                 }
                 newNodes.set(id, el);
             }
-            nodeIdx++;
         }
         if (pendingNodes.length) {
             fragment.innerHTML = pendingNodes.map(item => item.html).join('');
             const nodeBatch = this.doc.createDocumentFragment();
             const parsed = [...fragment.children];
-            const toAnimate = [];
             for (let i = 0; i < pendingNodes.length; i++) {
                 const item = pendingNodes[i];
                 const el = parsed[i];
@@ -1350,14 +1385,8 @@ class Chart {
                 el.setAttribute('transform', `translate(${item.point.join(' ')})`);
                 nodeBatch.append(el);
                 newNodes.set(item.id, el);
-                toAnimate.push([el, item.staggerIdx]);
             }
             nodes.append(nodeBatch);
-            for (const [el, staggerIdx] of toAnimate) {
-                this.animate(el.querySelector('.egm-rc-plate'),[
-                    {opacity:.45,transform:'scale(.88)'},{opacity:1,transform:'scale(1)'}
-                ],220,staggerIdx*16);
-            }
         }
         for (const [id,el] of this.nodes) if (!newNodes.has(id)) el.remove();
         this.nodes=newNodes;
@@ -1380,6 +1409,7 @@ class Chart {
             const desc=[addrPart, edgeObj.kind, edgeObj.stance].filter((v,i,arr)=>v && arr.indexOf(v)===i).join(' · ');
             const label=m.name(a)+' 对 '+m.name(b)+(desc?' · '+desc:'');
             const el=previous?.el;
+            if (lit) litBeams.push({ coords, pol, outgoing: selected[0] === a });
             if (!previous || previous.coords!==coords || previous.label!==label || previous.pol!==pol || previous.inlineText!==inlineText) {
                 el?.remove();
                 const gradId = `${this.uid}-eg-${++this.edgeSeq}`;
@@ -1390,11 +1420,7 @@ class Chart {
                 newEdges.set(key, null);
             } else {
                 const wasLit=el.classList.contains('is-lit');
-                if (lit!==wasLit || (lit && !el.querySelector('.egm-rc-highlight'))) {
-                    el.classList.toggle('is-lit',lit);
-                    el.querySelector('.egm-rc-highlight')?.remove();
-                    if (lit) highlight(el,coords,selected[0]===a);
-                }
+                if (lit!==wasLit) el.classList.toggle('is-lit',lit);
                 if (lit) foreground.push(el);
                 newEdges.set(key,{el,coords,both,label,pol,inlineText});
             }
@@ -1409,7 +1435,6 @@ class Chart {
                 if (!el) continue;
                 if (item.lit) {
                     el.classList.add('is-lit');
-                    highlight(el, item.coords, selected[0] === item.a);
                     foreground.push(el);
                 }
                 edgeBatch.append(el);
@@ -1430,6 +1455,15 @@ class Chart {
             else if (this.doc.activeElement!==el) wires.append(el);
         }
         this.edges=newEdges;
+        if (this.els.beams) {
+            const vbY = this.solo ? 120 : 0;
+            const vbH = this.solo ? 180 : 420;
+            const beamsKey = `${vbY}|${vbH}|` + litBeams.map(b => `${b.coords.d}:${b.pol}:${b.outgoing ? 1 : 0}`).join(';');
+            if (beamsKey !== this.lastBeamsKey) {
+                this.lastBeamsKey = beamsKey;
+                this.els.beams.innerHTML = litBeams.map(b => beamHtml(b.coords, b.pol, b.outgoing, vbY, vbH)).join('');
+            }
+        }
     }
 }
 

@@ -82,9 +82,6 @@ function buildCompass() {
           <ellipse cx="300" cy="210" rx="222" ry="152" stroke-width="1" opacity=".24"/>
           <ellipse cx="300" cy="210" rx="230" ry="160" stroke-width=".75" stroke-dasharray="2.5 7.5" opacity=".2"/>
           <path d="${ticks.join('')}" stroke-width=".8" opacity=".26"/>
-          <g class="egm-rc-drift" transform-origin="300 210">
-            <circle cx="300" cy="168" r="2.1" fill="currentColor" stroke="none" opacity=".62"/>
-          </g>
         </g>
       </g>`;
 }

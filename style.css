@@ -219,6 +219,8 @@
     border-radius: 14px !important;
     overflow: hidden !important;
     background-clip: padding-box;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     text-align: left;
 }
 
@@ -1532,21 +1534,15 @@
 .eg-haro-fab[data-ears="open"] .eg-haro-open,
 .eg-memory-panel .egm-head-haro .eg-haro-open {
     opacity: 1;
-    transform: scale(1);
-    animation: eg-haro-pop 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) forwards, eg-haro-float 2.4s ease-in-out infinite alternate 0.4s;
-}
-
-@keyframes eg-haro-pop {
-    0% { transform: scale(0.85) translateY(4px) rotate(0deg); }
-    40% { transform: scale(1.15) translateY(-5px) rotate(-4deg); }
-    70% { transform: scale(0.95) translateY(1px) rotate(3deg); }
-    100% { transform: scale(1) translateY(0) rotate(0deg); }
+    transform: translate3d(0, 0, 0);
+    will-change: transform;
+    animation: eg-haro-float 2.6s ease-in-out infinite alternate;
 }
 
 @keyframes eg-haro-float {
-    0% { transform: translateY(0) rotate(0deg); }
-    50% { transform: translateY(-3px) rotate(1.5deg); }
-    100% { transform: translateY(2px) rotate(-1.5deg); }
+    0% { transform: translate3d(0, 0, 0) rotate(0deg); }
+    50% { transform: translate3d(0, -3px, 0) rotate(1.5deg); }
+    100% { transform: translate3d(0, 2px, 0) rotate(-1.5deg); }
 }
 
 @keyframes eg-haro-pulse {
@@ -1962,9 +1958,18 @@
     font-size: 12.5px;
 }
 
-/* 悬浮球 TRANS-AM 红色呼吸光 + 待办数字角标 */
+/* 悬浮球 TRANS-AM 红色呼吸光 + 待办数字角标（纯 GPU 合成，避免每帧重算 drop-shadow 模糊） */
 .eg-haro-fab[data-transam="on"] {
-    filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.5)) drop-shadow(0 0 14px rgba(224, 124, 156, 0.75));
+    filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.5)) drop-shadow(0 0 12px rgba(224, 124, 156, 0.65));
+}
+.eg-haro-fab[data-transam="on"]::before {
+    content: "";
+    position: absolute;
+    inset: -6px;
+    border-radius: 50%;
+    pointer-events: none;
+    background: radial-gradient(circle, rgba(224, 124, 156, 0.45) 0%, rgba(224, 124, 156, 0) 70%);
+    will-change: transform, opacity;
     animation: eg-haro-transam-glow 2.8s ease-in-out infinite;
 }
 
@@ -1987,8 +1992,8 @@
 }
 
 @keyframes eg-haro-transam-glow {
-    0%, 100% { filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.5)) drop-shadow(0 0 10px rgba(224, 124, 156, 0.55)); }
-    50% { filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.5)) drop-shadow(0 0 18px rgba(224, 124, 156, 0.95)); }
+    0%, 100% { transform: scale(0.92); opacity: 0.45; }
+    50% { transform: scale(1.16); opacity: 0.95; }
 }
 
 /* 聊天楼层内联小徽标（纯界面展示，不写存档） */
@@ -5266,18 +5271,19 @@
     height: 6px;
     border-radius: 50%;
     background: var(--egm-accent);
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--egm-accent) 60%, transparent);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--egm-accent) 55%, transparent);
+    will-change: transform, opacity;
     animation: egm-live-pulse 1.6s ease-in-out infinite;
     flex: 0 0 auto;
 }
 @keyframes egm-live-pulse {
     0%, 100% {
         opacity: 1;
-        box-shadow: 0 0 0 0 color-mix(in srgb, var(--egm-accent) 55%, transparent);
+        transform: scale(1);
     }
     50% {
-        opacity: 0.55;
-        box-shadow: 0 0 0 4px color-mix(in srgb, var(--egm-accent) 0%, transparent);
+        opacity: 0.45;
+        transform: scale(1.38);
     }
 }
 #eg-memory-panel .egm-live-bar-viewport {

@@ -51,6 +51,28 @@ async function verify(browser, width) {
         const graphBox = root.locator('[data-state="relationGraph"]');
         await root.locator('[data-action="showRelations"]').click();
         await graphBox.locator('.egm-rc-node[data-id="萧既白"]').waitFor({ state: 'visible' });
+        await page.waitForTimeout(350);
+
+        // 0. Verify all continuous chart & header animations run 100% on GPU compositor
+        //    (zero LayoutCount & zero RecalcStyleCount over 400ms while animations run).
+        const runningChartAnims = await graphBox.evaluate(box =>
+            box.getAnimations({ subtree: true })
+                .filter(a => a.playState === 'running' && a.effect?.getTiming().iterations === Infinity)
+                .map(a => a.animationName)
+        );
+        assert.ok(runningChartAnims.includes('egm-rc-breathe'), `${width}px: center breathing GPU anim running`);
+        assert.ok(runningChartAnims.includes('egm-rc-orbit'), `${width}px: compass orbit GPU anim running`);
+        assert.ok(runningChartAnims.includes('egm-rc-travel'), `${width}px: aurora beam GPU anim running`);
+
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('Performance.enable');
+        const perfBefore = Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
+        await page.waitForTimeout(400);
+        const perfAfter = Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
+        const idleLayouts = perfAfter.LayoutCount - perfBefore.LayoutCount;
+        const idleRecalcs = perfAfter.RecalcStyleCount - perfBefore.RecalcStyleCount;
+        assert.equal(idleLayouts, 0, `${width}px idle GPU anims: 0 Layouts over 400ms (got ${idleLayouts})`);
+        assert.equal(idleRecalcs, 0, `${width}px idle GPU anims: 0 RecalcStyles over 400ms (got ${idleRecalcs})`);
 
         // Helper: run an instrumented drag inside the browser and measure reflows,
         // SVG attribute writes, panning state, and exact preview -> commit pixel jump.
