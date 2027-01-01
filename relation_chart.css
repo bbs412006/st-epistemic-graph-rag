@@ -153,6 +153,7 @@
     position:relative;
     min-width:0;
     overflow:hidden;
+    contain:layout style;
     border-radius:13px;
     border:1px solid color-mix(in srgb,var(--egm-accent) 22%,var(--egm-panel-bg));
     box-shadow:0 3px 14px #04081312;
@@ -160,6 +161,7 @@
 }
 .egm-rc-plot {
     isolation:isolate;
+    contain:layout paint style;
     position:relative;
     overflow:hidden;
     background:
@@ -167,18 +169,33 @@
         radial-gradient(ellipse 72% 46% at 8% 2%,color-mix(in srgb,var(--egm-finish) 11%,transparent),transparent 78%),
         linear-gradient(160deg,color-mix(in srgb,var(--egm-layer) 36%,#0c1322),color-mix(in srgb,#070d19 72%,var(--egm-panel-bg)));
 }
-.egm-rc-plot>svg {
+.egm-rc-stage {
+    width:100%;
+    transform-origin:0 0;
+    backface-visibility:hidden;
+}
+.egm-rc-stage>svg {
     display:block;
     width:100%;
     max-height:440px;
     height:auto;
+    overflow:visible;
     touch-action:none;
     cursor:grab;
     user-select:none;
     -webkit-user-select:none;
     -webkit-tap-highlight-color:transparent;
 }
-.egm-rc-plot>svg.is-panning {cursor:grabbing}
+.egm-rc-plot.is-panning .egm-rc-stage {
+    will-change:transform;
+}
+.egm-rc-plot.is-panning .egm-rc-stage>svg,
+.egm-rc-stage>svg.is-panning {cursor:grabbing}
+.egm-rc-plot.is-panning svg * {
+    pointer-events:none!important;
+    animation-play-state:paused!important;
+    transition:none!important;
+}
 .egm-rc-plot [data-rc] {cursor:pointer;outline:none}
 .egm-rc-plot text {text-anchor:middle;pointer-events:none}
 
@@ -187,8 +204,20 @@
 .egm-rc-plot radialGradient:not([data-star]),
 .egm-rc-stars {color:var(--rc-gold)}
 
-.egm-rc-rim,.egm-rc-seal-outer,.egm-rc-seal-inner,.egm-rc-name,.egm-rc-arc,.egm-rc-wire,.egm-rc-aura,.egm-rc-tag-bg,.egm-rc-node {
-    transition:color .18s,opacity .18s,stroke-opacity .18s,stroke-width .18s,fill .18s,stroke .18s;
+.egm-rc-node,.egm-rc-arc,.egm-rc-seal-outer,.egm-rc-aura {
+    transition:opacity .18s;
+}
+.egm-rc-rim,.egm-rc-wire {
+    transition:opacity .18s,stroke-opacity .18s,stroke-width .18s;
+}
+.egm-rc-seal-inner {
+    transition:fill-opacity .18s,stroke-opacity .18s;
+}
+.egm-rc-tag-bg {
+    transition:stroke .18s,stroke-opacity .18s;
+}
+.egm-rc-name {
+    transition:fill .18s;
 }
 
 /* Straight Aurora Polarity Lines */
@@ -697,6 +726,22 @@
 .egm-rc-glide {animation:egm-rc-travel 3.75s cubic-bezier(.41,.07,.37,.97) var(--egm-start-time) infinite}
 .egm-rc:is(.egm-rc-still,.is-away,.is-background) *,[hidden] .egm-rc * {animation-play-state:paused!important;transition:none!important}
 .egm-rc-still .egm-rc-glide {display:none}
+#eg-memory-panel .egm-rc .egm-rc-islands-more {
+    min-height:26px;
+    padding:2px 8px;
+    font-size:11.5px;
+    border-radius:999px;
+    color:var(--egm-accent);
+    border:1px dashed color-mix(in srgb,var(--egm-accent) 40%,var(--egm-line));
+    background:color-mix(in srgb,var(--egm-accent) 8%,transparent);
+}
+@supports (content-visibility:auto) {
+    .egm-rc-results,.egm-rc-people,.egm-rc-pending {contain:layout style}
+    .egm-rc-record:nth-child(n+4) {
+        content-visibility:auto;
+        contain-intrinsic-size:auto 72px;
+    }
+}
 @media(prefers-reduced-motion:reduce) {
     .egm-rc * {transition:none!important}
 }

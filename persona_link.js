@@ -19,10 +19,20 @@ export function currentRelations(graph,id) {
         });
 }
 
+const relationViewCache = new WeakMap();
+
 // Connectivity is derived on demand. Never manufacture a reciprocal record or register an NPC
 // merely because somebody typed a free-form target name into the profile editor.
 export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
     const floor = asOf == null || asOf === '' ? null : Math.min(maxFloor,Math.max(0,Math.floor(Number(asOf)||0)));
+    const cacheKey = `${graph?.graphVersion || 0}|${graph?.npcs?.size || 0}|${graph?.excludedNpcs?.size || 0}|${graph?.archivedNpcs?.size || 0}|${graph?.activePersonaId || ''}|${chatId || ''}|${maxFloor}|${floor ?? 'live'}|${stamp || ''}`;
+    let bucket = relationViewCache.get(graph);
+    if (bucket?.has(cacheKey)) {
+        const hit = bucket.get(cacheKey);
+        bucket.delete(cacheKey);
+        bucket.set(cacheKey, hit);
+        return hit;
+    }
     const centerId = floor == null ? graph.activePersonaId : graph.personaIdAtFloor(floor);
     const centerNpc = centerId ? graph.npcs.get(centerId) : null;
     const center = centerNpc ? centerNpc.id : '玩家';
@@ -85,7 +95,16 @@ export function relationView(graph, {chatId, maxFloor, asOf, stamp}) {
             });
         }
     }
-    return {chatId,centerId:center,people:[...people.values()],relations,maxFloor,asOf:floor,stamp};
+    const view = {chatId,centerId:center,people:[...people.values()],relations,maxFloor,asOf:floor,stamp};
+    if (graph && typeof graph === 'object') {
+        if (!bucket) {
+            bucket = new Map();
+            relationViewCache.set(graph, bucket);
+        }
+        if (bucket.size >= 4) bucket.delete(bucket.keys().next().value);
+        bucket.set(cacheKey, view);
+    }
+    return view;
 }
 
 /**
@@ -261,35 +280,56 @@ export function inspectRelationPair(graph, idA, idB, asOf = null) {
     }
     keyFacts.sort((x, y) => (y.floor - x.floor) || String(y.factId).localeCompare(String(x.factId)));
 
-    const sharedAll = [];
-    const aOnlyAll = [];
-    const bOnlyAll = [];
+    let sharedTotal = 0;
+    let aOnlyCount = 0;
+    let aOnlySecretCount = 0;
+    let bOnlyCount = 0;
+    let bOnlySecretCount = 0;
+    const sharedTop = [];
+    const aOnlyTop = [];
+    const bOnlyTop = [];
     const mentionsEither = f => {
         const c = String(f?.content || '');
         return c.includes(nameA) || c.includes(nameB) || c.includes(idA) || c.includes(idB);
     };
+    const better = (x, y) => (x.rel !== y.rel ? x.rel > y.rel
+        : x.isSecret !== y.isSecret ? x.isSecret > y.isSecret
+        : x.floor > y.floor);
+    const insertTopK = (list, cand, maxLen) => {
+        if (list.length === maxLen && !better(cand, list[maxLen - 1])) return;
+        let idx = list.length;
+        while (idx > 0 && better(cand, list[idx - 1])) idx--;
+        list.splice(idx, 0, cand);
+        if (list.length > maxLen) list.length = maxLen;
+    };
 
     for (const [fid, eA] of mapA) {
         const eB = mapB.get(fid);
+        const fact = eA.fact;
+        const isSecret = Boolean(fact.isSecret);
+        const floor = fact.messageId;
         if (eB) {
-            sharedAll.push({ row: formatRow(fid, eA.fact, eA, eB), rel: mentionsEither(eA.fact) || boundIds.has(fid) });
+            sharedTotal++;
+            const rel = boundIds.has(fid) || mentionsEither(fact);
+            insertTopK(sharedTop, { fid, fact, eA, eB, rel, isSecret, floor }, 4);
         } else {
-            aOnlyAll.push({ row: formatRow(fid, eA.fact, eA, null), rel: Boolean(eA.fact.isSecret) || mentionsEither(eA.fact) });
+            aOnlyCount++;
+            if (isSecret) aOnlySecretCount++;
+            const rel = isSecret || mentionsEither(fact);
+            insertTopK(aOnlyTop, { fid, fact, eA, eB: null, rel, isSecret, floor }, 2);
         }
     }
     for (const [fid, eB] of mapB) {
         if (!mapA.has(fid)) {
-            bOnlyAll.push({ row: formatRow(fid, eB.fact, null, eB), rel: Boolean(eB.fact.isSecret) || mentionsEither(eB.fact) });
+            const fact = eB.fact;
+            const isSecret = Boolean(fact.isSecret);
+            const floor = fact.messageId;
+            bOnlyCount++;
+            if (isSecret) bOnlySecretCount++;
+            const rel = isSecret || mentionsEither(fact);
+            insertTopK(bOnlyTop, { fid, fact, eA: null, eB, rel, isSecret, floor }, 2);
         }
     }
-
-    const rankRows = arr => arr
-        .sort((x, y) => Number(y.rel) - Number(x.rel) || Number(y.row.isSecret) - Number(x.row.isSecret) || (y.row.floor - x.row.floor))
-        .map(x => x.row);
-
-    const sharedRanked = rankRows(sharedAll);
-    const aOnlyRanked = rankRows(aOnlyAll);
-    const bOnlyRanked = rankRows(bOnlyAll);
 
     return {
         idA,
@@ -298,15 +338,15 @@ export function inspectRelationPair(graph, idA, idB, asOf = null) {
         nameB,
         addressHistory,
         keyFacts: keyFacts.slice(0, 5),
-        sharedTotal: sharedRanked.length,
-        sharedFacts: sharedRanked.slice(0, 4),
+        sharedTotal,
+        sharedFacts: sharedTop.map(x => formatRow(x.fid, x.fact, x.eA, x.eB)),
         infoGap: {
-            aOnlyCount: aOnlyRanked.length,
-            aOnlySecretCount: aOnlyRanked.filter(r => r.isSecret).length,
-            aOnlySamples: aOnlyRanked.slice(0, 2),
-            bOnlyCount: bOnlyRanked.length,
-            bOnlySecretCount: bOnlyRanked.filter(r => r.isSecret).length,
-            bOnlySamples: bOnlyRanked.slice(0, 2)
+            aOnlyCount,
+            aOnlySecretCount,
+            aOnlySamples: aOnlyTop.map(x => formatRow(x.fid, x.fact, x.eA, x.eB)),
+            bOnlyCount,
+            bOnlySecretCount,
+            bOnlySamples: bOnlyTop.map(x => formatRow(x.fid, x.fact, x.eA, x.eB))
         }
     };
 }
