@@ -66,7 +66,7 @@ function summarizeChroniclesInspector(rawChat, settings) {
         privateFloorCount,
         missingCount: missingFloors.length,
         missingFloors,
-        running: Boolean(chronicleState?.running || chronicleState?.backfillJob),
+        running: Boolean(chronicleState?.running || chronicleState?.backfillRunning),
         lastError: String(chronicleState?.lastError || '')
     };
 }

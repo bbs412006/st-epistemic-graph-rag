@@ -20,14 +20,17 @@ import { isOpen as isMemoryCenterOpen, refreshMemoryPanel } from './memory_panel
 function matchesNarrativeRow(ctx, row, text, { allowNormalizedStory = false } = {}) {
     if (typeof text !== 'string') return false;
     const source = row.content.trim();
-    const value = text.trim();
+    let value = text.trim();
     if (source === value) return true;
     // ST can add a name after the interceptor in both solo and group chats.
     // Only the exact live name and entire original body are accepted.
     const name = ctx?.chat?.[row.floor]?.name?.trim();
     if (name && value.startsWith(name)) {
         const rest = value.slice(name.length);
-        if (/^[：:]/.test(rest) && rest.slice(1).trim() === source) return true;
+        if (/^[：:]/.test(rest)) {
+            value = rest.slice(1).trim();
+            if (value === source) return true;
+        }
     }
     if (allowNormalizedStory && row.role === 'assistant') {
         const normSource = normalizeTransAmStoryMarkup(source).trim();
@@ -63,7 +66,7 @@ function stampRecentNarrativeFloors(messages, rows, ctx) {
                 }
                 continue;
             }
-            const candidates = [m.content, m.__taRawContentBeforeTransform];
+            const candidates = [outgoingText(m), m.__taRawContentBeforeTransform];
             if (candidates.some(s => matchesNarrativeRow(ctx, row, s, { allowNormalizedStory: true }))) {
                 found = j;
                 break;
@@ -91,7 +94,7 @@ function arrangeNarrative(data, chatId) {
     const rows = recentNarrativeRows(chatId);
     const player = rows.at(-1);
     const ctx = getContext();
-    const matchesCopy = (row, text) => matchesNarrativeRow(ctx, row, text);
+    const matchesCopy = (row, text) => matchesNarrativeRow(ctx, row, text, { allowNormalizedStory: true });
     // Migrated presets may put a standalone gate after the player's floor.
     // Never treat that instruction as player text, or move a real chat floor.
     const tail = messages.at(-1);
@@ -100,12 +103,12 @@ function arrangeNarrative(data, chatId) {
         /^\s*<ta_rule_epistemic_gate>[^<>]*<\/ta_rule_epistemic_gate>\s*$/.test(tail.content);
     const last = messages.at(trailingGate ? -2 : -1);
     if (player?.role !== 'user' || last?.role !== 'user' || last.__taFloor !== player.floor ||
-        !matchesCopy(player, last.content)) return;
+        !matchesCopy(player, outgoingText(last))) return;
     const copies = new Map(rows.map(row => [row.floor, row]));
     const aligned = messages.filter(m => {
         const row = copies.get(m.__taFloor);
         return row && m !== last && m.role === row.role && !m.__taHistoryCompacted && !m.__taHistoryBackfilled &&
-            [m.content, m.__taRawContentBeforeTransform].some(s => matchesCopy(row, s));
+            [outgoingText(m), m.__taRawContentBeforeTransform].some(s => matchesCopy(row, s));
     });
     if (!aligned.some(m => m.role === 'assistant')) return;
     // The recent window can begin with a player action. Keep it next to the
@@ -261,7 +264,7 @@ export async function filterOutgoingArchive(data) {
         const snap = promptState.lastInterceptorSnapshot?.chatId === chatId ? promptState.lastInterceptorSnapshot : null;
         const snapWindowFloors = snap?.windowFloors instanceof Set ? snap.windowFloors : null;
         const writerStart = snap?.recentNarrativeFloors?.size && snap.epoch === startEpoch
-            ? recentNarrativeStart(detectTransAmPresence(liveCtx, globalThis), rawChat, snap.historyType, liveSettings)
+            ? recentNarrativeStart(detectTransAmPresence(liveCtx, globalThis), rawChat, snap.historyType, liveSettings, graph)
             : null;
         if (writerStart !== null && !data.dryRun) {
             stampRecentNarrativeFloors(data.messages, recentNarrativeRows(chatId), liveCtx);

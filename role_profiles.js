@@ -14,6 +14,7 @@ import {
 } from './address_usage.js';
 import { sheetEvidence, injuryPart, effectiveProfileProjection } from './character_sheet.js';
 import { repairStateLinks, uncertainRoleEvidence, sheetSlot } from './role_engine.js';
+import { rebaseRelation } from './relation_history.js';
 
 function seedLegacySelfTitleLog(prof) {
     const existing = normalizeUsageLog(prof?.selfTitleLog, sanitizeSelfTitle);
@@ -795,13 +796,13 @@ export function syncNpcLoreStages(graph, npcId, catalog = []) {
 export function retractLoreStagesAbove(graph, npcId, maxOrder = 1) {
     const resolved = graph.npcs.has(npcId) ? npcId : graph.resolveNpcId(npcId);
     const npc = resolved ? graph.npcs.get(resolved) : null;
-    const prof = npc?.profile;
-    if (!prof) return { changed: false, retractedCount: 0 };
+    if (!npc) return { changed: false, retractedCount: 0 };
+    const prof = npc.profile || null;
     const targetOrder = Number.isInteger(maxOrder) && maxOrder >= 1 ? maxOrder : 1;
     let changed = false;
     let retractedCount = 0;
     const stagesToLock = new Set();
-    if (Array.isArray(prof.loreStages) && prof.loreStages.length) {
+    if (prof && Array.isArray(prof.loreStages) && prof.loreStages.length) {
         prof.loreStages = prof.loreStages.map(st => {
             if (st.order > targetOrder) {
                 stagesToLock.add(st.id);
@@ -818,7 +819,7 @@ export function retractLoreStagesAbove(graph, npcId, maxOrder = 1) {
         (Number.isInteger(r.stageOrder) && r.stageOrder > targetOrder) ||
         (r.stageId && stagesToLock.has(r.stageId))
     );
-    if (Array.isArray(prof.revisions) && prof.revisions.some(matchesRev)) {
+    if (prof && Array.isArray(prof.revisions) && prof.revisions.some(matchesRev)) {
         const keep = prof.revisions.filter(r => !matchesRev(r));
         const { values, rebased } = computeProfileStateFromRevisions(prof, keep, { rebase: true });
         Object.assign(prof, values, {
@@ -829,8 +830,24 @@ export function retractLoreStagesAbove(graph, npcId, maxOrder = 1) {
         refreshSkills(npc);
         changed = true;
     }
+    const retractRelMap = (ownerNpc, targetFilter = null) => {
+        if (!ownerNpc?.relations || typeof ownerNpc.relations !== 'object') return;
+        for (const [target, rel] of Object.entries(ownerNpc.relations)) {
+            if (targetFilter && target !== targetFilter) continue;
+            if (!Array.isArray(rel?.revisions) || !rel.revisions.some(matchesRev)) continue;
+            const nextRel = rebaseRelation(rel, r => !matchesRev(r));
+            if (nextRel) ownerNpc.relations[target] = nextRel;
+            else delete ownerNpc.relations[target];
+            changed = true;
+        }
+    };
+    retractRelMap(npc);
+    for (const [otherId, otherNpc] of graph.npcs || []) {
+        if (otherId === resolved) continue;
+        retractRelMap(otherNpc, resolved);
+    }
     if (changed) {
-        recomputeActiveLoreStageId(prof);
+        if (prof) recomputeActiveLoreStageId(prof);
         graph.graphVersion++;
     }
     return { changed, retractedCount };

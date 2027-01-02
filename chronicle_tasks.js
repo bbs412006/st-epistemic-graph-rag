@@ -14,10 +14,11 @@ import { analysisProvider } from './judge_tasks.js';
 import { buildBackfillSystemPrompt, generateSummary, STRUCTURED_EXTRACTION_OPTIONS } from './provider_api.js';
 import { beginLiveOp, traceApiCall, traceFlow } from './diagnostics.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
-import { boundedTurnWait, createLinkedAbort } from './turn_lifecycle.js';
+import { backgroundSuspended, boundedTurnWait, createLinkedAbort, rubyBusy } from './turn_lifecycle.js';
+import { detectTransAmPresence } from './transam_bridge.js';
 import { currentChatId, currentStoryFilter, getSettings, log } from './runtime_config.js';
 import { graph } from './runtime_session.js';
-import { chronicleState, runtimeBus, storeState, syncHooks, uiHooks } from './runtime_state.js';
+import { archiveState, chronicleState, runtimeBus, storeState, syncHooks, uiHooks } from './runtime_state.js';
 
 const CHRONICLE_TASK_TIMEOUT_MS = 120000;
 const CHRONICLE_DEFAULT_DEBOUNCE_MS = 600;
@@ -61,19 +62,13 @@ function chronicleModelLabel(cfg = {}) {
 }
 
 function chronicleBuildSummaryFallbackConfig(settings) {
+    const analysis = settings?.analysisApi;
+    if (!analysis || !analysis.mode || analysis.mode === 'inherit') {
+        return analysisProvider(settings)?.config || null;
+    }
     const summary = settings?.summaryApi;
     if (!summary || typeof summary !== 'object') return null;
-    const cfg = { ...summary };
-    const analysis = settings?.analysisApi;
-    if (analysis && (!analysis.mode || analysis.mode === 'inherit')) {
-        if (analysis.maxOutputTokens !== undefined && cfg.maxOutputTokens === undefined) {
-            cfg.maxOutputTokens = analysis.maxOutputTokens;
-        }
-        if (typeof analysis.customSystemPrefix === 'string' && analysis.customSystemPrefix.trim() && !cfg.customSystemPrefix) {
-            cfg.customSystemPrefix = analysis.customSystemPrefix;
-        }
-    }
-    return cfg;
+    return { ...summary };
 }
 
 export function resolveChronicleProvider(settings = getSettings(), { manual = false } = {}) {
@@ -121,7 +116,7 @@ function chronicleCollectFloorInput(ctx, floor, settings) {
     const filter = currentStoryFilter(settings);
     const evBody = turnEvidence(rawText, floor, filter).prose;
     const fallbackBody = extractQueryFloorText(msg, filter, floor).text;
-    const prose = String(evBody || fallbackBody || rawText).trim();
+    const prose = String(evBody || fallbackBody || '').trim();
     if (!prose) return null;
 
     let userText = '';
@@ -178,6 +173,7 @@ function chronicleCollectFloorInput(ctx, floor, settings) {
             content: fact.content.trim(),
             isSecret: Boolean(fact.isSecret),
             subtle: Boolean(fact.subtle),
+            inferenceTarget: Boolean(fact.inferenceTarget),
             requiresAbilities: Array.isArray(fact.requiresAbilities) ? [...fact.requiresAbilities] : []
         });
     }
@@ -340,9 +336,11 @@ async function chronicleRunSingleFloor(chatId, floor, {
             swipeId: input.swipeId,
             source
         });
-        if (!parsed.chronicle) {
-            const reason = parsed.warning || 'parse_failed';
-            chronicleState.lastError = `第 ${floor} 楼纪要解析失败（${reason}）`;
+        if (!parsed.chronicle || parsed.truncated) {
+            const reason = parsed.truncated ? 'truncated_output' : (parsed.warning || 'parse_failed');
+            chronicleState.lastError = parsed.truncated
+                ? `第 ${floor} 楼纪要输出被截断，已拒绝写入`
+                : `第 ${floor} 楼纪要解析失败（${reason}）`;
             traceFlow('chronicleFailed', floor, {}, true);
             if (!liveOp) {
                 ownLiveOp.finish({
@@ -351,7 +349,7 @@ async function chronicleRunSingleFloor(chatId, floor, {
                     stats: { floor, reason }
                 });
             }
-            return { ok: false, floor, reason, truncated: parsed.truncated, error: chronicleState.lastError };
+            return { ok: false, floor, reason, truncated: Boolean(parsed.truncated), error: chronicleState.lastError };
         }
 
         const writeResult = await enqueueGraphWrite(cid, async () => {
@@ -374,7 +372,18 @@ async function chronicleRunSingleFloor(chatId, floor, {
             return { ok: true, floor, chronicle: stored, truncated: parsed.truncated };
         });
 
-        if (writeResult?.ok && !writeResult.skipped) {
+        if (!writeResult || typeof writeResult !== 'object') {
+            return {
+                ok: false,
+                discarded: true,
+                aborted: true,
+                floor,
+                reason: 'aborted',
+                error: CHRONICLE_SKIP_MESSAGES.aborted
+            };
+        }
+
+        if (writeResult.ok && !writeResult.skipped) {
             chronicleState.lastError = '';
             const failKey = `${cid}\0${floor}\0${input.stamp}`;
             chronicleState.failures?.delete?.(failKey);
@@ -382,7 +391,7 @@ async function chronicleRunSingleFloor(chatId, floor, {
             traceFlow('chronicleSaved', floor, { output: chars });
             try { uiHooks.updateStatus?.(); } catch { /* ignore */ }
             try { syncHooks.syncHaroBridgeState?.(); } catch { /* ignore */ }
-            try { runtimeBus?.emit?.('ui:dirty', { slice: 'data' }); } catch { /* ignore */ }
+            try { runtimeBus?.emit?.('ui:dirty', { slice: 'chronicles' }); } catch { /* ignore */ }
             if (!liveOp) {
                 ownLiveOp.finish({
                     summary: `${source === 'manual_regen' ? '已重新生成' : '已生成'} #${floor} 楼纪要（${chars} 字）`,
@@ -422,6 +431,7 @@ async function chronicleRunSingleFloor(chatId, floor, {
 }
 
 export function abortChronicleJobs() {
+    chronicleState.epoch = (chronicleState.epoch || 0) + 1;
     if (chronicleState.debounceTimer != null && typeof clearTimeout === 'function') {
         clearTimeout(chronicleState.debounceTimer);
     }
@@ -439,10 +449,12 @@ export function abortChronicleJobs() {
 
 function chronicleDrainPendingQueue() {
     if (!chronicleState.pendingFloors?.size) return chronicleState.chain;
+    const myEpoch = chronicleState.epoch || 0;
     const batch = [...chronicleState.pendingFloors.values()].sort((a, b) => a.floor - b.floor);
     chronicleState.pendingFloors.clear();
 
     const run = async () => {
+        if ((chronicleState.epoch || 0) !== myEpoch) return;
         const ctrl = typeof AbortController === 'function' ? new AbortController() : { signal: undefined, abort() {} };
         const prevCtrl = chronicleState.controller;
         if (prevCtrl && !chronicleState.backfillRunning) {
@@ -452,9 +464,15 @@ function chronicleDrainPendingQueue() {
         chronicleState.running = true;
         try {
             for (const item of batch) {
-                if (ctrl.signal?.aborted) break;
+                if (ctrl.signal?.aborted || (chronicleState.epoch || 0) !== myEpoch) break;
                 const liveCtx = getContext();
-                const liveMsg = liveCtx?.chat?.[item.floor];
+                if (!liveCtx || liveCtx.chatId !== item.chatId || currentChatId() !== item.chatId || storeState.activeGraphChatId !== item.chatId) {
+                    continue;
+                }
+                if (backgroundSuspended() || archiveState.backfillJob || rubyBusy(item.chatId) || detectTransAmPresence(liveCtx, globalThis).busy) {
+                    continue;
+                }
+                const liveMsg = liveCtx.chat?.[item.floor];
                 const liveStamp = liveMsg ? floorStamp(liveMsg) : '';
                 const failKey = `${item.chatId}\0${item.floor}\0${liveStamp}`;
                 if (!item.force && (chronicleState.failures?.get?.(failKey) || 0) >= CHRONICLE_MAX_AUTO_FAILURES) {
@@ -475,7 +493,7 @@ function chronicleDrainPendingQueue() {
             if (chronicleState.controller === ctrl) chronicleState.controller = null;
             chronicleState.running = false;
             chronicleState.activeFloor = -1;
-            if (chronicleState.pendingFloors?.size && !ctrl.signal?.aborted) {
+            if (chronicleState.pendingFloors?.size && !ctrl.signal?.aborted && (chronicleState.epoch || 0) === myEpoch) {
                 chronicleDrainPendingQueue();
             }
         }
@@ -558,7 +576,11 @@ export function regenerateFloorChronicle(chatId = currentChatId(), floor, option
     if (!cid || !Number.isInteger(targetFloor) || targetFloor < 0) {
         return Promise.resolve({ ok: false, floor: targetFloor, reason: 'invalid_floor', error: '无效的楼层编号' });
     }
+    const myEpoch = chronicleState.epoch || 0;
     const run = async () => {
+        if ((chronicleState.epoch || 0) !== myEpoch) {
+            return { ok: false, aborted: true, floor: targetFloor, reason: 'aborted', error: CHRONICLE_SKIP_MESSAGES.aborted };
+        }
         const ctrl = typeof AbortController === 'function' ? new AbortController() : { signal: undefined, abort() {} };
         if (chronicleState.controller) {
             try { chronicleState.controller.abort(); } catch { /* ignore */ }
@@ -638,7 +660,25 @@ export function backfillMissingChronicles(chatId = currentChatId(), {
         });
     }
 
+    const myEpoch = chronicleState.epoch || 0;
+    chronicleState.backfillRunning = true;
+
     const run = async () => {
+        if ((chronicleState.epoch || 0) !== myEpoch) {
+            chronicleState.backfillRunning = false;
+            return {
+                ok: false,
+                aborted: true,
+                reason: 'aborted',
+                error: CHRONICLE_SKIP_MESSAGES.aborted,
+                total: 0,
+                processed: 0,
+                skipped: 0,
+                failed: 0,
+                floors: [],
+                errors: []
+            };
+        }
         const liveCtx = getContext();
         const chat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : [];
         const allowedSet = Array.isArray(floors) && floors.length
@@ -662,6 +702,7 @@ export function backfillMissingChronicles(chatId = currentChatId(), {
         }
 
         if (!targets.length) {
+            chronicleState.backfillRunning = false;
             return {
                 ok: true,
                 aborted: false,
@@ -681,7 +722,6 @@ export function backfillMissingChronicles(chatId = currentChatId(), {
         }
         chronicleState.controller = ctrl;
         chronicleState.running = true;
-        chronicleState.backfillRunning = true;
 
         const epoch = storeState.sessionEpoch;
         const liveOp = beginLiveOp(cid, {
@@ -771,7 +811,7 @@ export function backfillMissingChronicles(chatId = currentChatId(), {
             chronicleState.backfillRunning = false;
             if (!liveOp.settled) liveOp.discard();
             try { uiHooks.updateStatus?.(); } catch { /* ignore */ }
-            try { runtimeBus?.emit?.('ui:dirty', { slice: 'data' }); } catch { /* ignore */ }
+            try { runtimeBus?.emit?.('ui:dirty', { slice: 'chronicles' }); } catch { /* ignore */ }
         }
     };
 

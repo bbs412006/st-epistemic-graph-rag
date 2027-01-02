@@ -185,6 +185,7 @@ export function autoHealStaleMemories(graph, targets = [], { flagFloor = 0, logI
             shortId: fact.shortId || fact.id,
             content: String(fact.content || '').slice(0, 140),
             factFloor: Number.isInteger(fact.messageId) ? fact.messageId : 0,
+            targetFloor: Number.isInteger(replacement.messageId) ? replacement.messageId : 0,
             flagFloor: Number.isInteger(flagFloor) ? flagFloor : 0,
             reason: String(item?.reason || '裁判标记过时旧状态').slice(0, 120),
             reviewReason: `已自动关联第${replacement.messageId}楼替代事实 ${replacement.shortId || replacement.id}（${best.sameStateKey ? '同状态槽位更新' : '同主题后续更新'}）`,
@@ -304,6 +305,7 @@ export function autoHealNoiseDuplicates(graph, targets = [], { flagFloor = 0, lo
             shortId: fact.shortId || fact.id,
             content: String(fact.content || '').slice(0, 140),
             factFloor: Number.isInteger(fact.messageId) ? fact.messageId : 0,
+            targetFloor: Number.isInteger(master.messageId) ? master.messageId : 0,
             flagFloor: Number.isInteger(flagFloor) ? flagFloor : 0,
             reason: String(item?.reason || '裁判标记冗余重复记忆').slice(0, 120),
             reviewReason: `检测到与第${master.messageId}楼主记忆 ${master.shortId || master.id} 高度重复，已自动合并退出常规召回`,
@@ -376,7 +378,7 @@ export function diagnoseMissedRecall(graph, entry = {}, replyText = '') {
     }
 
     // Check explicit judge note / missedSummary mentioning unextracted/missing facts when no visible candidate covered it
-    const noteText = [entry.aiEval?.missedSummary, entry.aiEval?.overallNote].filter(Boolean).join(' ').trim();
+    const noteText = [entry.aiEval?.missedSummary, entry.aiEval?.overallNote, entry.aiEval?.diagnosis, entry.aiEval?.suggestion].filter(Boolean).join(' ').trim();
     if (speaker && noteText && /(?:未建图|未录入|缺失|漏记|没记录|未入库|未提取|未授权)/u.test(noteText) && !extractionMisses.length) {
         extractionMisses.push({
             npcId: speaker,

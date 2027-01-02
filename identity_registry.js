@@ -591,6 +591,17 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
         npcMap.delete(srcId);
     }
 
+    if (graph.floorSummaries instanceof Map) {
+        for (const rec of graph.floorSummaries.values()) {
+            if (!Array.isArray(rec?.segments)) continue;
+            for (const seg of rec.segments) {
+                if (Array.isArray(seg?.participants) && seg.participants.includes(srcId)) {
+                    seg.participants = replaceList(seg.participants);
+                }
+            }
+        }
+    }
+
     for (const branches of graph.swipeBranches.values()) {
         for (const snap of branches.values()) {
             for (const row of snap.aliasOps || []) if (row[0]===srcId) row[0]=dstId;
@@ -638,6 +649,13 @@ export function mergeNpcs(graph, sourceNpcId, targetNpcId, { keepSourceAsAlias =
             if (snap.presence?.has?.(srcId)) {
                 snap.presence.delete(srcId);
                 snap.presence.add(dstId);
+            }
+            if (Array.isArray(snap.floorSummary?.segments)) {
+                for (const seg of snap.floorSummary.segments) {
+                    if (Array.isArray(seg?.participants) && seg.participants.includes(srcId)) {
+                        seg.participants = replaceList(seg.participants);
+                    }
+                }
             }
         }
     }
@@ -799,12 +817,30 @@ export function excludeNpcRecord(graph, record) {
         remapCommitmentPeople(cmt,keepPerson);
         if (!cmt.knowers.length && !cmt.history?.[0]?.actorId) graph.commitments.delete(cid);
     }
+    if (graph.floorSummaries instanceof Map) {
+        for (const rec of graph.floorSummaries.values()) {
+            if (!Array.isArray(rec?.segments)) continue;
+            for (const seg of rec.segments) {
+                if (Array.isArray(seg?.participants)) {
+                    seg.participants = seg.participants.filter(p => !isSelectedNpc(p, null));
+                }
+            }
+        }
+    }
+
     for (const branches of graph.swipeBranches.values()) {
         for (const snap of branches.values()) {
             snap.edges = snap.edges.filter(([npcId]) => !isSelectedNpc(npcId, null));
             if (snap.rumors) snap.rumors = snap.rumors.filter(([nid]) => !isSelectedNpc(nid, null));
             if (Array.isArray(snap.relationOps)) {
                 snap.relationOps = snap.relationOps.filter(([a, b]) => !isSelectedNpc(a) && !isSelectedNpc(b));
+            }
+            if (Array.isArray(snap.floorSummary?.segments)) {
+                for (const seg of snap.floorSummary.segments) {
+                    if (Array.isArray(seg?.participants)) {
+                        seg.participants = seg.participants.filter(p => !isSelectedNpc(p, null));
+                    }
+                }
             }
             remapCommitmentBranch(snap,keepPerson);
         }

@@ -1,6 +1,7 @@
 // Haro runtime · One entry for explicit edits, swipes, deletions and chat resets.
 import { getContext } from '../../../extensions.js';
 import { abortActiveRerank, archiveState, buildState, floorState, guardState, panelState, profileHooks, promptState, rotateChatSession, runtimeBus, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { clearChronicleRecallCache } from './floor_chronicles.js';
 import { invalidateGuardRecords } from './consistency_guard.js';
 import { currentChatId, currentStoryFilter, getSettings, clearGenerationPrompts } from './runtime_config.js';
 import { ensureChatGraphSynced, syncCurrentChatGraph } from './graph_sync.js';
@@ -81,7 +82,7 @@ export async function handleBranchEvent(kind, arg) {
     const canCommit = realtimeGuard(chatId,floor,stamp,swipe);
     const sharedLore = {};
     let preloadedLore = null;
-    const likelyRestored = kind === 'swipe' && Boolean(graph.swipeSnapshots?.get(floor)?.has(swipe));
+    const likelyRestored = kind === 'swipe' && Boolean(graph.swipeBranches?.get(floor)?.has(String(swipe)));
     const filter = currentStoryFilter();
     const rawText = canReadRealtimeReply(msg, true) ? rowData(msg).text : '';
     const receiptProse = rawText ? turnEvidence(rawText, floor, filter).prose : '';
@@ -184,6 +185,7 @@ export async function handleChatChange() {
     promptState.generationEpoch++;
     abortActiveRerank();
     profileHooks.clearLoreSeedCache?.();
+    clearChronicleRecallCache();
     promptState.rerankLruCache?.clear();
     scoreState.judgeLruCache?.clear();
     storeState.published = null;

@@ -1295,7 +1295,7 @@ async function maybeEvaluateMilestoneLoreStages(chatId, npcId, stageCatalog, {
                     stageOrder: cat.order
                 });
             }
-            if (relations.length) applyLoreRelationsToNpc(graph, npcId, relations, { floor: floorIndex });
+            if (relations.length) applyLoreRelationsToNpc(graph, npcId, relations, { floor: floorIndex, writeFloor: floorIndex, stageId: cat.id, stageOrder: cat.order });
             stagesState = stagesState.map(st => st.id === cat.id ? {
                 ...st,
                 unlocked: true,
@@ -1413,7 +1413,7 @@ export async function setNpcLoreStage(chatId, npcId, targetStageId, { signal = n
                 });
                 appliedFieldsCount += Object.keys(fields).length;
             }
-            if (relations.length) applyLoreRelationsToNpc(graph, resolved, relations, { floor: floorIndex });
+            if (relations.length) applyLoreRelationsToNpc(graph, resolved, relations, { floor: floorIndex, writeFloor: floorIndex, stageId: st.id, stageOrder: st.order });
             stagesState = stagesState.map(item => item.id === st.id ? {
                 ...item,
                 unlocked: true,

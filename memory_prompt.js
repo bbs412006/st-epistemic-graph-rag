@@ -5,7 +5,7 @@ import { isDisguise } from './character_identity.js';
 import { containsLabel } from './recall_paths.js';
 import { filterSceneEvidence, groupSceneEvidence } from './recall_scene.js';
 import { selectSpeakerBudget, selectSceneBudget } from './memory_budget.js';
-import { queryForRecipient } from './recall_pipeline.js';
+import { formatRecallWindow, queryForRecipient } from './recall_pipeline.js';
 import { normalizeRecallV2Options } from './recall_signals.js';
 import { addMemoryReminder, compareFactsChronologically, escapeXmlCloseTags, focusFact, focusPromise, formatChronologicalLabel, parseStoryDayKey, questionGuard } from './graph_primitives.js';
 import { threadHint } from './narrative_threads.js';
@@ -27,6 +27,20 @@ function parseFloorKey(rawFloor) {
     return -1;
 }
 
+function hasDirectFactScoreSignal(item) {
+    if (!item?.isCore) return true;
+    const b = item.scoreBreakdown;
+    if (!b || typeof b !== 'object') return true;
+    if (b.focusedPath || b.identityBoost || b.reunionBoost || b.learnedTriggerHit || b.currentTurnLearnedTriggerHit ||
+        (b.turnBoost || 0) > 0 || (b.referenceBoost || 0) > 0 || (b.threadBoost || 0) > 0 ||
+        (b.anchorBoost || 0) > 0 || (b.pathBoost || 0) > 0 || (b.episodeBoost || 0) > 0 ||
+        (b.timeBoost || 0) > 0 || (b.llmScore || 0) > 0) return true;
+    const lex = (b.topicLexical || 0) > 0 ? b.topicLexical : (b.lexical || 0);
+    const vec = b.hasRealVector === true ? Math.max(0, b.vector || 0) : 0;
+    const concept = b.concept || 0;
+    return lex >= 0.10 || vec >= 0.24 || concept >= 0.35;
+}
+
 export function buildFactScoreByFloor(graph, factGroups = [], wideCandidateFloorMaps = []) {
     const scoreByFloor = new Map();
     if (Array.isArray(factGroups)) {
@@ -35,8 +49,14 @@ export function buildFactScoreByFloor(graph, factGroups = [], wideCandidateFloor
             for (const raw of group) {
                 if (!raw || typeof raw !== 'object') continue;
                 const item = raw.sample || raw.item || raw;
+                const edge = raw.edge || item.edge || null;
+                if (item.distortedContent || edge?.distortedContent) continue;
+                const srcType = edge?.sourceType || item.sourceType || raw.sourceType || '';
+                if (srcType === 'RUMOR_FALSE' || srcType === 'INFERRED') continue;
+                if (!hasDirectFactScoreSignal(item)) continue;
                 const factId = item.factId || raw.factId || '';
                 const fact = raw.fact || (factId ? graph?.facts?.get?.(factId) : null);
+                if (fact && (fact.isFalseRumor || fact.inferenceTarget)) continue;
                 const floor = Number.isInteger(fact?.messageId)
                     ? fact.messageId
                     : (Number.isInteger(item.messageId) ? item.messageId : null);
@@ -115,6 +135,7 @@ async function maybeRerankChronicles(chronicles, chronicleRecall, { queryText, q
         typeof chronicleRecall?.rerankChronicles !== 'function' ||
         !chronicles ||
         chronicles.belowThreshold ||
+        chronicles.meta?.isChitchat ||
         !(chronicles.shortlist?.length > 1) ||
         signal?.aborted
     ) {
@@ -682,9 +703,6 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
             return true;
         })
         : rawSortedActive;
-    if (outMeta && (recalledChronicles || chronicleDedupCtx)) {
-        writeChronicleTelemetry(outMeta, chronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts, recalledChronicles);
-    }
 
     const relsAtCutoff = graph.getPromptRelationsAtFloor(resolvedNpc, retrievalCutoff, readVoiceSource);
     const activeProtag = graph.activePersonaId ? graph.npcs.get(graph.activePersonaId) : null;
@@ -779,6 +797,9 @@ export function buildEpistemicPrompt(graph, { npcId, readVoiceSource, skipEmpty=
     ].join('\n');
     const baseOverhead = makeHeader([]).length + footer.length + 28;
     if (baseOverhead > maxPromptChars) return '';
+    if (outMeta && (recalledChronicles || chronicleDedupCtx)) {
+        writeChronicleTelemetry(outMeta, chronicleDedupCtx?.selected || [], chronicleBlock, chronicleExpandedDedupedFacts, recalledChronicles);
+    }
     const totalAvail = Math.max(0, maxPromptChars - baseOverhead);
     const coreTitle = '【⭐ 核心记忆（常驻置顶）】：';
     const selection = selectSpeakerBudget({
@@ -1104,9 +1125,30 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             hookCutoff,
             chronicleRecall.hookBoostByFloor
         );
-        const chronicleQuerySegments = chronicleRecall.querySegments ?? options.querySegments ?? null;
+        let chronicleQueryText = safeQueryText;
+        let chronicleQuerySegments = chronicleRecall.querySegments ?? options.querySegments ?? null;
+        if (Array.isArray(options.queryRows) && options.queryRows.length > 0 && audienceSet.size > 0) {
+            const audienceRows = options.queryRows.filter(row => {
+                if (!row) return false;
+                const cast = graph.messagePresence?.get?.(row.floor);
+                if (!cast?.size) return true;
+                for (const id of audienceSet) {
+                    if (cast.has(id)) return true;
+                }
+                return false;
+            });
+            if (audienceRows.length !== options.queryRows.length) {
+                const scopedWin = audienceRows.length
+                    ? formatRecallWindow(audienceRows)
+                    : (typeof turnText === 'string' && turnText.trim()
+                        ? formatRecallWindow([{ text: turnText.trim() }])
+                        : { queryText: '', querySegments: { currentText: '', recentTexts: [] } });
+                chronicleQueryText = scopedWin.queryText;
+                chronicleQuerySegments = scopedWin.querySegments;
+            }
+        }
         resolvedChronicles = selectFloorChroniclesForRecall(graph, {
-            queryText: safeQueryText,
+            queryText: chronicleQueryText,
             querySegments: chronicleQuerySegments,
             activeId: '',
             sceneAudience: chronicleAudience,
@@ -1122,7 +1164,7 @@ export async function buildSceneEpistemicPrompt(graph, sceneNpcs = [], currentMs
             hookBoostByFloor
         });
         resolvedChronicles = await maybeRerankChronicles(resolvedChronicles, chronicleRecall, {
-            queryText: safeQueryText,
+            queryText: chronicleQueryText,
             querySegments: chronicleQuerySegments,
             activeLabel: chronicleAudience.join('、') || '场景视角',
             signal

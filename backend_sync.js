@@ -7,8 +7,25 @@ export const BACKEND_BACKUP_MAX_BYTES = 4 * 1024 * 1024;
 // Records an intentional empty snapshot as well as detecting truncated lists.
 // The counts live outside the body so a missing graph is never a request to reset.
 export function graphSnapshotCounts(data) {
-    return ['facts','events','npcs','knowledgeEdges','personas','commitments','swipeBranches']
+    return ['facts','events','npcs','knowledgeEdges','personas','commitments','swipeBranches','floorSummaries']
         .map(name => data?.[name]?.length ?? 0);
+}
+
+function floorSummaryTotalChars(data) {
+    if (!Array.isArray(data?.floorSummaries)) return 0;
+    let total = 0;
+    for (const item of data.floorSummaries) {
+        const rec = Array.isArray(item) ? item[1] : item;
+        if (!rec || typeof rec !== 'object') continue;
+        if (Number.isFinite(Number(rec.totalChars))) {
+            total += Math.max(0, Number(rec.totalChars));
+        } else if (Array.isArray(rec.segments)) {
+            for (const seg of rec.segments) {
+                if (typeof seg?.text === 'string') total += seg.text.length;
+            }
+        }
+    }
+    return total;
 }
 
 export function utf8ByteLength(text) {
@@ -301,8 +318,9 @@ function validGraph(g, meta, legacy = false) {
         if (key in meta && typeof meta[key] !== 'string') return false;
     }
     const counts = graphSnapshotCounts(g);
-    if ('counts' in meta && (!Array.isArray(meta.counts) || meta.counts.length !== counts.length ||
-        counts.some((n,i)=>n!==meta.counts[i]))) return false;
+    if ('counts' in meta && (!Array.isArray(meta.counts) ||
+        (meta.counts.length !== counts.length && meta.counts.length !== 7) ||
+        meta.counts.some((n,i)=>n!==counts[i]))) return false;
     // Pre-sync local records could be sparse. Never promote an empty fragment.
     const sparse = legacy && counts.slice(0,3).some(n=>n>0);
     const factIds = new Set();
@@ -336,6 +354,7 @@ function validGraph(g, meta, legacy = false) {
     if (g.npcs?.some(([,npc]) => Array.isArray(npc.chapters) &&
         npc.chapters.some(ch => ch?.factIds != null && !list(ch.factIds)))) return false;
     if ('swipeBranches' in g && !pairs(g.swipeBranches, branches=>pairs(branches, record))) return false;
+    if ('floorSummaries' in g && !pairs(g.floorSummaries, row => record(row) && (!('segments' in row) || Array.isArray(row.segments)))) return false;
     return true;
 }
 
@@ -537,7 +556,11 @@ export async function buildBackendBackupEnvelopeAsync(serialized, opts={}) {
         const curCounts = graphSnapshotCounts(serialized);
         const curFacts = curCounts[0] || 0;
         const curEdges = curCounts[3] || 0;
-        if (curFacts >= prev.facts && curEdges >= prev.edges && maxBytes <= prev.maxBytes) {
+        const curSummaries = curCounts[7] || 0;
+        const curSummaryChars = floorSummaryTotalChars(serialized);
+        if (curFacts >= prev.facts && curEdges >= prev.edges &&
+            curSummaries >= (prev.summaries || 0) && curSummaryChars >= (prev.summaryChars || 0) &&
+            maxBytes <= prev.maxBytes) {
             return { ok: false, reason: 'too_large', bytes: prev.bytes, maxBytes, cached: true };
         }
         _oversizedBackupCache.delete(scopeKey);
@@ -550,7 +573,14 @@ export async function buildBackendBackupEnvelopeAsync(serialized, opts={}) {
     const rememberOversized = (bytes) => {
         if (!scopeKey) return;
         const c = counts || graphSnapshotCounts(serialized);
-        _oversizedBackupCache.set(scopeKey, { facts: c[0] || 0, edges: c[3] || 0, bytes, maxBytes });
+        _oversizedBackupCache.set(scopeKey, {
+            facts: c[0] || 0,
+            edges: c[3] || 0,
+            summaries: c[7] || 0,
+            summaryChars: floorSummaryTotalChars(serialized),
+            bytes,
+            maxBytes
+        });
         if (_oversizedBackupCache.size > MAX_OVERSIZED_CACHE) {
             const oldest = _oversizedBackupCache.keys().next().value;
             if (oldest !== undefined) _oversizedBackupCache.delete(oldest);

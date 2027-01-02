@@ -10,6 +10,7 @@ import {
 } from './graph_primitives.js';
 import { isReadableChatRow } from './floor_source.js';
 import { isEdgeLeakQuarantined } from './recall_feedback.js';
+import { identityLinks, isDisguise } from './character_identity.js';
 import { atLabelBoundary } from './recall_paths.js';
 import { CHITCHAT_STOPWORDS } from './recall_terms.js';
 import { extractJsonPayload, tryParseJson } from './model_json.js';
@@ -65,6 +66,7 @@ const MAX_OVERVIEW_STORED_CHARS = 80;
 const MAX_CORPUS_CACHE_ENTRIES = 32;
 
 const THINK_BLOCK_RE = /<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const THINK_OPEN_RE = /<(think|thinking|thought|reasoning|antThinking|ta_plan|scratchpad)\b[^>]*>/gi;
 const OPEN_TAG_RE = /<haro_chronicle\b[^>]*>/gi;
 const CLOSE_TAG_RE = /<\/haro_chronicle\s*>/gi;
 const PUBLIC_DELIM_RE = /^\s*-{2,}\s*(?:public|公开|公共)(?:\s*[|｜][^\r\n]*)?\s*-*\s*$/i;
@@ -124,9 +126,16 @@ export function formatChronicleCodeIndex(floor) {
 }
 
 function clampInt(val, min, max, fallback) {
+    if (val === '' || val === null || val === undefined || typeof val === 'boolean') return fallback;
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function parseFiniteNum(val, fallback) {
+    if (val === '' || val === null || val === undefined || typeof val === 'boolean') return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
 }
 
 function parseNonNegativeFloor(val, fallback = 0) {
@@ -391,7 +400,7 @@ export function buildStandaloneChronicleMessages({
                 const fid = String(item.shortId || item.id || '').trim();
                 const content = sanitizeInlineLine(String(item.content || item.text || ''), 200);
                 if (!content) continue;
-                const tag = (item.isSecret || item.subtle || item.requiresAbilities?.length) ? '私密/受控' : '公开';
+                const tag = (item.isSecret || item.subtle || item.requiresAbilities?.length || item.inferenceTarget) ? '私密/受控' : '公开';
                 const idPart = fid ? `[${fid}] ` : '';
                 factLines.push(`- ${idPart}(${tag}) ${content}`);
             }
@@ -426,6 +435,13 @@ function findThinkingRanges(text) {
     let m;
     while ((m = THINK_BLOCK_RE.exec(text)) !== null) {
         ranges.push([m.index, m.index + m[0].length]);
+    }
+    THINK_OPEN_RE.lastIndex = 0;
+    while ((m = THINK_OPEN_RE.exec(text)) !== null) {
+        if (!isInsideRanges(m.index, ranges)) {
+            ranges.push([m.index, text.length]);
+            break;
+        }
     }
     return ranges;
 }
@@ -846,9 +862,88 @@ function hasTrueEpistemicGrant(graph, viewerId, rawFid, cutoff = Infinity) {
 // An indivisible paragraph must be safe for each of its recipients in full.
 // Legacy records can have participants but no fact links. An explicit loss of
 // access or a different version of a linked fact takes priority over the roster.
+function collectFloorPresenceSet(graph, floor) {
+    const out = new Set();
+    if (!graph || !Number.isInteger(floor) || floor < 0) return out;
+    const add = raw => {
+        const resolved = resolveParticipantId(graph, String(raw || ''), floor);
+        if (resolved) out.add(resolved.toLowerCase());
+    };
+    if (graph.messagePresence?.get) {
+        for (const p of graph.messagePresence.get(floor) || []) add(p);
+    }
+    if (graph.events instanceof Map) {
+        for (const ev of graph.events.values()) {
+            if (!ev || ev.messageId !== floor || ev.sourceDeleted || graph.isEventSourceDeleted?.(ev)) continue;
+            for (const p of Array.isArray(ev.participants) ? ev.participants : []) add(p);
+            for (const p of Array.isArray(ev.earlierParticipants) ? ev.earlierParticipants : []) add(p);
+        }
+    }
+    return out;
+}
+
+function safeViewerDisplayNames(graph, ids, allViewers) {
+    const display = id => String(graph?.npcs?.get?.(id)?.name || id).trim();
+    const out = [];
+    for (const id of ids) {
+        const name = display(id);
+        if (allViewers.some(other => other !== id && display(other) === name)) continue;
+        if (!name || /[<>"、\r\n]|^@user:/i.test(name)) continue;
+        out.push(name);
+    }
+    return out;
+}
+
+function publicSegmentViewers(graph, seg, viewers, cutoff, floor, floorPresence) {
+    if (!viewers.length || !floorPresence.size) return { mode: 'public', recipients: [] };
+    const segFactIds = [...new Set((seg.factIds || []).map(fid => resolveFactId(graph, fid)).filter(Boolean))];
+    const floorPublicFactIds = [];
+    if (Number.isInteger(floor) && graph?.factsByFloor?.get) {
+        for (const fid of graph.factsByFloor.get(floor) || []) {
+            const fact = graph.facts?.get?.(fid);
+            if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact)) continue;
+            if (fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget) continue;
+            if (Number.isFinite(cutoff) && Number.isInteger(fact.messageId) && fact.messageId > cutoff) continue;
+            floorPublicFactIds.push(fact.id || fid);
+        }
+    }
+    const allowedIds = [];
+    for (const id of viewers) {
+        if (graph?.archivedNpcs?.has?.(id) || graph?.findExcludedNpc?.(id)) continue;
+        const present = floorPresence.has(id.toLowerCase());
+        const segIdsRevoked = segFactIds.length > 0 && segFactIds.every(fid => {
+            const f = graph?.facts?.get?.(fid);
+            return Boolean(f && Array.isArray(f.authorRevoked) && f.authorRevoked.includes(id));
+        });
+        if (present && !segIdsRevoked) {
+            allowedIds.push(id);
+            continue;
+        }
+        const checkIds = segFactIds.length ? segFactIds : floorPublicFactIds;
+        if (checkIds.some(fid => {
+            const f = graph?.facts?.get?.(fid);
+            if (!f || f.sourceDeleted || graph.isFactSourceDeleted?.(f)) return false;
+            if (Number.isInteger(floor) && Number.isInteger(f.messageId) && f.messageId !== floor) return false;
+            if (f.isSecret || f.subtle || f.requiresAbilities?.length || f.inferenceTarget) return false;
+            return hasTrueEpistemicGrant(graph, id, fid, cutoff);
+        })) {
+            allowedIds.push(id);
+        }
+    }
+    if (allowedIds.length === 0) return { mode: 'hidden', recipients: [] };
+    if (allowedIds.length === viewers.length) return { mode: 'public', recipients: [] };
+    return { mode: 'restricted', recipients: safeViewerDisplayNames(graph, allowedIds, viewers) };
+}
+
 function privateAudience(graph, seg, viewers, cutoff, floor) {
     const roster = new Set((seg.participants || []).map(p => resolveParticipantId(graph, p, floor).toLowerCase()).filter(Boolean));
     const ids = [...new Set((seg.factIds || []).map(fid => resolveFactId(graph, fid)).filter(Boolean))];
+    const floorHasGraphRecord = Number.isInteger(floor) && Boolean(
+        (graph?.factsByFloor?.get?.(floor)?.size || 0) > 0 ||
+        graph?.coveredFloors?.has?.(floor) ||
+        (graph?.events instanceof Map && [...graph.events.values()].some(ev => ev && ev.messageId === floor && !ev.sourceDeleted && !graph.isEventSourceDeleted?.(ev)))
+    );
+    const graphHasFacts = Boolean(graph?.facts instanceof Map && graph.facts.size > 0);
     const recipients = [], hearsay = [];
     const display = id => String(graph?.npcs?.get?.(id)?.name || id).trim();
     for (const id of viewers) {
@@ -858,9 +953,12 @@ function privateAudience(graph, seg, viewers, cutoff, floor) {
         let secondhand = false;
         const allowed = ids.every(fid => {
             const fact = graph?.facts?.get?.(fid);
-            // Older prose can mention unresolvable model-local IDs. Only
-            // use its explicit roster in the absence of a graph record.
-            if (!fact) return named && !graph?.knowledgeEdges?.get?.(id)?.has(fid);
+            // Fail closed whenever the graph tracks facts/events for this chat or floor:
+            // deleted, rejected, or unmapped secret fact IDs must never bypass revocation.
+            if (!fact) {
+                if (floorHasGraphRecord || graphHasFacts) return false;
+                return named && !graph?.knowledgeEdges?.get?.(id)?.has(fid);
+            }
             // A model may restart its local numbering each turn. Knowing
             // f1 from another floor cannot unlock this paragraph.
             if (Number.isInteger(floor) && Number.isInteger(fact.messageId) && fact.messageId !== floor) return false;
@@ -909,10 +1007,32 @@ export function filterChronicleForPerspective(record, graph = null, {
     const visibleSegments = [];
     let hiddenPrivateCount = 0;
     const coveredSet = new Set();
+    const floorPresence = !unrestricted && viewers.length > 0
+        ? collectFloorPresenceSet(graph, record.floor)
+        : new Set();
 
     for (const seg of record.segments) {
         if (!seg || typeof seg.text !== 'string' || !seg.text.trim()) continue;
         if (seg.visibility !== 'private') {
+            if (!unrestricted && viewers.length > 0 && floorPresence.size > 0) {
+                const pubView = publicSegmentViewers(graph, seg, viewers, effCutoff, record.floor, floorPresence);
+                if (pubView.mode === 'hidden') {
+                    hiddenPrivateCount++;
+                    continue;
+                }
+                if (pubView.mode === 'restricted') {
+                    if (pubView.recipients.length) {
+                        visibleSegments.push({ ...seg, visibility: 'private', participants: pubView.recipients, recipients: pubView.recipients, hearsay: [] });
+                        for (const rawFid of Array.isArray(seg.factIds) ? seg.factIds : []) {
+                            const fid = resolveFactId(graph, rawFid);
+                            if (fid) coveredSet.add(fid);
+                        }
+                    } else {
+                        hiddenPrivateCount++;
+                    }
+                    continue;
+                }
+            }
             visibleSegments.push(seg);
             for (const rawFid of Array.isArray(seg.factIds) ? seg.factIds : []) {
                 const fid = resolveFactId(graph, rawFid);
@@ -944,15 +1064,27 @@ export function filterChronicleForPerspective(record, graph = null, {
         };
     }
 
-    // If a public segment is visible and graph tracks floor facts, also mark non-secret/non-subtle public floor facts as covered.
+    // If a public segment is visible and graph tracks floor facts, also mark non-secret/non-subtle public floor facts as covered
+    // (skipping facts that have explicit tracked holders when none of the current viewers hold a true grant).
     const hasVisiblePublic = visibleSegments.some(s => s.visibility !== 'private');
     if (hasVisiblePublic && Number.isInteger(record.floor) && graph?.factsByFloor?.get) {
+        const hasTrackedHolder = fid => {
+            if (!(graph?.knowledgeEdges instanceof Map)) return false;
+            for (const edgeMap of graph.knowledgeEdges.values()) {
+                if (edgeMap instanceof Map && edgeMap.has(fid)) return true;
+            }
+            return false;
+        };
         for (const fid of graph.factsByFloor.get(record.floor) || []) {
             const fact = graph.facts?.get?.(fid);
             if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact)) continue;
             if (fact.isSecret || fact.subtle || fact.requiresAbilities?.length || fact.inferenceTarget) continue;
             if (Number.isFinite(effCutoff) && Number.isInteger(fact.messageId) && fact.messageId > effCutoff) continue;
             if (!unrestricted && viewers.length > 0 && Array.isArray(fact.authorRevoked) && viewers.every(v => fact.authorRevoked.includes(v))) {
+                continue;
+            }
+            if (!unrestricted && viewers.length > 0 && hasTrackedHolder(fact.id || fid) &&
+                !viewers.some(v => hasTrueEpistemicGrant(graph, v, fact.id || fid, effCutoff))) {
                 continue;
             }
             coveredSet.add(fact.id || fid);
@@ -962,7 +1094,7 @@ export function filterChronicleForPerspective(record, graph = null, {
     const text = visibleSegments.map(s => s.text.trim()).filter(Boolean).join('\n\n').trim();
     // Headers sit outside any private_memory tag. A generated title, location
     // or time can disclose another scene even when its paragraph was removed.
-    const mixed = record.segments.some(seg => seg?.visibility === 'private');
+    const mixed = record.segments.some(seg => seg?.visibility === 'private') || visibleSegments.some(seg => seg?.visibility === 'private');
     const publicBody = mixed ? visibleSegments.filter(s => s.visibility !== 'private').map(s => s.text).join('\n') : '';
     const header = value => value && (!mixed || publicBody.includes(value)) ? value : '';
     const overview = mixed ? deriveOverviewFromText(publicBody)
@@ -1161,19 +1293,64 @@ function buildGraphEntityCatalog(graph, eligibleEntries, { viewers, effCutoff })
         }
     };
 
-    // 1. Registered NPCs & aliases
+    // Collect revealed disguise -> true-name identity links visible to current viewers at <= effCutoff.
+    const revealedDisguiseLinks = new Set();
+    if (viewers.length > 0 && graph?.facts instanceof Map && graph?.events instanceof Map && typeof graph?.resolveNpcId === 'function' && typeof graph?.isFactSourceDeleted === 'function') {
+        for (const v of viewers) {
+            if (graph.archivedNpcs?.has?.(v) || graph.findExcludedNpc?.(v)) continue;
+            let links = [];
+            try { links = identityLinks(graph, v, effCutoff) || []; } catch { links = []; }
+            for (const ln of links) {
+                if (ln?.mask && ln?.name) {
+                    revealedDisguiseLinks.add(`${String(ln.mask).trim().toLowerCase()}->${String(ln.name).trim().toLowerCase()}`);
+                }
+            }
+        }
+    }
+    const isDisguiseLinkRevealed = (maskLabel, trueId, trueName) => {
+        const m = String(maskLabel || '').trim().toLowerCase();
+        if (!m) return false;
+        const idL = String(trueId || '').trim().toLowerCase();
+        const nameL = String(trueName || '').trim().toLowerCase();
+        return revealedDisguiseLinks.has(`${m}->${idL}`) || (nameL && revealedDisguiseLinks.has(`${m}->${nameL}`));
+    };
+
+    // Track unrevealed disguise aliases per NPC so event/presence rosters never leak a disguised NPC's true name.
+    const unrevealedDisguisesByNpc = new Map();
+
+    // 1. Registered active NPCs & aliases (skip archived/excluded NPCs; keep unrevealed disguises separated).
     if (graph?.npcs instanceof Map) {
         for (const [npcId, npc] of graph.npcs) {
             if (!npcId || typeof npcId !== 'string') continue;
+            if (graph.archivedNpcs?.has?.(npcId) || graph.findExcludedNpc?.(npcId)) continue;
             const key = `npc:${npcId}`;
             const displayName = String(npc?.name || npcId).trim();
             if (displayName) keyToDisplay.set(key, displayName);
             registerLabel(key, npcId, displayName);
             if (npc?.name) registerLabel(key, npc.name, displayName);
-            const aliases = typeof graph.getUniqueAliasesForNpc === 'function'
+            const uniqueAliases = typeof graph.getUniqueAliasesForNpc === 'function'
                 ? (graph.getUniqueAliasesForNpc(npcId) || [])
                 : (Array.isArray(npc?.aliases) ? npc.aliases : []);
-            for (const alias of aliases) registerLabel(key, alias, displayName);
+            const allRawAliases = new Set([
+                ...uniqueAliases,
+                ...(Array.isArray(npc?.aliases) ? npc.aliases : [])
+            ]);
+            for (const alias of allRawAliases) {
+                if (typeof alias !== 'string' || !alias.trim()) continue;
+                const cleanAlias = alias.trim();
+                if ((isDisguise(cleanAlias) && !isDisguise(npcId) && !isDisguise(displayName)) ||
+                    (!isDisguise(cleanAlias) && (isDisguise(npcId) || isDisguise(displayName)))) {
+                    const mask = isDisguise(cleanAlias) ? cleanAlias : (isDisguise(npcId) ? npcId : displayName);
+                    const real = isDisguise(cleanAlias) ? displayName : cleanAlias;
+                    if (!isDisguiseLinkRevealed(mask, npcId, real)) {
+                        registerLabel(`ent:${cleanAlias.toLowerCase()}`, cleanAlias, cleanAlias);
+                        if (!unrevealedDisguisesByNpc.has(npcId)) unrevealedDisguisesByNpc.set(npcId, []);
+                        unrevealedDisguisesByNpc.get(npcId).push(mask.toLowerCase());
+                        continue;
+                    }
+                }
+                if (uniqueAliases.includes(alias)) registerLabel(key, cleanAlias, displayName);
+            }
         }
     }
 
@@ -1185,9 +1362,18 @@ function buildGraphEntityCatalog(graph, eligibleEntries, { viewers, effCutoff })
         if (isGenericTitleAlias(lower) || GENERIC_NON_TOPIC_TERMS.has(lower)) return '';
         if (labelToKey.has(lower)) return labelToKey.get(lower);
         const resolvedNpc = resolveParticipantId(graph, clean);
+        if (resolvedNpc && (graph?.archivedNpcs?.has?.(resolvedNpc) || graph?.findExcludedNpc?.(resolvedNpc))) {
+            return '';
+        }
         if (resolvedNpc && graph?.npcs?.has?.(resolvedNpc)) {
-            const key = `npc:${resolvedNpc}`;
             const displayName = String(graph.npcs.get(resolvedNpc)?.name || resolvedNpc).trim();
+            if (isDisguise(clean) && !isDisguise(resolvedNpc) && !isDisguise(displayName) &&
+                !isDisguiseLinkRevealed(clean, resolvedNpc, displayName)) {
+                const key = `ent:${lower}`;
+                registerLabel(key, clean, clean);
+                return key;
+            }
+            const key = `npc:${resolvedNpc}`;
             registerLabel(key, clean, displayName);
             return key;
         }
@@ -1198,6 +1384,13 @@ function buildGraphEntityCatalog(graph, eligibleEntries, { viewers, effCutoff })
 
     const isRevokedForAllViewers = fact =>
         viewers.length > 0 && Array.isArray(fact.authorRevoked) && viewers.every(v => fact.authorRevoked.includes(v));
+    const trackedFactIds = new Set();
+    if (graph?.knowledgeEdges instanceof Map) {
+        for (const edgeMap of graph.knowledgeEdges.values()) {
+            if (!(edgeMap instanceof Map)) continue;
+            for (const fid of edgeMap.keys()) trackedFactIds.add(fid);
+        }
+    }
 
     // 2. Non-secret global entities from graph.entities (only from visible/non-secret facts!)
     if (graph?.entities instanceof Map) {
@@ -1212,11 +1405,12 @@ function buildGraphEntityCatalog(graph, eligibleEntries, { viewers, effCutoff })
                     if (!fact || fact.sourceDeleted || graph.isFactSourceDeleted?.(fact)) continue;
                     if (Number.isFinite(effCutoff) && Number.isInteger(fact.messageId) && fact.messageId > effCutoff) continue;
                     if (isRevokedForAllViewers(fact)) continue;
-                    if (!fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget) {
+                    if (viewers.some(v => hasTrueEpistemicGrant(graph, v, fid, effCutoff))) {
                         allowed = true;
                         break;
                     }
-                    if (viewers.some(v => hasTrueEpistemicGrant(graph, v, fid, effCutoff))) {
+                    if (!fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget &&
+                        (!viewers.length || !trackedFactIds.has(fid))) {
                         allowed = true;
                         break;
                     }
@@ -1275,8 +1469,8 @@ function buildGraphEntityCatalog(graph, eligibleEntries, { viewers, effCutoff })
                 if (Number.isFinite(effCutoff) && Number.isInteger(fact.messageId) && fact.messageId > effCutoff) continue;
                 if (isRevokedForAllViewers(fact)) continue;
                 const factAllowed = coveredSet.has(fact.id || fid)
-                    || (hasVisiblePublic && !fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget)
-                    || viewers.some(v => hasTrueEpistemicGrant(graph, v, fid, effCutoff));
+                    || viewers.some(v => hasTrueEpistemicGrant(graph, v, fid, effCutoff))
+                    || (hasVisiblePublic && !filtered.hiddenPrivateCount && !fact.isSecret && !fact.subtle && !fact.requiresAbilities?.length && !fact.inferenceTarget && (!viewers.length || !trackedFactIds.has(fid)));
                 if (!factAllowed) continue;
                 for (const ent of Array.isArray(fact.entities) ? fact.entities : []) {
                     const k = resolveCanonicalEntityKey(ent);
@@ -1286,18 +1480,29 @@ function buildGraphEntityCatalog(graph, eligibleEntries, { viewers, effCutoff })
         }
 
         // A mixed floor may have an entirely different, hidden cast.
+        // Also avoid exposing an NPC's true name from event/presence rosters when visible prose only uses an unrevealed disguise alias.
+        const visibleTextLower = `${filtered.overview || ''} ${filtered.location || ''} ${filtered.text || ''}`.toLowerCase();
+        const isDisguisedInVisibleText = key => {
+            if (!key || !key.startsWith('npc:')) return false;
+            const nid = key.slice(4);
+            const masks = unrevealedDisguisesByNpc.get(nid);
+            if (!masks || !masks.length) return false;
+            const disp = String(keyToDisplay.get(key) || nid).toLowerCase();
+            if (disp && visibleTextLower.includes(disp)) return false;
+            return masks.some(m => m && visibleTextLower.includes(m));
+        };
         if (hasVisiblePublic && !filtered.hiddenPrivateCount && eventsByFloor.has(floor)) {
             for (const ev of eventsByFloor.get(floor)) {
                 for (const p of Array.isArray(ev.participants) ? ev.participants : []) {
                     const k = resolveCanonicalEntityKey(p);
-                    if (k) entStrengths.set(k, 1.0);
+                    if (k && !isDisguisedInVisibleText(k)) entStrengths.set(k, 1.0);
                 }
             }
         }
         if (hasVisiblePublic && !filtered.hiddenPrivateCount && graph?.messagePresence?.get) {
             for (const p of graph.messagePresence.get(floor) || []) {
                 const k = resolveCanonicalEntityKey(p);
-                if (k) entStrengths.set(k, 1.0);
+                if (k && !isDisguisedInVisibleText(k)) entStrengths.set(k, 1.0);
             }
         }
         return entStrengths;
@@ -1771,10 +1976,10 @@ function extractWeightedQuery(queryText, querySegments, {
     const coreferenceBoosted = Boolean(hasCoreferenceCue && currentEntities.size === 0 && recentTexts.length > 0);
     const isChitchat = isChitchatQuery(currentText, currentEntities, hasCoreferenceCue, recentTexts.length);
 
-    // 3. Recent turns: paragraph-IDF + later-paragraph weighting + coreference turn boost
+    // 3. Recent turns: skip extraction on pure chitchat turns so stale recentTurns do not trigger noise recalls.
     const latestTurnWeight = coreferenceBoosted ? 0.78 : 0.45;
     const prevTurnWeight = coreferenceBoosted ? 0.48 : 0.25;
-    for (let i = 0; i < recentTexts.length; i++) {
+    for (let i = 0; !isChitchat && i < recentTexts.length; i++) {
         const rt = recentTexts[i];
         parts.push(rt);
         const distFromEnd = (recentTexts.length - 1) - i;
@@ -1935,13 +2140,16 @@ function computeConditionalCommitmentHooks(graph, {
     } else {
         for (const rawC of rawValues) {
             if (!rawC || typeof rawC !== 'object') continue;
-            // Resolve latest revision <= effCutoff if revisions exist (Haro commitment history).
+            // Resolve latest revision <= effCutoff if revisions/history exist (Haro commitment history).
             let c = rawC;
-            if (Array.isArray(rawC.revisions) && rawC.revisions.length > 0) {
+            const revList = Array.isArray(rawC.revisions) && rawC.revisions.length > 0
+                ? rawC.revisions
+                : (Array.isArray(rawC.history) && rawC.history.length > 0 ? rawC.history : null);
+            if (revList) {
                 let chosen = null;
-                for (const rev of rawC.revisions) {
+                for (const rev of revList) {
                     if (!rev || typeof rev !== 'object') continue;
-                    const rFloor = parseNonNegativeFloor(rev.floor, 0);
+                    const rFloor = parseNonNegativeFloor(rev.floor ?? rev.atFloor, 0);
                     if (Number.isFinite(effCutoff) && rFloor > effCutoff) continue;
                     chosen = rev;
                 }
@@ -2141,12 +2349,13 @@ export function selectFloorChroniclesForRecall(graph, {
         MAX_CHRONICLE_RECALL_COUNT,
         DEFAULT_CHRONICLE_SETTINGS.recallMaxCount
     );
-    const numMaxChars = Number(maxChars);
+    const numMaxChars = parseFiniteNum(maxChars, NaN);
     const effMaxChars = Number.isFinite(numMaxChars) && numMaxChars > 0
         ? Math.trunc(numMaxChars)
         : DEFAULT_CHRONICLE_SETTINGS.recallMaxChars;
-    const effMinScore = Number.isFinite(Number(minScore)) ? Math.max(0, Number(minScore)) : 0.14;
-    const effCutoff = Number.isFinite(Number(cutoff)) ? Number(cutoff) : Infinity;
+    const parsedMinScore = parseFiniteNum(minScore, NaN);
+    const effMinScore = Number.isFinite(parsedMinScore) ? Math.max(0, parsedMinScore) : 0.14;
+    const effCutoff = parseFiniteNum(cutoff, Infinity);
     const effRecentBridgeCount = clampInt(recentBridgeCount, 0, 5, DEFAULT_CHRONICLE_SETTINGS.recentBridgeCount);
     const effShortlistLimit = clampInt(shortlistLimit, 0, 100, 28);
 
@@ -2194,11 +2403,25 @@ export function selectFloorChroniclesForRecall(graph, {
             eligible.push({ floor, record, filtered });
         }
         cachedEntry = {
+            graphUid,
             graphVersion,
             eligibleLength: eligible.length,
             eligible,
             index: null
         };
+        // Evict stale older-version entries for the same graph so repeated edits do not retain dead versions.
+        const sameGraphKeys = [];
+        for (const [k, v] of corpusIndexCache) {
+            if (v?.graphUid !== graphUid) continue;
+            if (v.graphVersion !== graphVersion) {
+                corpusIndexCache.delete(k);
+            } else {
+                sameGraphKeys.push(k);
+            }
+        }
+        while (sameGraphKeys.length >= 4) {
+            corpusIndexCache.delete(sameGraphKeys.shift());
+        }
         corpusIndexCache.set(cacheKey, cachedEntry);
         while (corpusIndexCache.size > MAX_CORPUS_CACHE_ENTRIES) {
             const oldestKey = corpusIndexCache.keys().next().value;
@@ -2933,7 +3156,8 @@ export function selectFloorChroniclesForRecall(graph, {
             bridgeCount: bridgeFloors.size,
             rareCharHits: rareCharHitsCount,
             coreferenceBoosted,
-            hookBoostedCount
+            hookBoostedCount,
+            isChitchat: Boolean(isChitchat)
         }
     };
 }
@@ -2952,7 +3176,7 @@ function readRerankScoreForFloor(scoresByFloor, floor) {
     } else {
         return null;
     }
-    const n = Number(raw);
+    const n = parseFiniteNum(raw, NaN);
     return Number.isFinite(n) && n >= 0 ? Math.min(3, n) : null;
 }
 
@@ -2992,12 +3216,13 @@ export function applyChronicleRerankSelection(localResult, rerankResult, {
         MAX_CHRONICLE_RECALL_COUNT,
         DEFAULT_CHRONICLE_SETTINGS.recallMaxCount
     );
-    const numMaxChars = Number(maxChars);
+    const numMaxChars = parseFiniteNum(maxChars, NaN);
     const effMaxChars = Number.isFinite(numMaxChars) && numMaxChars > 0
         ? Math.trunc(numMaxChars)
         : DEFAULT_CHRONICLE_SETTINGS.recallMaxChars;
-    const effMinRerankScore = Number.isFinite(Number(minRerankScore))
-        ? Math.max(0, Math.min(3, Number(minRerankScore)))
+    const parsedMinRerank = parseFiniteNum(minRerankScore, NaN);
+    const effMinRerankScore = Number.isFinite(parsedMinRerank)
+        ? Math.max(0, Math.min(3, parsedMinRerank))
         : 1.2;
     const round4 = n => Math.round(n * 10000) / 10000;
 

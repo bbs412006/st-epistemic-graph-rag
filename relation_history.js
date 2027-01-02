@@ -190,7 +190,13 @@ function sameValue(a, b) {
 // Separate attestations on the same floor can belong to different backfill
 // sources. A retraction must remove only the change grounded in that source.
 function proof(row) {
-    if (!row || manual(row) || row.source === 'lorebook') return {};
+    if (!row || manual(row)) return {};
+    if (row.source === 'lorebook') {
+        return {
+            ...(typeof row.stageId === 'string' && row.stageId && { stageId: row.stageId }),
+            ...(Number.isInteger(row.stageOrder) && row.stageOrder > 0 && { stageOrder: row.stageOrder })
+        };
+    }
     const {evidence,originEvent} = row;
     return {
         ...(typeof evidence === 'string' && evidence && evidence.length <= 240 && {evidence}),
@@ -200,6 +206,7 @@ function proof(row) {
 
 function sameSource(a,b) {
     return !order(a,b) && a.originEvent === b.originEvent && a.evidence === b.evidence &&
+        a.stageId === b.stageId && a.stageOrder === b.stageOrder &&
         (!a.evidence || a.next?.evidenceFactId === b.next?.evidenceFactId);
 }
 
@@ -458,7 +465,7 @@ function seedLegacyAddressLog(previous) {
 
 export function writeRelation(raw, patch, {
     floor, source, remove = false, restore = false, evidence, originEvent, projectBefore,
-    promote = false, fromUsageSync = false, addressLog = null
+    promote = false, fromUsageSync = false, addressLog = null, stageId = '', stageOrder = null
 } = {}) {
     const previous = readRelation(raw), rows = previous?.revisions || [];
     const normalizedSource = sourceName(source);
@@ -511,7 +518,7 @@ export function writeRelation(raw, patch, {
         }
         floor = rows.at(-1).floor;
     }
-    const revisionProof = proof({source: normalizedSource, evidence, originEvent});
+    const revisionProof = proof({source: normalizedSource, evidence, originEvent, stageId, stageOrder});
     const sameFloor = rows.findLast(r => sameSource(r, {floor, source: normalizedSource, ...revisionProof, next: value}));
     const before = replay(previous?.baseline, rows, floor, projectBefore);
     const delta = restore ? value : changes(before, value);

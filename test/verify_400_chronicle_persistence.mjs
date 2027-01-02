@@ -350,9 +350,12 @@ test('4.0.4: branch_recovery.js 覆盖编辑失效、回滚、换页分支恢复
     assert.equal(gRound.getFloorSummary(4)?.overview, '第4楼分支0纪要', '切回旧 swipe 应从分支快照无损恢复原纪要');
     assert.equal(gRound.getFloorSummary(4)?.swipeId, 0);
 
-    // Manual summary stays preserved on swipe to unbuilt variant when floor still exists
+    // Manual summary is branch-isolated on swipe: stashed in swipe 0 snapshot, cleared on swipe 1, restored on switch back
     g.switchSwipeBranch(3, 0, 1);
-    assert.equal(g.getFloorSummary(3)?.manualEdited, true, '楼层仍在时切换至空白 swipe 应保留手工纪要');
+    assert.equal(g.getFloorSummary(3), null, '切换至空白 swipe 1 时不得残留 swipe 0 的手工纪要');
+    assert.equal(g.swipeBranches.get(3)?.get('0')?.floorSummary?.manualEdited, true, 'swipe 0 手工纪要必须暂存于分支快照');
+    assert.equal(g.switchSwipeBranch(3, 1, 0), true, '切回 swipe 0 应恢复原分支');
+    assert.equal(g.getFloorSummary(3)?.manualEdited, true, '切回 swipe 0 后应完整恢复手工纪要');
 
     // 4. Delete floor 1 (which HAS manualEdited=true): deleted floor must be removed even if manual, higher floors shift floor & codeIndex!
     // Also verify swipeBranches at floor 4 shifts to floor 3 along with its floorSummary!

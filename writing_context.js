@@ -217,10 +217,10 @@ function resolveFollowState(context = getContext(), chatOverride = null, setting
     const latest = tail?.is_user ? tail : rawChat.findLast(m => m && !m.is_system);
     const input = latest?.is_user ? String(rowData(latest).text || '').trim() : '';
     const action = input ? followAction(input, userNames) : null;
-    const select = (targetNpcs, mentionedNpcs = []) => {
+    const select = (targetNpcs, mentionedNpcs = [], isCutaway = false) => {
         const unique = [...new Set(targetNpcs.filter(Boolean))];
         const activeNpc = unique.length === 1 ? unique[0] : '';
-        return { activeNpc, resolvedNpc: activeNpc, isSceneMode: !activeNpc, targetNpcs: unique, presentNpcs, mentionedNpcs, userNames };
+        return { activeNpc, resolvedNpc: activeNpc, isSceneMode: !activeNpc, targetNpcs: unique, presentNpcs, mentionedNpcs, userNames, isCutaway: Boolean(isCutaway) };
     };
     const withProtag = (targets, includeProtag = Boolean(activeProtag)) => {
         if (!includeProtag || !activeProtag || targets.includes(activeProtag)) return targets;
@@ -240,7 +240,7 @@ function resolveFollowState(context = getContext(), chatOverride = null, setting
         if (action) {
             if (!action.length) return select(activeProtag ? [activeProtag] : []);
             if (action.every(id => !presentNpcs.includes(id))) {
-                return select(action.cutaway ? action : withProtag(action, Boolean(activeProtag && presentNpcs.includes(activeProtag))), action);
+                return select(action.cutaway ? action : withProtag(action, Boolean(activeProtag && presentNpcs.includes(activeProtag))), action, action.cutaway);
             }
         } else if (soloPresenceFloor) {
             const lastAssistant = rawChat.findLastIndex(m => m && !m.is_system && !m.is_user);
@@ -256,7 +256,7 @@ function resolveFollowState(context = getContext(), chatOverride = null, setting
 
     if (action) {
         if (!action.length) return select(activeProtag ? [activeProtag] : []);
-        return select(action.cutaway ? action : withProtag(action, Boolean(activeProtag && presentNpcs.includes(activeProtag))), action);
+        return select(action.cutaway ? action : withProtag(action, Boolean(activeProtag && presentNpcs.includes(activeProtag))), action, action.cutaway);
     }
     if (soloPresenceFloor) {
         const lastAssistant = rawChat.findLastIndex(m => m && !m.is_system && !m.is_user);

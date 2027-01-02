@@ -11,7 +11,7 @@ import { showSource, storySource } from './ui_profile_source.js';
 import { matchesWriteRow } from './write_audit.js';
 import { relationPolarityLabel } from './relation_history.js';
 
-const PANEL_VERSION = '4.0.2';
+const PANEL_VERSION = '4.0.3';
 const egIcon = key => typeof panelIcon === 'function' ? panelIcon(key) : '';
 let choices = null;
 let scrollUI = null;
@@ -139,7 +139,7 @@ const PROMPT_GROUP_META = {
     chapter: { title: '主观阶段结晶提示词', keys: ['chapterConsolidate'] },
     npcRepair: { title: '单人物智能补缺提示词', keys: ['npcRepair'] },
     judge: { title: '召回 AI 评分提示词', keys: ['recallJudge'] },
-    chronicle: { title: '每楼纪要提示词', keys: ['floorChronicle'] }
+    chronicle: { title: '每楼纪要提示词', keys: ['floorChronicle', 'chronicleRerank'] }
 };
 
 function getPromptEntryMap(state) {
@@ -285,6 +285,7 @@ let chronicleSort = 'asc';
 let chroniclePageIdx = 0;
 let chronicleRenderedChatId = '';
 const chronicleExpandedFloors = new Set();
+const chronicleBusyFloors = new Set();
 let chronicleEditingFloor = null;
 
 const isApiDirty = () => apiKinds.some(kind=>apiDirty[kind]);
@@ -395,10 +396,18 @@ let liveJumpHighlightTimer = null;
 let liveBarMeasureRaf = 0;
 
 function releasePanel() {
-    if (mountedPanel && typeof dismissConfirmation === 'function') dismissConfirmation(mountedPanel);
+    const panelEl = mountedPanel;
+    if (panelEl) {
+        if (typeof dismissConfirmation === 'function') dismissConfirmation(panelEl);
+        try {
+            profileEditors.get(panelEl.querySelector('[data-wb="npcProfileCard"]'))?.observer?.disconnect();
+        } catch { /* ignore */ }
+    }
     choices?.destroy();
     scrollUI?.destroy();
     choices = scrollUI = mountedPanel = null;
+    resetMatrixSession('');
+    chronicleBusyFloors.clear();
     imeComposing = false;
     liveBarSignature = '';
     if (noticeTimer) clearTimeout(noticeTimer);
@@ -2215,11 +2224,11 @@ function settingsTabHtml(state = {}) {
               <span>按需精排${helpDotHtml('当候选条数和预计字数均未超过上限时自动跳过精排，节省延迟与费用。', '按需精排')}</span>
               <input type="checkbox" data-config-field="llmRerankSmart" ${s.llmRerankSmart !== false ? 'checked' : ''}>
             </label>
-            <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${s.llmRerank === true ? '' : 'hidden'}>
+            <label class="egm-pref-row" data-config="llmRerankTimeoutMs" ${(s.llmRerank === true || (ncEnabled && ncLlmRerank)) ? '' : 'hidden'}>
               <span>精排等待上限（秒）${helpDotHtml('0.2–120 秒，默认 5 秒。所有在场角色共享此上限；专业精排通常 <1 秒，思考型 LLM 可按需调大或关闭思考。', '精排等待上限')}</span>
               <input class="text_pole" type="number" min="0.2" max="120" step="any" inputmode="decimal" data-unit="sec" data-config-field="llmRerankTimeoutMs" value="${escapeHtml(msToSecondsInput(s.llmRerankTimeoutMs, 5000))}" style="max-width:86px;">
             </label>
-            <label class="egm-pref-row" data-config="llmRerankMinScore" ${s.llmRerank === true ? '' : 'hidden'}>
+            <label class="egm-pref-row" data-config="llmRerankMinScore" ${(s.llmRerank === true || (ncEnabled && ncLlmRerank)) ? '' : 'hidden'}>
               <span>精排入选阈值（0.1–3.0）${helpDotHtml('默认 1.5；专业精排 0–1 分按 ×3 映射到此阈值（如 0.5 ≈ 1.5），修改阈值可复用已缓存评分。', '精排入选阈值')}</span>
               <input class="text_pole" type="number" min="0.1" max="3" step="0.1" data-config-field="llmRerankMinScore" value="${escapeHtml(String(Number(s.llmRerankMinScore) || 1.5))}" style="max-width:86px;">
             </label>
@@ -4190,8 +4199,9 @@ function renderWorkbench(state = {}, { listOnly = false } = {}) {
         if (entEl) entEl.value = Array.isArray(values.entities) ? values.entities.join('，') : (values.entities || '');
         const kwEl = box.querySelector('[data-edit-field="keywords"]');
         if (kwEl) kwEl.value = Array.isArray(values.keywords) ? values.keywords.join('，') : (values.keywords || '');
+        const draft = shownRole.edits.get(shownRole.edit);
         const tierEl = box.querySelector('[data-edit-field="memoryTier"]');
-        if (tierEl) tierEl.value = values.memoryTier || values.manualTier || 'auto';
+        if (tierEl) tierEl.value = draft ? (draft.memoryTier || 'auto') : (editItem.manualTier || 'auto');
         box.querySelector('[data-edit-field="isSecret"]').checked = Boolean(values.isSecret);
         visibleEditor = { role: shownRole, key: shownRole.edit, box };
     }
@@ -4380,11 +4390,14 @@ async function saveSettingsFromPanel(sourceEl = null) {
         };
     }
     const llmRerankEl = panel.querySelector('[data-config-field="llmRerank"]');
+    const ncRerankOn = Boolean(patch.nativeChronicle?.enabled && patch.nativeChronicle?.llmRerank);
     if (llmRerankEl) {
         patch.llmRerank = Boolean(llmRerankEl.checked);
-        for (const key of ['llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore']) {
+        const smartRow = panel.querySelector('[data-config="llmRerankSmart"]');
+        if (smartRow) smartRow.hidden = !llmRerankEl.checked;
+        for (const key of ['llmRerankTimeoutMs', 'llmRerankMinScore']) {
             const row = panel.querySelector(`[data-config="${key}"]`);
-            if (row) row.hidden = !llmRerankEl.checked;
+            if (row) row.hidden = !(llmRerankEl.checked || ncRerankOn);
         }
     }
     const smart = panel.querySelector('[data-config-field="llmRerankSmart"]');
@@ -4725,7 +4738,7 @@ function matrixGrantForm(detail, state, factId, requested, fallback) {
           <label class="egm-meta-field">知情来源<select class="text_pole" data-grant-field="sourceType">${types.map(t =>
             `<option value="${t}" ${type === t ? 'selected' : ''}>${escapeHtml(sourceTypeLabel(t))}</option>`).join('')}</select></label>
           <label class="egm-meta-field">消息来自<select class="text_pole" data-grant-field="sourceNpc"><option value="">未指定</option>${speakerOptions(prior?.sourceNpc,selected)}</select></label>
-          <label class="egm-meta-field">可信度（0–1）<input type="number" class="text_pole" min="0" max="1" step="any" data-grant-field="confidence" value="${prior?.confidence ?? ''}" placeholder="按来源默认"></label>
+          <label class="egm-meta-field">可信度（0–1）<input type="number" class="text_pole" min="0" max="1" step="any" data-grant-field="confidence" value="${Number.isFinite(Number(prior?.confidence)) ? escapeHtml(String(prior.confidence)) : ''}" placeholder="按来源默认"></label>
           <label class="egm-meta-field">获知楼层<input type="number" class="text_pole" min="${floor}" max="${current}" step="1" data-grant-field="learnedAtMsg" value="${prior?.learnedAtMsg ?? current}"></label>
           ${prior ? '<label class="egm-meta-field">修改方式<select class="text_pole" data-grant-field="mode"><option value="replace">更正原有证词</option><option value="append">追加一次获知</option></select></label>' : ''}
         </div>
@@ -6763,9 +6776,13 @@ async function handleDataExplorerAction({ action, button }) {
             setNotice('纪要正文不能为空', 'warn');
             return ACTION_HANDLED;
         }
+        if (chronicleBusyFloors.has(floor)) return ACTION_HANDLED;
+        const startChatId = actions.getState?.()?.inspector?.chatId || '';
+        chronicleBusyFloors.add(floor);
         button.disabled = true;
         try {
             await actions.saveFloorChronicle(floor, { overview, storyTime, location, segments });
+            if ((actions.getState?.()?.inspector?.chatId || '') !== startChatId) return ACTION_HANDLED;
             chronicleEditingFloor = null;
             chronicleExpandedFloors.add(floor);
             setNotice(`✓ 已保存 #${floor} 楼纪要（已标记人工编辑）`, 'ok');
@@ -6774,6 +6791,7 @@ async function handleDataExplorerAction({ action, button }) {
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
+            chronicleBusyFloors.delete(floor);
             if (button.isConnected) button.disabled = false;
         }
         return ACTION_HANDLED;
@@ -6785,9 +6803,16 @@ async function handleDataExplorerAction({ action, button }) {
             setNotice('当前版本暂不支持删除每楼纪要', 'warn');
             return ACTION_HANDLED;
         }
+        if (chronicleBusyFloors.has(floor)) return ACTION_HANDLED;
+        if (!await confirmChange('删除每楼纪要？', `确定删除第 #${floor} 楼的原生纪要？删除后原聊天正文不受影响，可随时重新生成。`, '删除纪要')) {
+            return ACTION_HANDLED;
+        }
+        const startChatId = actions.getState?.()?.inspector?.chatId || '';
+        chronicleBusyFloors.add(floor);
         button.disabled = true;
         try {
             const ok = await actions.deleteFloorChronicle(floor);
+            if ((actions.getState?.()?.inspector?.chatId || '') !== startChatId) return ACTION_HANDLED;
             chronicleExpandedFloors.delete(floor);
             if (chronicleEditingFloor === floor) chronicleEditingFloor = null;
             setNotice(ok ? `✓ 已删除 #${floor} 楼纪要` : `未找到 #${floor} 楼纪要`, ok ? 'ok' : 'warn');
@@ -6796,6 +6821,7 @@ async function handleDataExplorerAction({ action, button }) {
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
+            chronicleBusyFloors.delete(floor);
             if (button.isConnected) button.disabled = false;
         }
         return ACTION_HANDLED;
@@ -6807,11 +6833,15 @@ async function handleDataExplorerAction({ action, button }) {
             setNotice('当前版本暂不支持重跑每楼纪要', 'warn');
             return ACTION_HANDLED;
         }
+        if (chronicleBusyFloors.has(floor)) return ACTION_HANDLED;
+        const startChatId = actions.getState?.()?.inspector?.chatId || '';
+        chronicleBusyFloors.add(floor);
         button.disabled = true;
         const prevText = button.textContent;
         button.textContent = '生成中…';
         try {
             const res = await actions.regenerateFloorChronicle(floor);
+            if ((actions.getState?.()?.inspector?.chatId || '') !== startChatId) return ACTION_HANDLED;
             if (chronicleEditingFloor === floor) chronicleEditingFloor = null;
             chronicleExpandedFloors.add(floor);
             const ok = Boolean(res && res.ok !== false && !res.error);
@@ -6821,6 +6851,7 @@ async function handleDataExplorerAction({ action, button }) {
         } catch (err) {
             setNotice(err?.message || String(err), 'error', 0);
         } finally {
+            chronicleBusyFloors.delete(floor);
             if (button.isConnected) {
                 button.disabled = false;
                 button.textContent = prevText;
@@ -8010,7 +8041,7 @@ function renderDataFactsSection(snap, q) {
           <div class="egm-data-item-title">
             <span class="egm-ta-pill is-accent">${escapeHtml(f.shortId)}</span>
             <span class="egm-ta-pill">#${f.floor >= 0 ? f.floor : '?'}</span>
-            <span class="egm-ta-pill egm-tier-pill is-${f.tier}">${escapeHtml(f.tierLabel)}</span>
+            <span class="egm-ta-pill egm-tier-pill is-${escapeHtml(f.tier)}">${escapeHtml(f.tierLabel)}</span>
             ${f.isSecret ? '<span class="egm-ta-pill is-warn">秘密</span>' : ''}
             ${f.worldVerified ? '<span class="egm-ta-pill is-info">宏观背景</span>' : ''}
             ${f.hasEmbedding ? '<span class="egm-ta-pill is-ok">已向量</span>' : ''}
@@ -8106,11 +8137,16 @@ function renderDataEpistemicSection(snap, q) {
 function renderDataCommitmentsSection(snap, q) {
     const cm = snap.commitments || {};
     const statusMap = {
+        open: ['待履行', 'is-info'],
+        progress: ['推进中', 'is-info'],
+        partial: ['部分完成', 'is-info'],
         active: ['进行中', 'is-info'],
         pending: ['进行中', 'is-info'],
         fulfilled: ['已兑现', 'is-ok'],
         resolved: ['已兑现', 'is-ok'],
+        breached: ['已违背', 'is-warn'],
         broken: ['已违背', 'is-warn'],
+        cancelled: ['已取消', ''],
         abandoned: ['已放弃', '']
     };
     const items = (cm.items || []).filter(c => dataMatchQuery(q, c.id, c.content, c.status, c.knowers, c.withNpcs, c.triggerLocation, c.triggerTime, c.triggerItems));
@@ -9693,7 +9729,7 @@ function renderLogBody(entry, judgeBusy) {
             if (Array.isArray(aiItemVerdict?.avoidTerms) && aiItemVerdict.avoidTerms.length) {
                 verdictTags.push(`<span class="egm-badge egm-fb-avoid">避雷词：${escapeHtml(aiItemVerdict.avoidTerms.join('、'))}</span>`);
             }
-            return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${currentMark}` : ''}" data-memory-kind="${memoryKind(it)}">
+            return `<div class="egm-log-fact ${it.emitted ? 'is-emitted' : 'is-dropped'} ${currentMark ? `is-marked-${escapeHtml(currentMark)}` : ''}" data-memory-kind="${memoryKind(it)}">
               <div class="egm-log-fact-top">
                 <div class="egm-log-fact-meta">
                   <span class="egm-log-rank">#${idx + 1}</span>
@@ -10264,6 +10300,9 @@ function syncPanelConfigFields(panel, state, ta, s) {
             if (ta.tierColor) {
                 taTierBadge.style.borderColor = ta.tierColor;
                 taTierBadge.style.color = ta.tierColor;
+            } else {
+                taTierBadge.style.borderColor = '';
+                taTierBadge.style.color = '';
             }
         }
     }
@@ -10317,9 +10356,12 @@ function syncPanelConfigFields(panel, state, ta, s) {
     syncField('llmRerankMinScore', String(Number(s.llmRerankMinScore) || 1.5));
     syncField('llmRerankSmart', s.llmRerankSmart !== false, true);
     syncField('llmRerankTimeoutMs', msToSecondsInput(s.llmRerankTimeoutMs, 5000));
-    for (const key of ['llmRerankSmart', 'llmRerankTimeoutMs', 'llmRerankMinScore']) {
+    const ncRerankActive = Boolean(ncEnabled && nc.llmRerank === true);
+    const smartRow = panel.querySelector('[data-config="llmRerankSmart"]');
+    if (smartRow) smartRow.hidden = s.llmRerank !== true;
+    for (const key of ['llmRerankTimeoutMs', 'llmRerankMinScore']) {
         const row = panel.querySelector(`[data-config="${key}"]`);
-        if (row) row.hidden = s.llmRerank !== true;
+        if (row) row.hidden = !(s.llmRerank === true || ncRerankActive);
     }
 }
 
@@ -10532,6 +10574,9 @@ function refreshPanel(panel, state, slice = 'all') {
             if (ta.tierColor) {
                 headerTaBadge.style.borderColor = ta.tierColor;
                 headerTaBadge.style.color = ta.tierColor;
+            } else {
+                headerTaBadge.style.borderColor = '';
+                headerTaBadge.style.color = '';
             }
         }
     }
@@ -10644,7 +10689,7 @@ function refreshPanel(panel, state, slice = 'all') {
     }
     if (activeTab === 'chronicles' && (syncAll || slice === 'chronicles' || slice === 'graph' || slice === 'settings')) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-        const editingChronInput = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-chronicles="search"], [data-chronicle-edit], [data-prompt-editor="floorChronicle"]'));
+        const editingChronInput = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-chronicles="search"], [data-chronicle-edit], [data-prompt-editor="floorChronicle"], [data-prompt-editor="chronicleRerank"]'));
         if ((!editingChronInput && chronicleEditingFloor === null && !imeComposing) || changedDataChat) {
             renderChroniclesTab();
         }
@@ -10662,7 +10707,7 @@ function refreshPanel(panel, state, slice = 'all') {
             renderLogsTab(state, logs);
         }
     }
-    if (activeTab === 'settings' && panel.querySelector('[data-fold="dataExplorer"]')?.open && (syncAll || slice === 'data' || slice === 'graph' || slice === 'settings' || slice === 'logs')) {
+    if (activeTab === 'settings' && panel.querySelector('[data-fold="dataExplorer"]')?.open && (syncAll || slice === 'data' || slice === 'chronicles' || slice === 'graph' || slice === 'settings' || slice === 'logs')) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
         const editingDataSearch = Boolean(activeEl && typeof activeEl.matches === 'function' && activeEl.matches('[data-data="search"]'));
         if ((!editingDataSearch && !imeComposing) || changedDataChat) {
@@ -10739,8 +10784,6 @@ export function openMemoryCenter(initialTab = 'memories') {
             releasePanel();
             closeRelationEditor();
             closeCommitmentEditor();
-            profileEditors.get(root()?.querySelector('[data-wb="npcProfileCard"]'))?.observer?.disconnect();
-            resetMatrixSession('');
             clearRoleWorkbench();
             matrixDetailChatId = '';
             auditReportChatId = '';

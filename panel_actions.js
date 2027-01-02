@@ -10,7 +10,7 @@ import { getContext } from '../../../extensions.js';
 import * as extensionHost from '../../../extensions.js';
 import * as hostScript from '../../../../script.js';
 import { createExtensionUpdater, installedExtension } from './extension_update.js';
-import { abortActiveRerank, chronicleHooks, floorState, guardState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
+import { abortActiveRerank, chronicleHooks, chronicleState, floorState, guardState, jobState, archiveState, buildState, panelState, promptState, scoreState, storeState, uiHooks } from './runtime_state.js';
 import { armGuardRegeneration, dismissGuardFinding } from './consistency_guard.js';
 import { syncCurrentChatGraph, ensureChatGraphSynced } from './graph_sync.js';
 import { embedder, graph, saveProviderChanges, storage } from './runtime_session.js';
@@ -48,7 +48,7 @@ import { exportGraphJson, importGraphJson } from './graph_commands.js';
 import { receiptKey } from './opening_turn.js';
 import { BACKEND_BACKUP_MAX_BYTES } from './backend_sync.js';
 import { buildPersistedDataSnapshot } from './persisted_data_view.js';
-import { exportPublicChroniclesForWorldbook, normalizeFloorChronicle, selectFloorChroniclesForRecall } from './floor_chronicles.js';
+import { clearChronicleRecallCache, exportPublicChroniclesForWorldbook, normalizeFloorChronicle, selectFloorChroniclesForRecall } from './floor_chronicles.js';
 import { checkLegacyFollowups } from './followup_tasks.js';
 import { enqueueProviderSave } from './provider_settings_save.js';
 import { calendarExtractionRules, extractionRules } from './extraction_rules.js';
@@ -59,6 +59,7 @@ import { PROFILE_REVIEW_RULES } from './profile_review.js';
 import { npcRepairRules } from './npc_repair.js';
 import {
     DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,
+    DEFAULT_CHRONICLE_RERANK_RULES,
     DEFAULT_FLOOR_CHRONICLE_RULES,
     DEFAULT_GRANT_REVIEW_RULES,
     DEFAULT_INLINE_CONSOLIDATION_TEMPLATE,
@@ -219,7 +220,9 @@ export const wandActions = {
         if (patch.enabled === false || patch.pauseBackground === true || patch.nativeChronicle?.enabled === false) {
             chronicleHooks?.abortJobs?.();
         }
-        if (patch.llmRerank === false && s.llmRerank) promptState.rerankLruCache?.clear();
+        if ((patch.llmRerank === false && s.llmRerank) || (patch.nativeChronicle?.llmRerank === false && s.nativeChronicle?.llmRerank)) {
+            promptState.rerankLruCache?.clear();
+        }
         if (patch.enabled === false) pauseRealtimeBuild();
         if (patch.realtimeBuildMode === 'inline') abortSilentJobsForChat();
         if (patch.autoJudgeRecall === false) {
@@ -955,6 +958,7 @@ export const wandActions = {
         const nc = normalizeNativeChronicleSettings(s.nativeChronicle);
         const ncActive = Boolean(nc.enabled && graph.floorSummaries?.size > 0);
         const visibleFullFloors = new Set();
+        const excludedFloors = new Set();
         if (ncActive && rawChat.length > 0) {
             const readableFloors = [];
             for (let fl = 0; fl < rawChat.length; fl++) {
@@ -962,6 +966,10 @@ export const wandActions = {
             }
             const keepStart = Math.max(0, readableFloors.length - nc.keepRecentRawFloors);
             for (let i = keepStart; i < readableFloors.length; i++) visibleFullFloors.add(readableFloors[i]);
+            for (const fl of graph.floorSummaries.keys()) {
+                const liveMsg = rawChat[fl];
+                if (!liveMsg || !graph.hasValidFloorSummary?.(fl, liveMsg)) excludedFloors.add(fl);
+            }
         }
         const chronicleMeta = {};
         const t0 = nowMs();
@@ -999,6 +1007,7 @@ export const wandActions = {
                         enabled: true,
                         querySegments: playgroundSegments,
                         cutoff: rawChat.length,
+                        ...(excludedFloors.size ? { excludedFloors } : {}),
                         maxCount: nc.recallMaxCount,
                         maxChars: nc.recallMaxChars,
                         recentBridgeCount: nc.recentBridgeCount,
@@ -1079,6 +1088,7 @@ export const wandActions = {
                 isSceneMode: false,
                 visibleFullFloors,
                 cutoff: rawChat.length,
+                ...(excludedFloors.size ? { excludedFloors } : {}),
                 factScoreByFloor,
                 maxCount: nc.recallMaxCount,
                 maxChars: nc.recallMaxChars,
@@ -1152,12 +1162,37 @@ export const wandActions = {
         const sliceLen = Math.min(rawChat.length, Number.isFinite(currentMsgId) ? currentMsgId : rawChat.length);
         const chatSlice = rawChat.slice(0, sliceLen);
         const floors = chatSlice.map((_, i) => i);
-        const recentWindow = Math.max(4, Number(s.recentWindowSize) || 16);
+        const nc = normalizeNativeChronicleSettings(s.nativeChronicle);
+        const ncActive = Boolean(nc.enabled && graph.floorSummaries?.size > 0);
+        const recentWindow = Math.max(2, Number(s.recentWindowSize) || 16);
         const rawCutoff = Math.max(0, chatSlice.length - recentWindow);
-        const cutoff = s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff;
+        const cutoff = ncActive ? 0 : (s.steppedWindow ? Math.floor(rawCutoff / 6) * 6 : rawCutoff);
         const visibleFloors = (chatSlice.length && resolvedNpc && !opts.ignoreRecentWindow && typeof computeVisibleFullFloors === 'function')
             ? computeVisibleFullFloors(chatSlice, floors, rawChat, cutoff, resolvedNpc, false, s, graph)
             : null;
+        if (ncActive && visibleFloors instanceof Set && chatSlice.length > 0) {
+            const readableIdx = [];
+            for (let i = 0; i < chatSlice.length; i++) {
+                if (chatSlice[i] && !chatSlice[i].is_system) readableIdx.push(i);
+            }
+            const olderCount = Math.max(0, readableIdx.length - nc.keepRecentRawFloors);
+            const trimmed = new Set();
+            for (let k = 0; k < olderCount; k++) {
+                const fl = readableIdx[k];
+                const row = chatSlice[fl];
+                if (!row || row.is_user) continue;
+                if (graph.hasValidFloorSummary?.(fl, row)) trimmed.add(fl);
+            }
+            for (let k = 0; k < olderCount; k++) {
+                const fl = readableIdx[k];
+                const row = chatSlice[fl];
+                if (!row?.is_user || graph.floorSummaries?.has?.(fl)) continue;
+                if (trimmed.has(fl + 1) && (!graph.coveredFloors?.has?.(fl) || graph.coveredFloors.get(fl) === floorStamp(row))) {
+                    trimmed.add(fl);
+                }
+            }
+            for (const fl of trimmed) visibleFloors.delete(fl);
+        }
         return graph.diagnoseFactRecall({
             npcId: resolvedNpc,
             target: String(opts.target || '').trim(),
@@ -1174,7 +1209,10 @@ export const wandActions = {
     dismissGuardFinding(opts = {}) {
         const cid = currentChatId();
         if (!cid) return { ok: false, error: '未打开聊天' };
-        const floor = Number.isInteger(Number(opts.floor)) ? Number(opts.floor) : null;
+        const rawFloor = opts.floor;
+        const floor = (rawFloor !== null && rawFloor !== undefined && rawFloor !== '' && Number.isInteger(Number(rawFloor)))
+            ? Number(rawFloor)
+            : null;
         const recordId = String(opts.recordId || '').trim();
         const logId = String(opts.logId || '').trim();
         dismissGuardFinding(guardState, cid, { floor, recordId });
@@ -1187,7 +1225,10 @@ export const wandActions = {
     armGuardRegenerate(opts = {}) {
         const cid = currentChatId();
         if (!cid) return { ok: false, triggered: false, error: '未打开聊天' };
-        const floor = Number.isInteger(Number(opts.floor)) ? Number(opts.floor) : null;
+        const rawFloor = opts.floor;
+        const floor = (rawFloor !== null && rawFloor !== undefined && rawFloor !== '' && Number.isInteger(Number(rawFloor)))
+            ? Number(rawFloor)
+            : null;
         const recordId = String(opts.recordId || '').trim();
         const logId = String(opts.logId || '').trim();
         const entry = logId && memoryLogStore ? memoryLogStore.getEntry(cid, logId) : null;
@@ -1827,11 +1868,17 @@ export const wandActions = {
         const res = await enqueueGraphWrite(chatId, async () => {
             const before = JSON.parse(JSON.stringify(graph.serialize()));
             try {
+                chronicleHooks?.abortJobs?.();
+                for (const key of [...(chronicleState.failures?.keys?.() || [])]) {
+                    if (key.startsWith(`${chatId}\0`)) chronicleState.failures.delete(key);
+                }
                 const imported = await importGraphJson(text, graph);
+                clearChronicleRecallCache();
                 if (!await persistCurrentGraph(chatId)) throw Error('当前聊天已切换，导入未保存');
                 return imported;
             } catch (err) {
                 graph.deserialize(before);
+                clearChronicleRecallCache();
                 throw err;
             }
         });
@@ -1856,6 +1903,10 @@ export const wandActions = {
             stopRecallJudgeJob();
             abortSilentJobsForChat(chatId);
             chronicleHooks?.abortJobs?.();
+            for (const key of [...(chronicleState.failures?.keys?.() || [])]) {
+                if (key.startsWith(`${chatId}\0`)) chronicleState.failures.delete(key);
+            }
+            clearChronicleRecallCache();
             buildState.interruptedTurns.clear();
             buildState.staleInline.clear();
             for (const [key,item] of buildState.failedSilentJobs) if (item.chatId===chatId) buildState.failedSilentJobs.delete(key);
@@ -2274,7 +2325,8 @@ export const wandActions = {
             chapterConsolidate: DEFAULT_CHAPTER_CONSOLIDATION_TEMPLATE,
             npcRepair: typeof npcRepairRules === 'string' ? npcRepairRules : '',
             recallJudge: typeof RECALL_JUDGE_RULES === 'string' ? RECALL_JUDGE_RULES : '',
-            floorChronicle: DEFAULT_FLOOR_CHRONICLE_RULES
+            floorChronicle: DEFAULT_FLOOR_CHRONICLE_RULES,
+            chronicleRerank: DEFAULT_CHRONICLE_RERANK_RULES
         };
         const customMap = normalizeCustomPrompts(s.customPrompts);
         return PROMPT_DEFINITIONS.map(def => {
@@ -2307,7 +2359,7 @@ export const wandActions = {
             next[key] = cleaned;
         }
         s.customPrompts = next;
-        if (key === 'llmRerank') promptState.rerankLruCache?.clear();
+        if (key === 'llmRerank' || key === 'chronicleRerank') promptState.rerankLruCache?.clear();
         if (key === 'recallJudge') scoreState.judgeLruCache?.clear();
         if (typeof saveSettings === 'function') {
             try { await saveSettings(); } catch { persistSettings(); }
@@ -2420,7 +2472,7 @@ export const wandActions = {
             });
             uiHooks.updateStatus?.();
             syncHaroBridgeState();
-            refreshMemoryPanel('data');
+            refreshMemoryPanel('chronicles');
             return saved;
         });
     },
@@ -2444,7 +2496,7 @@ export const wandActions = {
             }
             uiHooks.updateStatus?.();
             syncHaroBridgeState();
-            refreshMemoryPanel('data');
+            refreshMemoryPanel('chronicles');
             return ok;
         });
     },
@@ -2456,7 +2508,7 @@ export const wandActions = {
         const fn = chronicleHooks?.regenerateFloor;
         if (typeof fn !== 'function') throw Error('当前环境尚未接入每楼纪要重跑模块');
         const res = await fn(chatId, fl);
-        refreshMemoryPanel('data');
+        refreshMemoryPanel('chronicles');
         return res;
     },
     async backfillMissingChronicles() {
@@ -2465,7 +2517,7 @@ export const wandActions = {
         const fn = chronicleHooks?.backfillMissing;
         if (typeof fn !== 'function') throw Error('当前环境尚未接入缺失纪要补齐模块');
         const res = await fn(chatId);
-        refreshMemoryPanel('data');
+        refreshMemoryPanel('chronicles');
         return res;
     },
     async exportChroniclesWorldbook() {

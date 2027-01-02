@@ -6,19 +6,20 @@
 
 import { characterContinuityState } from './character_sheet.js';
 import { splitBalancedSentences, words } from './graph_primitives.js';
+import { isEdgeLeakQuarantined } from './recall_feedback.js';
 
 const COLOR_BUCKETS = [
     { group: 'silver_white', label: '银/白', re: /(?:银白|雪白|霜白|纯白|苍白|银|白|雪|霜)/u },
     { group: 'gray', label: '灰', re: /(?:银灰|灰白|烟灰|浅灰|深灰|炭灰|灰)/u },
     { group: 'black', label: '黑/乌', re: /(?:漆黑|乌黑|墨黑|玄黑|黑|乌|墨|玄)/u },
     { group: 'gold', label: '金/黄', re: /(?:淡金|浅金|暗金|金黄|灿金|琥珀|亚麻|金|黄)/u },
+    { group: 'pink', label: '粉', re: /(?:樱粉|桃粉|浅粉|粉红|粉)/u },
+    { group: 'orange', label: '橙/橘', re: /(?:橙红|橘红|橙|橘)/u },
     { group: 'red', label: '红/绯', re: /(?:酒红|暗红|绯红|朱红|赤红|火红|猩红|绛|绯|赤|红)/u },
     { group: 'blue', label: '蓝/靛', re: /(?:冰蓝|深蓝|浅蓝|蔚蓝|天蓝|海蓝|靛蓝|靛|蓝)/u },
     { group: 'green', label: '绿/碧', re: /(?:墨绿|翠绿|浅绿|深绿|碧绿|翠|碧|绿)/u },
     { group: 'purple', label: '紫', re: /(?:淡紫|深紫|暗紫|紫罗兰|薰衣草|紫)/u },
-    { group: 'brown', label: '棕/褐', re: /(?:深棕|浅棕|茶褐|栗褐|咖啡|茶色|棕|褐|栗)/u },
-    { group: 'pink', label: '粉', re: /(?:樱粉|桃粉|浅粉|粉红|粉)/u },
-    { group: 'orange', label: '橙/橘', re: /(?:橙红|橘红|橙|橘)/u }
+    { group: 'brown', label: '棕/褐', re: /(?:深棕|浅棕|茶褐|栗褐|咖啡|茶色|棕|褐|栗)/u }
 ];
 
 // Close shades that authors often interchange in narrative prose.
@@ -33,8 +34,8 @@ const COMPATIBLE_COLOR_PAIRS = new Set([
     'red|pink'
 ]);
 
-const HAIR_COLOR_RE = /(银白|雪白|霜白|纯白|银灰|灰白|烟灰|漆黑|乌黑|墨黑|淡金|浅金|暗金|金黄|亚麻|酒红|暗红|绯红|朱红|赤红|冰蓝|深蓝|浅蓝|蔚蓝|墨绿|翠绿|浅绿|碧绿|淡紫|深紫|暗紫|深棕|浅棕|茶褐|樱粉|桃粉|橙红|橘红|[银白灰黑乌墨玄金黄红赤绯蓝靛绿翠碧紫棕褐栗粉橙橘])(?:色的?)?(?:长发|短发|卷发|直发|碎发|发丝|发梢|发尾|鬓发|头发|马尾|发辫|刘海|秀发|发)/gu;
-const EYE_COLOR_RE = /(银白|雪白|银灰|灰白|烟灰|漆黑|乌黑|墨黑|淡金|浅金|暗金|金黄|琥珀|酒红|暗红|绯红|朱红|赤红|冰蓝|深蓝|浅蓝|蔚蓝|墨绿|翠绿|浅绿|碧绿|淡紫|深紫|暗紫|深棕|浅棕|茶褐|樱粉|桃粉|橙红|橘红|[银白灰黑乌墨金黄红赤绯蓝靛绿翠碧紫棕褐栗粉橙橘])(?:色的?)?(?:双瞳|眼瞳|瞳孔|眼眸|双眸|眸子|眼珠|虹膜|瞳|眸|眼)/gu;
+const HAIR_COLOR_RE = /(银白|雪白|霜白|纯白|银灰|灰白|烟灰|漆黑|乌黑|墨黑|淡金|浅金|暗金|金黄|亚麻|酒红|暗红|绯红|朱红|赤红|冰蓝|深蓝|浅蓝|蔚蓝|墨绿|翠绿|浅绿|碧绿|淡紫|深紫|暗紫|深棕|浅棕|茶褐|樱粉|桃粉|粉红|橙红|橘红|[银白灰黑乌墨玄金黄红赤绯蓝靛绿翠碧紫棕褐栗粉橙橘])(?:色的?)?(?:长发|短发|卷发|直发|碎发|发丝|发梢|发尾|鬓发|头发|马尾|发辫|刘海|秀发|发)/gu;
+const EYE_COLOR_RE = /(银白|雪白|银灰|灰白|烟灰|漆黑|乌黑|墨黑|淡金|浅金|暗金|金黄|琥珀|酒红|暗红|绯红|朱红|赤红|冰蓝|深蓝|浅蓝|蔚蓝|墨绿|翠绿|浅绿|碧绿|淡紫|深紫|暗紫|深棕|浅棕|茶褐|樱粉|桃粉|粉红|橙红|橘红|[银白灰黑乌墨金黄红赤绯蓝靛绿翠碧紫棕褐栗粉橙橘])(?:色的?)?(?:双瞳|眼瞳|瞳孔|眼眸|双眸|眸子|眼珠|虹膜|瞳|眸|眼)/gu;
 const HAIR_EXEMPT_RE = /染(?:了|成|过|发|红|黑|白|金|蓝)?|血染|沾染|假发|漂白|褪色|美瞳|隐形眼镜|瞳片|变色|曾经|从前|当年|以前|小时候|年少|仿佛|似乎|像是|宛如|灯光下|烛光下|月光下|阳光下|逆光|阴影里|光影|映成|映得|白了头|一夜白头|苍老|易容|伪装|化妆|遮住|看不清/u;
 
 const ITEM_USE_RE = /(?:掏出|拿出|摸出|取出|递出|递给|举起|亮出|挥舞|拔出|抽出|翻出|出示|展示|打开了?|解开了?|插进|插入|紧握着?|攥着|握着|手里拿着|手中拿着|腰间解下|从(?:怀里|怀中|袖中|袖里|口袋|衣袋|包里|腰间|身上)(?:掏|拿|摸|取)出)/u;
@@ -534,7 +535,7 @@ export function checkReplyConsistency(graph, {
                 const chunks = [];
                 if (edges) {
                     for (const [fid, edge] of edges) {
-                        if (!edge || edge.forgotten || edge.confidence === 0 || edge.leakQuarantined) continue;
+                        if (!edge || edge.forgotten || edge.confidence === 0 || isEdgeLeakQuarantined(edge)) continue;
                         const f = graph.facts?.get(fid);
                         if (!f || f.isSecret || graph.isFactSourceDeleted?.(f) || f.messageId > baselineFloor) continue;
                         chunks.push(f.content || '');
@@ -553,9 +554,11 @@ export function checkReplyConsistency(graph, {
                 const knownPublic = getKnownPublicText(speakerId);
 
                 for (const fact of secretFacts) {
-                    // Check if speaker has ANY valid edge (including HEARSAY / INFERRED / RUMOR) at current floor.
-                    const edge = graph._evidenceAt?.(speakerId, fact.id, floor) || graph.knowledgeEdges?.get(speakerId)?.get(fact.id);
-                    if (edge && !edge.forgotten && edge.confidence !== 0 && !edge.leakQuarantined) continue;
+                    // Check if speaker has ANY valid edge (including HEARSAY / INFERRED / RUMOR) at <= floor.
+                    const edge = typeof graph._evidenceAt === 'function'
+                        ? graph._evidenceAt(speakerId, fact.id, floor)
+                        : graph.knowledgeEdges?.get(speakerId)?.get(fact.id);
+                    if (edge && !edge.forgotten && edge.confidence !== 0 && !isEdgeLeakQuarantined(edge)) continue;
 
                     let tokens = tokensByFact.get(fact.id);
                     if (!tokens) {
@@ -653,7 +656,7 @@ export function storeGuardRecord(guardState, chatId, record) {
     if (!guardState || !chatId || !record || !Array.isArray(record.findings)) return null;
     const dismissed = guardState.dismissedKeys?.get(chatId);
     const activeFindings = dismissed?.size
-        ? record.findings.filter(f => f && !dismissed.has(f.id))
+        ? record.findings.filter(f => f && !dismissed.has(f.id) && !dismissed.has(`${record.floor}:${f.id}`))
         : record.findings.filter(Boolean);
     if (!activeFindings.length) return null;
 
@@ -665,6 +668,7 @@ export function storeGuardRecord(guardState, chatId, record) {
         floor: record.floor,
         stamp: record.stamp || '',
         swipe: record.swipe ?? 0,
+        ...(record.logId ? { logId: record.logId } : {}),
         findings: activeFindings,
         createdAt: record.createdAt || Date.now(),
         consumed: false,
@@ -683,6 +687,22 @@ export function invalidateGuardRecords(guardState, chatId, { floor = null, minFl
         const af = guardState.armedRegenHint.floor;
         if (all || (Number.isInteger(floor) && af === floor) || (Number.isInteger(minFloor) && af >= minFloor)) {
             guardState.armedRegenHint = null;
+        }
+    }
+    const dismissedSet = guardState.dismissedKeys?.get(chatId);
+    if (dismissedSet?.size) {
+        if (all) {
+            guardState.dismissedKeys.delete(chatId);
+        } else {
+            for (const key of [...dismissedSet]) {
+                const colon = key.indexOf(':');
+                const kFloor = colon > 0 ? Number(key.slice(0, colon)) : NaN;
+                if (!Number.isInteger(kFloor)) continue;
+                if ((Number.isInteger(floor) && kFloor === floor) || (Number.isInteger(minFloor) && kFloor >= minFloor)) {
+                    dismissedSet.delete(key);
+                }
+            }
+            if (!dismissedSet.size) guardState.dismissedKeys.delete(chatId);
         }
     }
     const list = guardState.findingsByChat?.get(chatId);

@@ -268,7 +268,7 @@ function makeMockStorage() {
         presetVersion: '1.4.1.2',
         historyFloors: 5,
         busy: false,
-        modules: { haroMemory: true, timeline: true, pendingLedger: true }
+        modules: { haroMemory: true, timeline: true, pendingLedger: true, historyWindow: true }
     };
 
     function jquery(arg) {
@@ -365,8 +365,15 @@ function makeMockStorage() {
 
     // Trigger recall -> verify compact rules + P1-3 division note + runnerUpCandidates captured
     await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
-    assert.ok(prompts.get('epistemic_graph_rag_build').includes('摘要分工'), 'P1-3: patched TRANS-AM build prompt must include <ta_record>/<ta_graph_delta> division');
+    assert.ok(prompts.get('epistemic_graph_rag_build').includes('摘要分工'), 'P1-3: patched TRANS-AM build prompt must include <ta_record>/<ta_graph_delta> division when historyWindow is enabled');
     assert.ok(prompts.get('epistemic_graph_rag').includes('【知情锚定】：'), 'P1-5: TRANS-AM online must use compact epistemic footer');
+
+    // Verify historyWindow=false omits <ta_record> division note, then restore
+    mockBridge.modules.historyWindow = false;
+    await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
+    assert.ok(prompts.get('epistemic_graph_rag_build').includes('逐场核对') && !prompts.get('epistemic_graph_rag_build').includes('摘要分工'), 'historyWindow=false must omit <ta_record> division note');
+    mockBridge.modules.historyWindow = true;
+    await sandbox.epistemicGraphInterceptor(context.chat.map(m => ({ ...m })), 8192, () => {}, 'normal');
 
     // Simulate reply arrival -> replyExcerpt attached to recall log
     context.chat.push({ is_user: false, name: '沈星', mes: '沈星低声说：“青铜玉佩就在书房暗格里。”' });

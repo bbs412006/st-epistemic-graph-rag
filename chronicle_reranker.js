@@ -281,7 +281,7 @@ export async function rerankChronicleShortlistWithLlm({
     const cacheKey = `${chatId || 'global'}::chronicle::${activeLabel || 'scene'}::${digest}`;
 
     const checkCurrent = (activeSignal) => {
-        if (signal?.aborted || activeSignal?.aborted) throw makeAbortError();
+        if (activeSignal ? activeSignal.aborted : signal?.aborted) throw makeAbortError();
         if (!isCurrent()) throw Object.assign(new Error('Expired chronicle rerank view'), { reason: 'stale' });
     };
 

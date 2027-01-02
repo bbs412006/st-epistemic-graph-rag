@@ -1,5 +1,5 @@
 // Haro runtime · Durable extraction receipts, retry policy and deferred work.
-import { archiveState, buildState, floorState, jobState, profileHooks, recoveryHooks, scoreHooks, scoreState, storeState } from './runtime_state.js';
+import { archiveState, buildState, chronicleHooks, chronicleState, floorState, jobState, profileHooks, recoveryHooks, scoreHooks, scoreState, storeState } from './runtime_state.js';
 import { bindTurnConfig, buildRoute, currentChatId, currentStoryFilter, getSettings } from './runtime_config.js';
 import { graph } from './runtime_session.js';
 import { getContext } from '../../../extensions.js';
@@ -129,10 +129,21 @@ export function stageSilentRecovery(source, settings = getSettings()) {
     return true;
 }
 export function forgetPendingTurn(floor) {
+    const cid = currentChatId();
     buildState.interruptedTurns.delete(floor);
     buildState.profileBacklog.delete(floor);
-    buildState.failedSilentJobs.delete(currentChatId() + ':' + floor);
-    abortSilentJobsForChat(currentChatId(), floor);
+    buildState.failedSilentJobs.delete(cid + ':' + floor);
+    abortSilentJobsForChat(cid, floor);
+    if (cid) {
+        chronicleState.pendingFloors?.delete?.(`${cid}:${floor}`);
+        const failPrefix = `${cid}\0${floor}\0`;
+        for (const key of [...(chronicleState.failures?.keys?.() || [])]) {
+            if (key.startsWith(failPrefix)) chronicleState.failures.delete(key);
+        }
+        if (chronicleState.running && chronicleState.activeFloor === floor) {
+            try { chronicleState.controller?.abort?.(); } catch { /* ignore */ }
+        }
+    }
 }
 export function rejectInline(floor, msg, allSwipes = false) {
     const hashes = buildState.staleInline.get(floor) || new Set();
@@ -176,6 +187,22 @@ export function abortSilentJobsForChat(chatId, floorIndex = null) {
         if (chatId && entry.chatId !== chatId) continue;
         if (Number.isInteger(floorIndex) && entry.floor !== floorIndex) continue;
         buildState.deferredSilentJobs.delete(key);
+    }
+    if (chronicleState.pendingFloors?.size) {
+        for (const [key, entry] of [...chronicleState.pendingFloors.entries()]) {
+            if (chatId && entry.chatId !== chatId) continue;
+            if (Number.isInteger(floorIndex) && entry.floor !== floorIndex) continue;
+            chronicleState.pendingFloors.delete(key);
+        }
+    }
+    if (chronicleState.failures?.size && chatId) {
+        const prefix = Number.isInteger(floorIndex) ? `${chatId}\0${floorIndex}\0` : `${chatId}\0`;
+        for (const key of [...chronicleState.failures.keys()]) {
+            if (key.startsWith(prefix)) chronicleState.failures.delete(key);
+        }
+    }
+    if (!Number.isInteger(floorIndex) && (!chatId || chatId === currentChatId())) {
+        try { chronicleHooks.abortJobs?.(); } catch { /* ignore */ }
     }
 }
 
@@ -274,5 +301,43 @@ export function reconcileSilentJobs(ctx, plan) {
         }
     }
     for (const job of failures) buildState.failedSilentJobs.set(job.chatId + ':' + job.floor, job);
+    // Abort in-flight chronicle jobs and remap/drop queued chronicle floors & failure entries after floor shift/truncation.
+    const cid = ctx?.chatId || '';
+    if (cid) {
+        if (chronicleState.running || chronicleState.backfillRunning) {
+            try { chronicleHooks.abortJobs?.(); } catch { /* ignore */ }
+        }
+        if (chronicleState.pendingFloors?.size) {
+            const remappedPending = [];
+            for (const [key, entry] of [...chronicleState.pendingFloors.entries()]) {
+                if (entry.chatId !== cid) continue;
+                chronicleState.pendingFloors.delete(key);
+                const nextFloor = plan.exact
+                    ? (removed.has(entry.floor) ? -1 : entry.floor - plan.deleted.filter(i => i < entry.floor).length)
+                    : (entry.floor >= plan.firstDiffIdx ? -1 : entry.floor);
+                if (nextFloor >= 0) remappedPending.push({ ...entry, floor: nextFloor });
+            }
+            for (const entry of remappedPending) {
+                chronicleState.pendingFloors.set(`${entry.chatId}:${entry.floor}`, entry);
+            }
+        }
+        if (chronicleState.failures?.size) {
+            const prefix = `${cid}\0`;
+            const remappedFailures = [];
+            for (const [key, count] of [...chronicleState.failures.entries()]) {
+                if (!key.startsWith(prefix)) continue;
+                chronicleState.failures.delete(key);
+                const parts = key.split('\0');
+                const oldFloor = Number(parts[1]);
+                const stamp = parts.slice(2).join('\0');
+                if (!Number.isInteger(oldFloor)) continue;
+                const nextFloor = plan.exact
+                    ? (removed.has(oldFloor) ? -1 : oldFloor - plan.deleted.filter(i => i < oldFloor).length)
+                    : (oldFloor >= plan.firstDiffIdx ? -1 : oldFloor);
+                if (nextFloor >= 0) remappedFailures.push([`${cid}\0${nextFloor}\0${stamp}`, count]);
+            }
+            for (const [k, v] of remappedFailures) chronicleState.failures.set(k, v);
+        }
+    }
     return retry;
 }

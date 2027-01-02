@@ -263,8 +263,16 @@ export function setFactMemoryTier(graph, factId, tier) {
     const fact = graph?.resolveFactRef ? graph.resolveFactRef(factId) : graph?.facts?.get(factId);
     if (!fact) return false;
     if (!tier || tier === 'auto') {
+        let changed = false;
         if (fact.memoryTier) {
+            if (fact.memoryTier === 'core' && fact._tierSetCore) {
+                fact.isCore = false;
+            }
             delete fact.memoryTier;
+            delete fact._tierSetCore;
+            changed = true;
+        }
+        if (changed) {
             graph.graphVersion++;
             graph._episodeCache?.clear?.();
             return true;
@@ -274,8 +282,13 @@ export function setFactMemoryTier(graph, factId, tier) {
     if (!MEMORY_TIERS.includes(tier)) return false;
     fact.memoryTier = tier;
     if (tier !== 'transient' && fact.compacted) delete fact.compacted;
-    if (tier === 'core' && !fact.isCore) fact.isCore = true;
-    else if (tier !== 'core' && fact.isCore) fact.isCore = false;
+    if (tier === 'core' && !fact.isCore) {
+        fact.isCore = true;
+        fact._tierSetCore = true;
+    } else if (tier !== 'core') {
+        if (fact.isCore) fact.isCore = false;
+        delete fact._tierSetCore;
+    }
     graph.graphVersion++;
     graph._episodeCache?.clear?.();
     return true;

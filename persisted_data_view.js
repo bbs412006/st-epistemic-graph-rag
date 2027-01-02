@@ -8,7 +8,9 @@ const SOURCE_TYPE_LABELS = {
     WITNESS: '亲眼目击',
     TOLD: '当面告知',
     HEARSAY: '间接转述',
+    INFERRED: '线索推测',
     INFERENCE: '线索推测',
+    RUMOR_FALSE: '传闻谣言',
     RUMOR: '传闻谣言',
     WORLD: '世界常识',
     MANUAL: '手动授予',
@@ -18,8 +20,35 @@ const SOURCE_TYPE_LABELS = {
 const IMPORTANCE_LABELS = {
     core: '核心记忆',
     long: '长期记忆',
+    long_term: '长期记忆',
     stage: '阶段记忆',
-    temp: '临时细节'
+    episodic: '阶段记忆',
+    temp: '临时细节',
+    transient: '临时细节'
+};
+
+const MEMORY_TIER_TO_BUCKET = {
+    core: 'core',
+    long_term: 'long',
+    long: 'long',
+    episodic: 'stage',
+    stage: 'stage',
+    transient: 'temp',
+    temp: 'temp'
+};
+
+const BELIEF_STANCE_LABELS = {
+    aware: '知晓',
+    unaware: '不知情',
+    pretending: '装作不知',
+    unsure: '不确定',
+    suspected_knowing: '疑似知情'
+};
+
+const LEAK_KIND_STATUS_LABELS = {
+    leak: '已自动隔离',
+    stale_link: '过时已关联',
+    noise_merge: '冗余已合并'
 };
 
 const BUILD_MODE_LABELS = {
@@ -123,7 +152,7 @@ function buildActorsSection(graph) {
                     forgottenCount++;
                 } else {
                     heldCount++;
-                    if (edge?.sourceType === 'RUMOR' || edge?.distortedContent) rumorCount++;
+                    if (edge?.sourceType === 'RUMOR' || edge?.sourceType === 'RUMOR_FALSE' || edge?.distortedContent) rumorCount++;
                 }
             }
         }
@@ -279,7 +308,12 @@ function buildFactsAndEventsSection(graph) {
     for (const [id, fact] of graph?.facts?.entries() || []) {
         if (!fact || typeof fact !== 'object') continue;
         const deleted = Boolean(fact.sourceDeleted || graph.isFactSourceDeleted?.(fact));
-        const tier = ['core', 'long', 'stage', 'temp'].includes(fact.importance) ? fact.importance : 'stage';
+        const rawTier = (typeof fact.memoryTier === 'string' && MEMORY_TIER_TO_BUCKET[fact.memoryTier])
+            ? MEMORY_TIER_TO_BUCKET[fact.memoryTier]
+            : (typeof graph?.classifyMemoryTier === 'function'
+                ? (MEMORY_TIER_TO_BUCKET[graph.classifyMemoryTier(fact)] || 'stage')
+                : (MEMORY_TIER_TO_BUCKET[fact.importance] || (fact.isCore ? 'core' : 'stage')));
+        const tier = ['core', 'long', 'stage', 'temp'].includes(rawTier) ? rawTier : 'stage';
         if (!deleted) tierCounts[tier] = (tierCounts[tier] || 0) + 1;
         if (fact.isSecret && !deleted) secretCount++;
         const hasEmbedding = Boolean(fact.embedding && fact.embedding.length);
@@ -372,7 +406,7 @@ function buildEpistemicSection(graph) {
                 const st = edge.sourceType || 'ACTOR';
                 sourceCounts[st] = (sourceCounts[st] || 0) + 1;
             }
-            const distorted = Boolean(edge.distortedContent);
+            const distorted = Boolean(edge.distortedContent || edge.sourceType === 'RUMOR_FALSE');
             if (distorted && !revoked) distortedEdgeCount++;
             edges.push({
                 npcId,
@@ -395,29 +429,39 @@ function buildEpistemicSection(graph) {
 
     const beliefs = (Array.isArray(graph?.beliefObservations) ? graph.beliefObservations : []).map(b => {
         const fact = b?.factId ? graph.facts?.get(b.factId) : null;
+        const ownerId = b?.npcId || b?.owner || '';
+        const targetId = b?.targetNpcId || b?.target || '';
+        const rawState = b?.stance || b?.state || b?.believes || '';
+        const floor = Number.isInteger(b?.observedAtMsg)
+            ? b.observedAtMsg
+            : (Number.isInteger(b?.floor) ? b.floor : (Number.isInteger(b?.messageId) ? b.messageId : -1));
         return {
-            owner: graph.npcs?.get(b.owner)?.name || b.owner || '',
-            target: graph.npcs?.get(b.target)?.name || b.target || '',
-            factId: b.factId || '',
-            factContent: clip(fact?.content || b.factId || '', 180),
-            state: b.state || b.believes || '',
-            floor: Number.isInteger(b.floor) ? b.floor : (Number.isInteger(b.messageId) ? b.messageId : -1),
-            basis: clip(b.quote || b.basis || '', 160)
+            owner: graph.npcs?.get(ownerId)?.name || ownerId,
+            target: graph.npcs?.get(targetId)?.name || targetId,
+            factId: b?.factId || '',
+            factContent: clip(fact?.content || b?.factId || '', 180),
+            state: BELIEF_STANCE_LABELS[rawState] || rawState,
+            floor,
+            basis: clip(b?.evidence || b?.quote || b?.basis || '', 160)
         };
     }).sort((a, b) => b.floor - a.floor);
 
     const leakCorrections = [...(graph?.autoLeakCorrections?.entries() || [])].map(([key, rec]) => {
         const fact = rec?.factId ? graph.facts?.get(rec.factId) : null;
+        const floor = Number.isInteger(rec?.factFloor)
+            ? rec.factFloor
+            : (Number.isInteger(rec?.flagFloor) ? rec.flagFloor : (Number.isInteger(rec?.floor) ? rec.floor : -1));
+        const status = rec?.status || LEAK_KIND_STATUS_LABELS[rec?.kind] || (rec?.reverted ? 'reverted' : 'revoked');
         return {
             key,
             npcId: rec?.npcId || '',
             npcName: graph.npcs?.get(rec?.npcId)?.name || rec?.npcId || '',
             factId: rec?.factId || '',
-            factContent: clip(fact?.content || '', 180),
-            status: rec?.status || (rec?.reverted ? 'reverted' : 'revoked'),
-            floor: Number.isInteger(rec?.floor) ? rec.floor : -1,
-            reason: clip(rec?.reason || '', 180),
-            at: Number(rec?.updatedAt || rec?.createdAt) || 0
+            factContent: clip(fact?.content || rec?.content || '', 180),
+            status,
+            floor,
+            reason: clip(rec?.reviewReason || rec?.reason || '', 180),
+            at: Number(rec?.ts || rec?.updatedAt || rec?.createdAt) || 0
         };
     }).sort((a, b) => b.at - a.at);
 
@@ -440,27 +484,31 @@ function buildEpistemicSection(graph) {
 }
 
 function buildCommitmentsSection(graph) {
+    const activeStatuses = new Set(['open', 'progress', 'partial', 'active', 'pending']);
+    const resolvedStatuses = new Set(['fulfilled', 'resolved']);
     const items = [...(graph?.commitments?.values() || [])].map(c => ({
         id: c.id || '',
         content: clip(c.content || '', 300),
-        status: c.status || 'active',
+        status: c.status || 'open',
         knowers: (Array.isArray(c.knowers) ? c.knowers : []).map(id => graph.npcs?.get(id)?.name || id),
         withNpcs: (Array.isArray(c.withNpcs) ? c.withNpcs : []).map(id => graph.npcs?.get(id)?.name || id),
         triggerLocation: c.triggerLocation || '',
         triggerTime: c.triggerTime || '',
         triggerItems: Array.isArray(c.triggerItems) ? [...c.triggerItems] : [],
-        prerequisiteFacts: Array.isArray(c.prerequisiteFactIds) ? [...c.prerequisiteFactIds] : [],
+        prerequisiteFacts: Array.isArray(c.prerequisites) && c.prerequisites.length
+            ? [...c.prerequisites]
+            : (Array.isArray(c.prerequisiteFactIds) ? [...c.prerequisiteFactIds] : []),
         createdAtMsg: Number.isInteger(c.createdAtMsg) ? c.createdAtMsg : -1,
         resolvedAtMsg: Number.isInteger(c.resolvedAtMsg) ? c.resolvedAtMsg : null,
         factId: c.factId || ''
     })).sort((a, b) => {
-        const order = { active: 0, pending: 0, fulfilled: 1, resolved: 1, broken: 2, abandoned: 2 };
+        const order = { open: 0, progress: 0, partial: 0, active: 0, pending: 0, fulfilled: 1, resolved: 1, breached: 2, cancelled: 2, broken: 2, abandoned: 2 };
         return (order[a.status] ?? 3) - (order[b.status] ?? 3) || b.createdAtMsg - a.createdAtMsg;
     });
     return {
         total: items.length,
-        activeCount: items.filter(i => i.status === 'active' || i.status === 'pending').length,
-        resolvedCount: items.filter(i => i.status === 'fulfilled' || i.status === 'resolved').length,
+        activeCount: items.filter(i => activeStatuses.has(i.status)).length,
+        resolvedCount: items.filter(i => resolvedStatuses.has(i.status)).length,
         items
     };
 }

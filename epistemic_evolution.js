@@ -250,7 +250,7 @@ export function collectOpenEpistemicQuestions(graph, npcId, selectedFacts = [], 
 
     for (const item of selectedFacts) {
         if (notes.length >= maxItems) break;
-        const arc = item.epistemicArc || (Number.isFinite(maxFloor) ? summarizeEpistemicArc(graph, npcId, item.factId, maxFloor) : null);
+        const arc = item.epistemicArc || ((Number.isFinite(maxFloor) || maxFloor === Infinity) ? summarizeEpistemicArc(graph, npcId, item.factId, maxFloor) : null);
         if (arc?.openQuestions?.length) {
             push(arc.openQuestions[0]);
         }

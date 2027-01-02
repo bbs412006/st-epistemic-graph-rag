@@ -31,7 +31,7 @@ function nativeChronicleRecentStart(rows, count, settings) {
 // Count real ST rows, including hidden rows, exactly as the preset does.
 // When TRANS-AM's ta-history-window is off (or yielded to Haro native chronicles),
 // use Haro's keepRecentRawFloors so recent continuity protection stays active.
-export function recentNarrativeStart(presence, rows, type, settings) {
+export function recentNarrativeStart(presence, rows, type, settings, targetGraph = graph) {
     if (!Array.isArray(rows) || !presence) return null;
     const tail = rows.at(-1);
     const replacing = (type === 'swipe' || type === 'regenerate') && tail && !tail.is_user && !tail.is_system;
@@ -44,7 +44,7 @@ export function recentNarrativeStart(presence, rows, type, settings) {
         presence.historyFloors > 0
     );
     const nativeChronicleEnabled = Boolean(settings?.nativeChronicle && settings.nativeChronicle.enabled !== false);
-    const haroOwnsChronicleWindow = nativeChronicleEnabled && (graph?.floorSummaries?.size || 0) > 0;
+    const haroOwnsChronicleWindow = nativeChronicleEnabled && (targetGraph?.floorSummaries?.size || 0) > 0;
     if (hasPresetWindow && !haroOwnsChronicleWindow) {
         try {
             const first = presence.recentWindowStart(count);
@@ -52,7 +52,7 @@ export function recentNarrativeStart(presence, rows, type, settings) {
             return first;
         } catch { return null; } // e.g. a preset was unloaded during generation
     }
-    if (presence.patched && haroOwnsChronicleWindow && (!presence.historyWindowEnabled || hasPresetWindow)) {
+    if (presence.patched && haroOwnsChronicleWindow) {
         return nativeChronicleRecentStart(rows, count, settings);
     }
     return null;

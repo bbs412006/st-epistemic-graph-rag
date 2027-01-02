@@ -20,6 +20,8 @@ export function setDomMessageGhost(floor, hidden) {
 export async function syncGhostHiddenFloors(ctx = getContext(), { save = true } = {}) {
     const s = getSettings();
     if (!s.enabled || !s.autoHideCoveredFloors || transamWindowCoordinated(ctx,s)) return [];
+    // Native Per-Floor Chronicles NEVER mutate msg.is_system; chat rows stay 100% visible.
+    if (s.nativeChronicle?.enabled !== false && graph?.floorSummaries instanceof Map && graph.floorSummaries.size > 0) return [];
     const presence = detectTransAmPresence(ctx, globalThis);
     if (!presence.live && presence.detected) return [];
     if (!ctx?.chatId || ctx.chatId !== storeState.activeGraphChatId || !Array.isArray(ctx.chat)) return [];

@@ -466,6 +466,7 @@ export function deserializeAutoLeakCorrections(raw) {
             shortId: typeof r.shortId === 'string' ? r.shortId : r.factId,
             content: typeof r.content === 'string' ? r.content.slice(0, 140) : '',
             factFloor: Number.isInteger(r.factFloor) ? r.factFloor : 0,
+            ...(Number.isInteger(r.targetFloor) ? { targetFloor: r.targetFloor } : {}),
             flagFloor: Number.isInteger(r.flagFloor) ? r.flagFloor : 0,
             reason: typeof r.reason === 'string' ? r.reason.slice(0, 120) : '',
             reviewReason: typeof r.reviewReason === 'string' ? r.reviewReason.slice(0, 140) : '',
@@ -490,8 +491,13 @@ export function rollbackAutoLeakCorrectionsAtFloor(graph, floorIndex) {
         if (rec.factFloor === floorIndex) {
             graph.autoLeakCorrections.delete(k);
             count++;
-        } else if (rec.flagFloor === floorIndex) {
+        } else if (rec.flagFloor === floorIndex || (Number.isInteger(rec.targetFloor) && rec.targetFloor === floorIndex)) {
+            const isTargetStale = rec.kind === 'stale_link' && rec.targetFloor === floorIndex;
             undoAutoLeakCorrection(graph, rec.npcId, rec.factId);
+            if (isTargetStale) {
+                const oldFact = graph.facts?.get?.(rec.factId);
+                if (oldFact && !oldFact.supersededBy) oldFact.supersededBy = null;
+            }
             count++;
         }
     }
@@ -503,11 +509,17 @@ export function shiftAutoLeakCorrectionsAfterDelete(graph, deletedIndex) {
     for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
         if (rec.factFloor === deletedIndex) {
             graph.autoLeakCorrections.delete(k);
-        } else if (rec.flagFloor === deletedIndex) {
+        } else if (rec.flagFloor === deletedIndex || (Number.isInteger(rec.targetFloor) && rec.targetFloor === deletedIndex)) {
+            const isTargetStale = rec.kind === 'stale_link' && rec.targetFloor === deletedIndex;
             undoAutoLeakCorrection(graph, rec.npcId, rec.factId);
+            if (isTargetStale) {
+                const oldFact = graph.facts?.get?.(rec.factId);
+                if (oldFact && !oldFact.supersededBy) oldFact.supersededBy = null;
+            }
         } else {
             if (rec.factFloor > deletedIndex) rec.factFloor--;
             if (rec.flagFloor > deletedIndex) rec.flagFloor--;
+            if (Number.isInteger(rec.targetFloor) && rec.targetFloor > deletedIndex) rec.targetFloor--;
             for (const item of rec.restorableEdges || []) {
                 if (item?.edge && Number.isInteger(item.edge.learnedAtMsg) && item.edge.learnedAtMsg > deletedIndex) {
                     item.edge.learnedAtMsg--;
@@ -522,8 +534,13 @@ export function truncateAutoLeakCorrectionsFromFloor(graph, minFloor) {
     for (const [k, rec] of [...graph.autoLeakCorrections.entries()]) {
         if (rec.factFloor >= minFloor) {
             graph.autoLeakCorrections.delete(k);
-        } else if (rec.flagFloor >= minFloor) {
+        } else if (rec.flagFloor >= minFloor || (Number.isInteger(rec.targetFloor) && rec.targetFloor >= minFloor)) {
+            const isTargetStale = rec.kind === 'stale_link' && rec.targetFloor >= minFloor;
             undoAutoLeakCorrection(graph, rec.npcId, rec.factId);
+            if (isTargetStale) {
+                const oldFact = graph.facts?.get?.(rec.factId);
+                if (oldFact && !oldFact.supersededBy) oldFact.supersededBy = null;
+            }
         }
     }
 }

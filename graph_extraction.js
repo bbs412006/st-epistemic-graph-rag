@@ -29,7 +29,7 @@ import { DEFAULT_CHRONICLE_PROMPT_RULES, buildCombinedChronicleInstruction, pars
 import { formatRosterHints, hydrateSentenceAnchors, indexSentences, scanFloorRosterHints } from './sentence_anchor.js';
 import { archiveState, buildState, chronicleHooks, guardState, panelState, profileHooks, promptState, recoveryHooks, scoreState, storeState, syncHooks, uiHooks } from './runtime_state.js';
 import { checkReplyConsistency, invalidateGuardRecords, storeGuardRecord } from './consistency_guard.js';
-import { apiDiagnosticLines, apiFlowFields, beginLiveOp, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
+import { apiDiagnosticLines, apiFlowFields, beginLiveOp, memoryLogStore, noteTurnTimeout, nowMs, recordMarkupReport, reportCounts, silentFailureReason, traceFlow, turnDiagnostics } from './diagnostics.js';
 import { backgroundSuspended, boundedTurnWait, createLinkedAbort, notifyTurnWaiters, queueTurnTask, rubyBusy } from './turn_lifecycle.js';
 import { abortSilentJobsForChat, buildConnectionPaused, cachePart, recordSilentFailure, retryLabels } from './task_recovery.js';
 import { enqueueGraphWrite, persistCurrentGraph } from './graph_commit.js';
@@ -44,6 +44,39 @@ function hasNonTavernChronicleApi(settings) {
         return false;
     };
     return ready(settings.analysisApi) || ready(settings.summaryApi);
+}
+
+function remapChronicleFactIds(chronicle, idMap, targetGraph, floor) {
+    if (!chronicle || !Array.isArray(chronicle.segments) || !chronicle.segments.length) return chronicle;
+    let changed = false;
+    const segments = chronicle.segments.map(seg => {
+        if (!seg || !Array.isArray(seg.factIds) || !seg.factIds.length) return seg;
+        const mapped = [];
+        const seen = new Set();
+        for (const raw of seg.factIds) {
+            const key = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim();
+            if (!key) continue;
+            let next = idMap?.get?.(key) || '';
+            if (!next && targetGraph?.facts?.has?.(key)) {
+                const f = targetGraph.facts.get(key);
+                if (!Number.isInteger(floor) || f?.messageId === floor) next = key;
+            }
+            if (!next && typeof targetGraph?.resolveFactRef === 'function') {
+                const f = targetGraph.resolveFactRef(key);
+                if (f && (!Number.isInteger(floor) || f.messageId === floor)) next = f.id;
+            }
+            const finalId = next || key;
+            if (finalId !== key) changed = true;
+            if (!seen.has(finalId)) {
+                seen.add(finalId);
+                mapped.push(finalId);
+            } else {
+                changed = true;
+            }
+        }
+        return { ...seg, factIds: mapped };
+    });
+    return changed ? { ...chronicle, segments } : chronicle;
 }
 
 // Legacy facts can omit an excerpt. A supplied excerpt must be in this
@@ -575,6 +608,7 @@ async function _geCommitSilentExtractResult({
             applySeed(activeProtag);
         }
         const onSeedNpcs = preloadedLore ? (ids => { for (const id of ids) applySeed(id); }) : null;
+        const commitIdMap = new Map();
         const ok = patching ? await commitTurnRepair({
             source: state.source,raw:rawAssistant,prose:assistantProse,gaps,parsed,report,canCommit:active,covered:exactCoveredFloors
         }) : await apply(supplement ? rawAssistant : parsed, messageIndex, graph, {
@@ -584,7 +618,7 @@ async function _geCommitSilentExtractResult({
             overrideCoveredFloors: exactCoveredFloors, reviewFilter:signature,
             truncated: Boolean(parsed.incompleteExtraction), silent: true, source: state.source,
             cardTitle: activeCardTitleForFilter(liveCtx), sourceText: rawAssistant, report, canCommit:active,
-            onSeedNpcs
+            onSeedNpcs, idMap: commitIdMap
         });
         if (!ok) return;
         let missing = [];
@@ -616,21 +650,42 @@ async function _geCommitSilentExtractResult({
                 ? pendingGuardList.find(r => r && r.floor === messageIndex && !r.consumed && !r.dismissed)
                 : null;
             if (existingGuard && assistantProse) {
+                const prevUserRow = messageIndex > 0 && liveCtx?.chat?.[messageIndex - 1]?.is_user
+                    ? liveCtx.chat[messageIndex - 1]
+                    : null;
                 const recheck = checkReplyConsistency(graph, {
                     floor: messageIndex,
                     prose: assistantProse,
-                    presentNpcs: presentIds
+                    presentNpcs: presentIds,
+                    recentPublicText: prevUserRow?.mes || ''
                 });
                 if (!recheck.findings.length) {
                     invalidateGuardRecords(guardState, chatId, { floor: messageIndex });
+                    if (existingGuard.logId && memoryLogStore?.updateOpStats) {
+                        memoryLogStore.updateOpStats(chatId, existingGuard.logId, { guardStatus: 'resolved', findings: [] });
+                    }
                 } else {
                     storeGuardRecord(guardState, chatId, {
                         id: existingGuard.id,
                         floor: messageIndex,
                         stamp: existingGuard.stamp,
                         swipe: existingGuard.swipe,
+                        ...(existingGuard.logId ? { logId: existingGuard.logId } : {}),
                         findings: recheck.findings
                     });
+                    if (existingGuard.logId && memoryLogStore?.updateOpStats) {
+                        memoryLogStore.updateOpStats(chatId, existingGuard.logId, {
+                            findings: recheck.findings.map(f => ({
+                                id: f.id,
+                                kind: f.kind,
+                                severity: f.severity,
+                                npcId: f.npcId,
+                                npcName: f.npcName,
+                                summary: f.summary,
+                                excerpt: f.excerpt
+                            }))
+                        });
+                    }
                 }
             }
         }
@@ -641,13 +696,14 @@ async function _geCommitSilentExtractResult({
         const chronicleResult = !patching ? job.chronicleResult : null;
         if (!patching && ok !== 'duplicate' && chronicleResult?.chronicle && typeof graph.setFloorSummary === 'function') {
             const committedEv = realtimeEventAt(graph, messageIndex);
+            const remappedChronicle = remapChronicleFactIds(chronicleResult.chronicle, commitIdMap, graph, messageIndex);
             const savedChronicle = graph.setFloorSummary(messageIndex, {
-                ...chronicleResult.chronicle,
+                ...remappedChronicle,
                 floor: messageIndex,
                 sourceStamp: state.expectedStamp,
                 swipeId: state.source?.swipe ?? (liveMsg.swipe_id ?? 0),
-                storyTime: chronicleResult.chronicle.storyTime || committedEv?.timestamp || '',
-                location: chronicleResult.chronicle.location || committedEv?.location || ''
+                storyTime: remappedChronicle.storyTime || committedEv?.timestamp || '',
+                location: remappedChronicle.location || committedEv?.location || ''
             });
             chronicleCommitted = Boolean(savedChronicle) || graph.getFloorSummary?.(messageIndex)?.manualEdited === true;
             if (savedChronicle) {
@@ -1052,7 +1108,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
         return Boolean(part.evidence);
     });
     if (!parts.length && (candidates.length || !turnEvidence(cleanedText, messageId).prose)) return false;
-    const idMap = new Map();
+    const idMap = options.idMap instanceof Map ? options.idMap : new Map();
     const operations = [];
     for (const match of parsedOperations) {
         const segment = candidates.findLast(part => part.end <= match.index);
@@ -1189,7 +1245,7 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
             }
         }
         const liveMsg = options.rawChat?.[messageId];
-        if (liveMsg && /<haro_chronicle\b/i.test(messageText) && typeof targetGraph.setFloorSummary === 'function') {
+        if (liveMsg && getSettings()?.nativeChronicle?.enabled !== false && /<haro_chronicle\b/i.test(messageText) && typeof targetGraph.setFloorSummary === 'function') {
             const inlineChron = parseChronicleOutput(messageText, {
                 floor: messageId,
                 storyTime: event?.timestamp || '',
@@ -1199,7 +1255,16 @@ export async function parseAndApplyGraphMarkup(messageText, messageId, targetGra
                 source: 'inline'
             });
             if (inlineChron.chronicle) {
-                const savedInlineChron = targetGraph.setFloorSummary(messageId, inlineChron.chronicle);
+                const lastPartIds = parts.at(-1)?.ids instanceof Map ? parts.at(-1).ids : null;
+                const combinedMap = new Map(idMap);
+                if (lastPartIds) {
+                    for (const [k, v] of lastPartIds) {
+                        const final = idMap.get(v) || v;
+                        if (!combinedMap.has(k)) combinedMap.set(k, final);
+                    }
+                }
+                const remappedInline = remapChronicleFactIds(inlineChron.chronicle, combinedMap, targetGraph, messageId);
+                const savedInlineChron = targetGraph.setFloorSummary(messageId, remappedInline);
                 if (savedInlineChron && targetGraph === graph) {
                     try { syncHooks.syncHaroBridgeState?.(); } catch { /* ignore */ }
                 }

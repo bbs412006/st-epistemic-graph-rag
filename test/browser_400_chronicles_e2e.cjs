@@ -677,9 +677,12 @@ async function runViewport(browser, width, theme) {
         assert.ok(!exportedJsonStr.includes('黄金虎符'), `${tag}: exported worldbook MUST strip private segment 黄金虎符`);
         assert.ok(!exportedJsonStr.includes('钟楼暗格'), `${tag}: exported worldbook MUST strip private segment 钟楼暗格`);
 
-        // Click deleteFloorChronicle on Floor 6
+        // Click deleteFloorChronicle on Floor 6 (confirm destructive deletion modal)
         const card6 = chronPanel.locator('[data-chronicle-floor="6"]');
         await card6.locator('[data-action="deleteFloorChronicle"][data-floor="6"]').click();
+        const confirmAccept = panel.locator('dialog.egm-confirm [data-action="confirmAccept"]');
+        await confirmAccept.waitFor({ state: 'visible' });
+        await confirmAccept.click();
         await page.waitForTimeout(120);
         assert.equal(await chronPanel.locator('[data-chronicle-floor="6"]').count(), 0, `${tag}: Floor 6 card must be removed after delete`);
         assert.equal(await page.evaluate(() => window.story.g.getFloorSummary(6)), null, `${tag}: Floor 6 must be deleted from graph`);

@@ -16,7 +16,7 @@
 | 预算、重试与模型请求 | [批次预算](../../backfill_budget.js) · [模型调用](../../backfill_requests.js) · [任务协调](../../backfill_tasks.js) | 拒答、限流、缩批、停止与切换接口 |
 | 证据、角色知情与同源合并 | [证据](../../backfill_evidence.js) · [解码](../../backfill_decode.js) · [事实合并](../../backfill_merge.js) | 逐楼逐人核验，保留手改、撤权、秘密与传闻版本 |
 | 回填保存与单人补缺 | [独立副本](../../backfill_stage.js) · [提交校验](../../backfill_commit.js) · [单人任务](../../npc_repair_task.js) · [单人规则](../../npc_repair.js) | 队列阻塞、迟到结果、回滚、重新载入 |
-| 三红出站过滤 | [多段文本](../../outgoing_text.js) · [历史交接](../../archive_delivery.js) · [最终核验](../../request_delivery.js) | 保留图片和工具消息，原文或授权不足时保留必要摘要 |
+| 三红出站过滤 | [多段文本](../../outgoing_text.js) · [历史窗口](../../history_window.js) · [最终核验](../../request_delivery.js) | 保留图片和工具消息，原文或授权不足时保留必要摘要 |
 | 改文、换页、重生成与删楼 | [宿主分支事件](../../branch_events.js) · [判定](../../branch_revision.js) · [删楼与重开](../../branch_sync.js) · [图谱变更](../../branch_recovery.js) | 单向关系、档案、承诺、评分反馈、召回回执、配对输入和旧候选 |
 
 [兼容入口](../../backfill.js)只转导出旧接口。2.4.0 的 115 个名称由[版本清单](../../test/fixtures/backfill-240-exports.txt)记录。内部模块直接引用实现文件，避免基础工具和约定模块反过来依赖回填入口。[依赖测试](../../test/verify_250_modules.mjs)使用 Node 的模块解析器检查所有根目录运行脚本，包括静态转导出。

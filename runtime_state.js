@@ -140,6 +140,7 @@ export const guardState = {
 };
 
 export const chronicleState = {
+    epoch: 0,
     controller: null,
     running: false,
     activeFloor: -1,

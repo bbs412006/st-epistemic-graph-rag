@@ -28,7 +28,7 @@ export function queryFromWindow(...args) {
     return recallWindow(...args).queryText;
 }
 
-function formatRecallWindow(rows) {
+export function formatRecallWindow(rows) {
     const lines = rows.map(row => row.text);
     const querySegments = {
         currentText: clipQueryRow(lines.at(-1) || '', 1200),

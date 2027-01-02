@@ -321,7 +321,7 @@ async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, repl
                     findings: guardRes.findings
                 });
                 if (stored) {
-                    recordMemoryOp(chatId, {
+                    const opEntry = recordMemoryOp(chatId, {
                         opType: 'consistency_guard',
                         floor: messageIndex,
                         title: `一致性守卫 · 第 ${messageIndex} 楼（${stored.findings.length} 项）`,
@@ -344,6 +344,7 @@ async function _heIngestTurnGraph(ctx, messageIndex, capturedRecall, batch, repl
                             }))
                         }
                     });
+                    if (opEntry?.id) stored.logId = opEntry.id;
                 }
             }
         }

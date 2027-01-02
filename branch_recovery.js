@@ -96,10 +96,10 @@ export function markTransamBatchInvalidated(graph, batchId, restoredFloors = [],
     for (const f of restoredSet) {
         if (graph.floorSummaries instanceof Map && graph.floorSummaries.has(f)) {
             const rec = graph.floorSummaries.get(f);
-            if (rec && !rec.manualEdited && (currentStamp !== null || currentSwipe != null)) {
+            if (rec && (currentStamp !== null || currentSwipe != null)) {
                 const stampMismatch = currentStamp !== null && rec.sourceStamp !== currentStamp;
                 const swipeMismatch = currentSwipe != null && Number.isInteger(rec.swipeId) && rec.swipeId !== Number(currentSwipe);
-                if (stampMismatch || swipeMismatch) {
+                if (swipeMismatch || (!rec.manualEdited && stampMismatch)) {
                     graph.floorSummaries.delete(f);
                     invalidatedSummaries++;
                 }
@@ -468,7 +468,7 @@ export function switchSwipeBranch(graph, floorIndex, oldSwipeId, newSwipeId, can
         graph.swipeBranches.delete(oldestFloor);
     }
 
-    graph.rollbackFloor(floorIndex);
+    graph.rollbackFloor(floorIndex, { keepManualFloorSummary: false });
 
     const targetSnap = graph.swipeBranches.get(floorIndex)?.get(newKey);
     if (!targetSnap || (canRestore && !canRestore(targetSnap))) return false;

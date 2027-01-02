@@ -909,13 +909,13 @@ export function extractLocalLoreSeed(ctx, npcName, aliases = [], entries = [], {
     return { match, resolvedLoreText, extracted, hasProfile, fromCardOnly };
 }
 
-export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor = null, originEvent = null } = {}) {
+export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor = null, writeFloor = 0, originEvent = null, stageId = '', stageOrder = null } = {}) {
     if (!targetGraph || !ownerId || !Array.isArray(relations) || !relations.length) return 0;
     const owner = targetGraph.npcs.has(ownerId) ? ownerId : targetGraph.resolveNpcId?.(ownerId);
     const npc = owner ? targetGraph.npcs.get(owner) : null;
     if (!npc || targetGraph.isNpcArchived?.(owner) || targetGraph.findExcludedNpc?.(owner)) return 0;
     const lookupFloor = Number.isInteger(floor) ? floor : 0;
-    const writeFloor = 0;
+    const effWriteFloor = Number.isInteger(writeFloor) && writeFloor >= 0 ? writeFloor : 0;
     let applied = 0;
     for (const raw of relations) {
         if (!raw || typeof raw !== 'object') continue;
@@ -955,18 +955,21 @@ export function applyLoreRelationsToNpc(targetGraph, ownerId, relations, { floor
         }
         const cleanedAddr = typeof raw.addressAs === 'string' ? cleanAddressForm(raw.addressAs) : '';
         if (cleanedAddr && !higherFields.has('addressAs')) patch.addressAs = cleanedAddr.slice(0, 16);
-        if (!patch.kind && !patch.stance && !patch.trust && !patch.addressAs && !patch.note) continue;
-        const current = targetGraph.getNpcRelationsAtFloor?.(edgeFrom, writeFloor, false)?.[edgeTo];
+        if (!patch.kind && !patch.stance && !patch.polarity && !patch.trust && !patch.addressAs && !patch.note) continue;
+        const current = targetGraph.getNpcRelationsAtFloor?.(edgeFrom, effWriteFloor, false)?.[edgeTo];
         if (current &&
             (!patch.kind || (current.kind || '') === patch.kind) &&
             (!patch.stance || (current.stance || '') === patch.stance) &&
+            (!patch.polarity || (current.polarity || '') === patch.polarity) &&
             (!patch.trust || (current.trust || '') === patch.trust) &&
             (!patch.addressAs || (current.addressAs || '') === patch.addressAs) &&
             (!patch.note || (current.note || '') === patch.note)) continue;
         const res = targetGraph._writeRelation?.(edgeFrom, edgeTo, patch, {
-            floor: writeFloor,
+            floor: effWriteFloor,
             originEvent: null,
-            source: 'lorebook'
+            source: 'lorebook',
+            ...(stageId ? { stageId } : {}),
+            ...(Number.isInteger(stageOrder) && stageOrder > 0 ? { stageOrder } : {})
         });
         if (res?.changed) applied++;
     }
@@ -1083,7 +1086,7 @@ function extractBestJsonObject(raw, predicate = null) {
     return candidates[candidates.length - 1];
 }
 
-export function parseLoreProfileResponse(rawText, npcName = '', { userName = '', charName = '' } = {}) {
+export function parseLoreProfileResponse(rawText, npcName = '', { userName = '', charName = '', skipStageGateFilter = false } = {}) {
     const isProfileObj = (obj) => ['identity', 'role', 'affiliation', 'selfTitle', 'appearance', 'status', 'publicTraits', 'privateTraits', 'aliases', 'abilities', 'relations']
         .some(k => Object.hasOwn(obj, k));
     const parsed = extractBestJsonObject(rawText, isProfileObj);
@@ -1114,7 +1117,7 @@ export function parseLoreProfileResponse(rawText, npcName = '', { userName = '',
             const addressAs = cleanAddressForm(resolveText(raw.addressAs || '')).slice(0, 16);
             const note = cleanStr(raw.note).slice(0, 96);
             if (!kind && !stance && !trust && !addressAs && !note) continue;
-            if (STAGE_GATED_LINE_RE.test(`${kind} ${stance} ${note} ${addressAs}`)) continue;
+            if (!skipStageGateFilter && STAGE_GATED_LINE_RE.test(`${kind} ${stance} ${note} ${addressAs}`)) continue;
             const polarity = normalizeRelationPolarity(raw.polarity) || inferRelationPolarity({ kind, stance, trust, note });
             seenRel.add(tKey);
             relations.push({ target, kind, stance, polarity, trust, ...(addressAs ? { addressAs } : {}), note });
@@ -1193,7 +1196,7 @@ export function buildLoreStageExtractMessages(npcName, stageLabel, stageRawText,
 }
 
 export function parseLoreStageExtractResponse(rawText, npcName = '', { userName = '', charName = '' } = {}) {
-    const parsed = parseLoreProfileResponse(rawText, npcName, { userName, charName });
+    const parsed = parseLoreProfileResponse(rawText, npcName, { userName, charName, skipStageGateFilter: true });
     if (!parsed) return null;
     // Stage unlocks never inject new abilities or aliases automatically.
     parsed.abilities = [];

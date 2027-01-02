@@ -472,6 +472,7 @@ class Chart {
         this.previewActive=false;
         this.panRaf=0;
         this.wheelCommitTimer=0;
+        this.suppressClickTimer=0;
         this.lastZoomUi=null;
         this.dragListenersAttached=false;
         this.suppressClick=false;
@@ -577,13 +578,23 @@ class Chart {
     updateSkyCam() {
         const cam = this.els.skyCam;
         if (!cam) return;
+        if (!this.moving) {
+            if (this.lastSkyTransform) {
+                this.lastSkyTransform = '';
+                cam.style.transform = '';
+            }
+            return;
+        }
         const { x, y, k } = this.zoom;
         const shiftX = x + (k - 1) * CHART_VIEWBOX.cx;
         const shiftY = y + (k - 1) * CHART_VIEWBOX.cy;
         const focus = this.skyFocus || { x: 0, y: 0, rot: 0 };
-        const tx = Math.max(-44, Math.min(44, shiftX * 0.22 + focus.x));
-        const ty = Math.max(-32, Math.min(32, shiftY * 0.22 + focus.y));
-        const scale = Math.max(0.9, Math.min(1.62, 1 + (k - 1) * 0.36));
+        const rect = this.els.plot?.getBoundingClientRect?.();
+        const maxTx = rect?.width ? Math.min(44, Math.max(12, rect.width * 0.075)) : 32;
+        const maxTy = rect?.height ? Math.min(32, Math.max(10, rect.height * 0.075)) : 24;
+        const tx = Math.max(-maxTx, Math.min(maxTx, shiftX * 0.22 + focus.x));
+        const ty = Math.max(-maxTy, Math.min(maxTy, shiftY * 0.22 + focus.y));
+        const scale = Math.max(1.0, Math.min(1.62, 1 + (k - 1) * 0.36));
         const rot = (k - 1) * 18 + tx * 0.08 + focus.rot;
         const next = `translate3d(${tx.toFixed(2)}px,${ty.toFixed(2)}px,0) scale3d(${scale.toFixed(4)},${scale.toFixed(4)},1) rotate(${rot.toFixed(2)}deg)`;
         if (this.lastSkyTransform !== next) {
@@ -742,12 +753,29 @@ class Chart {
         let pinchState = null;
         let dragged = false;
 
+        const resetPointers = () => {
+            for (const pid of [...pointers.keys()]) {
+                try {
+                    if (plot.hasPointerCapture?.(pid)) plot.releasePointerCapture(pid);
+                } catch {}
+            }
+            pointers.clear();
+            detachDragListeners();
+            panOrigin = null;
+            pinchState = null;
+            dragged = false;
+            if (this.previewActive) this.commitZoom();
+            else this.gestureMetrics = null;
+        };
+        this.onWindowBlur = resetPointers;
+
         const attachDragListeners = () => {
             if (this.dragListenersAttached || !win) return;
             this.dragListenersAttached = true;
             win.addEventListener('pointermove', this.onPointerMove);
             win.addEventListener('pointerup', this.onPointerUp);
             win.addEventListener('pointercancel', this.onPointerUp);
+            win.addEventListener('blur', this.onWindowBlur);
         };
         const detachDragListeners = () => {
             if (!this.dragListenersAttached || !win) return;
@@ -755,6 +783,7 @@ class Chart {
             win.removeEventListener('pointermove', this.onPointerMove);
             win.removeEventListener('pointerup', this.onPointerUp);
             win.removeEventListener('pointercancel', this.onPointerUp);
+            win.removeEventListener('blur', this.onWindowBlur);
         };
         this.detachDragListeners = detachDragListeners;
 
@@ -781,6 +810,7 @@ class Chart {
         };
         this.onPointerDown = (e) => {
             if (e.pointerType === 'mouse' && e.button !== 0) return;
+            if (pointers.size >= 2) return;
             if (pointers.size === 0) {
                 this.cancelStageFlip();
                 if (this.previewActive) this.commitZoom();
@@ -875,7 +905,11 @@ class Chart {
                 detachDragListeners();
                 if (dragged) {
                     this.suppressClick = true;
-                    setTimeout(() => { this.suppressClick = false; }, 60);
+                    if (this.suppressClickTimer) clearTimeout(this.suppressClickTimer);
+                    this.suppressClickTimer = setTimeout(() => {
+                        this.suppressClickTimer = 0;
+                        this.suppressClick = false;
+                    }, 60);
                     this.commitZoom();
                 } else {
                     this.gestureMetrics = null;
@@ -885,6 +919,9 @@ class Chart {
                 dragged = false;
             }
         };
+        this.onLostPointerCapture = (e) => {
+            if (pointers.has(e.pointerId)) this.onPointerUp(e);
+        };
         this.onDblClick = (e) => {
             if (e.target.closest?.('[data-rc]')) return;
             e.preventDefault();
@@ -893,6 +930,7 @@ class Chart {
 
         plot.addEventListener('wheel', this.onWheel, { passive: false });
         plot.addEventListener('pointerdown', this.onPointerDown);
+        plot.addEventListener('lostpointercapture', this.onLostPointerCapture);
         plot.addEventListener('dblclick', this.onDblClick);
     }
     destroy() {
@@ -905,8 +943,13 @@ class Chart {
             clearTimeout(this.wheelCommitTimer);
             this.wheelCommitTimer = 0;
         }
+        if (this.suppressClickTimer) {
+            clearTimeout(this.suppressClickTimer);
+            this.suppressClickTimer = 0;
+        }
         this.els.plot?.removeEventListener('wheel', this.onWheel);
         this.els.plot?.removeEventListener('pointerdown', this.onPointerDown);
+        this.els.plot?.removeEventListener('lostpointercapture', this.onLostPointerCapture);
         this.els.plot?.removeEventListener('dblclick', this.onDblClick);
         this.detachDragListeners?.();
         this.observer?.disconnect();
@@ -928,6 +971,7 @@ class Chart {
                 if (anim.effect?.getTiming?.().iterations!==Infinity) anim.finish();
             }
         }
+        this.updateSkyCam();
     }
     updateLegendUI() {
         const key = `${this.legendOpen ? 1 : 0}|${this.polarityFilter || ''}`;

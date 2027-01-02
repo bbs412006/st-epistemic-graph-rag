@@ -57,16 +57,18 @@ export function reviseSelectedTurn(ctx, floor, kind, source, options={}) {
     const received = kind === 'received';
     const replaced = prior?.floorStamp && prior.floorStamp !== stamp;
     let changed = false;
-    if (!received || replaced || options.replacing || graph.coveredFloors.has(floor)) {
+    if (!received || replaced || options.replacing || graph.coveredFloors.has(floor) || graph.floorSummaries?.has?.(floor)) {
         const result = graph.invalidateChangedSources(floor,stamp,swipe);
-        changed = !!(result.markedEvents || result.releasedCoverage);
+        changed = !!(result.markedEvents || result.releasedCoverage || result.invalidatedSummaries);
     }
     // The normal inline writer merges continuations. Only discard the old turn
     // here if there is no fresh delta, or it belongs to a different selection.
     if (!received || (prior && (stale || (prior.swipe !== undefined && prior.swipe !== swipe) ||
             (replaced && !readTurnDeltas(text).parts.length)))) {
+        const sameBranchEdit = kind === 'edit' || (kind === 'reopen' && !!source && prior?.swipe === swipe);
         graph.rollbackFloor(floor,{
-            keepManualRelations:kind === 'edit' || (kind === 'reopen' && !!source && prior?.swipe === swipe),
+            keepManualRelations:sameBranchEdit,
+            keepManualFloorSummary:sameBranchEdit,
             keepVerifiedRecalls:received && options.continuing && prior?.swipe === swipe
         });
         changed = true;

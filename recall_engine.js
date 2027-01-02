@@ -237,25 +237,38 @@ export async function retrieveContextForNpc(graph, { npcId, queryText = '', curr
     }
 
     // Pre-truncation wide graph floor scores from the already-perspective-authorized
-    // activePoolSorted (up to top 32 scored candidates, respecting chitchat and relevance gates).
+    // activePoolSorted (up to top 32 unique non-visible floors, respecting chitchat,
+    // direct-relevance without isCore bypass, and non-distorted epistemic gates).
+    const passesWideDirectGate = (c) => {
+        if (!c) return false;
+        if (!c.isCore) return passesDirectRelevanceGate(c);
+        return passesDirectRelevanceGate({ ...c, isCore: false });
+    };
     const candidateFloorScores = {};
     if (hasNonEmptyQuery && Array.isArray(activePoolSorted) && activePoolSorted.length > 0) {
-        let taken = 0;
+        let takenFloors = 0;
         for (const c of activePoolSorted) {
-            if (taken >= 32) break;
             if (!c || !visible.has(c.factId)) continue;
+            const fl = c.messageId;
+            if (!Number.isInteger(fl) || fl < 0) continue;
+            if (visibleFullFloors instanceof Set && visibleFullFloors.has(fl)) continue;
+            const vEntry = visible.get(c.factId);
+            const edge = vEntry?.edge;
+            if (edge && (edge.distortedContent || edge.sourceType === 'RUMOR_FALSE' || edge.sourceType === 'INFERRED')) continue;
             if (effectiveIsChitchat) {
                 if (!c.scoreBreakdown?.currentTurnLearnedTriggerHit) continue;
-            } else if (!querySignals.isAnaphora && !isTemporalRetrospective && !passesDirectRelevanceGate(c)) {
+            } else if (!querySignals.isAnaphora && !isTemporalRetrospective && !passesWideDirectGate(c)) {
                 continue;
             }
-            const fl = c.messageId;
             const rawScore = Number(c.score);
-            if (!Number.isInteger(fl) || fl < 0 || !Number.isFinite(rawScore) || rawScore <= 0) continue;
+            if (!Number.isFinite(rawScore) || rawScore <= 0) continue;
             const clamped = Math.round(Math.min(1, Math.max(0, rawScore)) * 10000) / 10000;
             if (clamped <= 0) continue;
-            taken++;
-            if (!(fl in candidateFloorScores) || clamped > candidateFloorScores[fl]) {
+            if (!(fl in candidateFloorScores)) {
+                if (takenFloors >= 32) break;
+                takenFloors++;
+                candidateFloorScores[fl] = clamped;
+            } else if (clamped > candidateFloorScores[fl]) {
                 candidateFloorScores[fl] = clamped;
             }
         }

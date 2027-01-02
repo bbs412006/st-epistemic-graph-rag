@@ -1122,9 +1122,11 @@ function refreshHaroBridgeCard() {
   if (toggleBtn) toggleBtn.textContent = snap.modules.haroMemory ? '关闭固定建图规则' : '启用固定建图规则';
   if (openBtn) openBtn.disabled = !online;
   if (syncBtn) {
+    const supportsSync = typeof haro?.syncTransam === 'function';
     const hasBook = Boolean(snap.modules.bigSummary);
-    syncBtn.disabled = !online || !hasBook || Boolean(bigSummaryBusy) || Boolean(haro?.busy);
-    syncBtn.title = !hasBook ? '当前聊天尚未绑定三红总结书' : '将三红大总结增量同步至哈罗记忆库';
+    syncBtn.hidden = !supportsSync;
+    syncBtn.disabled = !online || !supportsSync || !hasBook || Boolean(bigSummaryBusy) || Boolean(haro?.busy);
+    syncBtn.title = !supportsSync ? '当前版本哈罗已自动管理归档同步' : (!hasBook ? '当前聊天尚未绑定三红总结书' : '将三红大总结增量同步至哈罗记忆库');
   }
 }
 
@@ -1138,9 +1140,15 @@ haroCard.querySelector('[data-ta-haro-open]').onclick = () => {
 // 第三轮#12: 正确 await 异步 syncTransam 并向控制台展示成功/失败反馈，避免未捕获 Promise 拒绝
 haroCard.querySelector('[data-ta-haro-sync]').onclick = async () => {
   const btn = haroCard.querySelector('[data-ta-haro-sync]');
+  if (typeof host.__haroMemory__?.syncTransam !== 'function') {
+    if (typeof summaryStatus !== 'undefined' && summaryStatus) {
+      summaryStatus.textContent = '当前版本哈罗已自动管理归档同步，无需手动触发。';
+    }
+    return;
+  }
   if (btn) btn.disabled = true;
   try {
-    const res = await host.__haroMemory__?.syncTransam?.();
+    const res = await host.__haroMemory__.syncTransam();
     if (typeof summaryStatus !== 'undefined' && summaryStatus) {
       const outcomes = {
         synced: '✓ 已增量同步三红大总结至哈罗记忆库。',
